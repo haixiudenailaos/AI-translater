@@ -1,12 +1,21 @@
 """UXF-008: deterministic post-translation quality inspection."""
 
+import hashlib
+import json
 import re
 from dataclasses import asdict, dataclass
 from difflib import SequenceMatcher
 from enum import Enum
 from typing import Iterable
 
+from ..domain.glossary import GlossaryRule, normalize_target_language, select_glossary_rules
 from ..domain.project import TranslationProject
+from .glossary_matching import (
+    GlossaryMatcher,
+    PreparedTargetText,
+    match_target,
+    requires_segmentation,
+)
 
 # 与 TranslatorEngine 的行号协议对齐：模型常把 ``[LINE_001]`` 改写成
 # ``[LINE-001]`` / ``[LINE 1]``，这些同样不得出现在终稿译文中。
@@ -31,6 +40,7 @@ class QualityIssueType(str, Enum):
     LENGTH_ANOMALY = "length_anomaly"
     REPEATED_TRANSLATION = "repeated_translation"
     GLOSSARY_MISS = "glossary_miss"
+    GLOSSARY_REVIEW = "glossary_review"
 
 
 @dataclass(frozen=True)
@@ -52,11 +62,33 @@ class QualityReport:
     def error_count(self) -> int:
         return sum(issue.severity is QualitySeverity.ERROR for issue in self.issues)
 
+    @property
+    def glossary_miss_lines(self) -> int:
+        return len(
+            {
+                issue.line_index
+                for issue in self.issues
+                if issue.issue_type is QualityIssueType.GLOSSARY_MISS
+            }
+        )
+
+    @property
+    def glossary_review_lines(self) -> int:
+        return len(
+            {
+                issue.line_index
+                for issue in self.issues
+                if issue.issue_type is QualityIssueType.GLOSSARY_REVIEW
+            }
+        )
+
     def to_dict(self) -> dict[str, object]:
         return {
             "total_lines": self.total_lines,
             "checked_lines": self.checked_lines,
             "error_count": self.error_count,
+            "glossary_miss_lines": self.glossary_miss_lines,
+            "glossary_review_lines": self.glossary_review_lines,
             "issues": [
                 {
                     **asdict(issue),
@@ -71,19 +103,61 @@ class QualityReport:
 def inspect_quality(
     project: TranslationProject,
     *,
-    glossary_terms: Iterable[tuple[str, str]] = (),
+    glossary_terms: Iterable[GlossaryRule | tuple[str, str]] = (),
     ignored_issue_ids: Iterable[str] = (),
+    target_language: str | None = None,
 ) -> QualityReport:
     """Check deterministic line-level quality signals without calling an LLM."""
     ignored = set(ignored_issue_ids)
-    glossary = tuple((source, target) for source, target in glossary_terms if source and target)
+    language = normalize_target_language(
+        project.model_snapshot.target_language if target_language is None else target_language
+    )
+    rules: dict[str, list[GlossaryRule]] = {}
+    language_rules = (
+        (
+            entry
+            if isinstance(entry, GlossaryRule)
+            else GlossaryRule(*entry, target_language=language)
+        )
+        for entry in glossary_terms
+    )
+    for rule in select_glossary_rules(language_rules, language):
+        if not rule.source or not rule.target:
+            continue
+        targets = rules.setdefault(rule.source, [])
+        if rule not in targets:
+            targets.append(rule)
+    matcher = GlossaryMatcher(rules)
     issues: list[QualityIssue] = []
     targets_seen: dict[str, int] = {}
 
     def add(
-        issue_type: QualityIssueType, severity: QualitySeverity, index: int, message: str
+        issue_type: QualityIssueType,
+        severity: QualitySeverity,
+        index: int,
+        message: str,
+        *,
+        rule: GlossaryRule | None = None,
     ) -> None:
         issue_id = f"{issue_type.value}:{index}"
+        if rule is not None:
+            # Old type:index glossary ignores must not hide changed rules.
+            evidence = json.dumps(
+                [
+                    "target-policy-v3",
+                    rule.source,
+                    rule.target,
+                    rule.target_language,
+                    language,
+                    rule.target_match_mode.value,
+                    rule.target_variants,
+                    project.original_lines[index],
+                    project.translated_lines[index],
+                ],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            issue_id += ":" + hashlib.sha256(evidence.encode("utf-8")).hexdigest()[:20]
         if issue_id not in ignored:
             issues.append(QualityIssue(issue_id, issue_type, severity, index, message))
 
@@ -145,14 +219,33 @@ def inspect_quality(
             )
         else:
             targets_seen[normalized_target] = index
-        for source_term, target_term in glossary:
-            if source_term in source and target_term not in target:
-                add(
-                    QualityIssueType.GLOSSARY_MISS,
-                    QualitySeverity.WARNING,
-                    index,
-                    f"术语“{source_term}”未使用指定译法“{target_term}”。",
+        prepared_target: PreparedTargetText | None = None
+        for source_term in matcher.find(source):
+            if prepared_target is None:
+                prepared_target = PreparedTargetText(target)
+            for rule in rules[source_term]:
+                result = match_target(
+                    prepared_target,
+                    rule.target,
+                    target_language=language,
+                    mode=rule.target_match_mode,
+                    variants=rule.target_variants,
                 )
+                if not result.confirmed:
+                    uncertain = result.needs_review or requires_segmentation(source_term)
+                    add(
+                        QualityIssueType.GLOSSARY_REVIEW
+                        if uncertain
+                        else QualityIssueType.GLOSSARY_MISS,
+                        QualitySeverity.INFO if uncertain else QualitySeverity.WARNING,
+                        index,
+                        (
+                            f"术语“{source_term}”的译法“{rule.target}”需人工确认词形或分词。"
+                            if uncertain
+                            else f"术语“{source_term}”未使用指定译法“{rule.target}”。"
+                        ),
+                        rule=rule,
+                    )
 
     return QualityReport(
         total_lines=len(project.original_lines),

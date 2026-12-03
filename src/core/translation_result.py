@@ -53,6 +53,13 @@ class BatchTranslationResult:
     error_message: str | None = None
     output_truncated: bool = False
     finish_reason: str | None = None
+    # The engine has already exhausted bounded per-row recovery. UI must not
+    # start a second independent recovery loop for the same unresolved rows.
+    recovery_exhausted: bool = False
+    # Preserve transport status across worker/UI boundaries for retry decisions.
+    error_status_code: int | None = None
+    # Exact dispatched rules, carried to commit reducers for consumption tracking.
+    glossary_rules_json: str = ""
 
     @property
     def is_success(self) -> bool:

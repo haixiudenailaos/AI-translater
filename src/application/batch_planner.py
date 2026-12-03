@@ -24,8 +24,10 @@ from dataclasses import dataclass
 from typing import Iterable, List, Sequence, Tuple
 
 from ..domain.translation_policy import ContextMode, ResolvedContextBudget
+from ..domain.translation_runtime import RequestBudgetDecision
 from ..utils.token_estimator import estimate_tokens
 from .context_budget import output_budget_for_batch
+from .request_budget import resolve_preview_budget
 
 #: 行号标记模板。与引擎的 ``[LINE_XXX]`` 协议一致。
 LINE_MARKER_TEMPLATE = "[LINE_{index:03d}]"
@@ -75,7 +77,8 @@ class PlannedBatch:
         source_lines: 该批待译原文。
         estimated_input_tokens: 该批完整请求输入估算 ``I``（含协议与标记）。
         estimated_output_basis_tokens: 该批带标记待译文本估算，用于算输出额度。
-        output_budget_tokens: 允许的输出 token 额度 ``O``。
+        output_budget_tokens: 预估输出需求 ``E``（兼容别名，不随封顶变小）。
+        budget_decision: 规划预览预算决策；实际发送前由同一入口重建 final。
     """
 
     batch_id: int
@@ -84,6 +87,7 @@ class PlannedBatch:
     estimated_input_tokens: int
     estimated_output_basis_tokens: int
     output_budget_tokens: int
+    budget_decision: RequestBudgetDecision | None = None
 
     @property
     def line_count(self) -> int:
@@ -150,7 +154,11 @@ def plan_batches(
         nonlocal batch_id, current_indices, current_lines, current_input, current_output_basis
         if not current_indices:
             return
-        output_budget = output_budget_for_batch(budget, current_output_basis)
+        decision = resolve_preview_budget(
+            input_estimate=current_input,
+            output_basis=current_output_basis,
+            budget=budget,
+        )
         plans.append(
             PlannedBatch(
                 batch_id=batch_id,
@@ -158,7 +166,8 @@ def plan_batches(
                 source_lines=tuple(current_lines),
                 estimated_input_tokens=current_input,
                 estimated_output_basis_tokens=current_output_basis,
-                output_budget_tokens=output_budget,
+                output_budget_tokens=decision.estimated_output_tokens,
+                budget_decision=decision,
             )
         )
         batch_id += 1
@@ -176,11 +185,23 @@ def plan_batches(
             return False, next_input, next_basis
         if budget.max_input_tokens is not None and next_input > budget.max_input_tokens:
             return False, next_input, next_basis
+        output_tokens = output_budget_for_batch(budget, next_basis)
+        if (
+            budget.model_max_output_tokens is not None
+            and output_tokens > budget.model_max_output_tokens
+        ):
+            return False, next_input, next_basis
+        if (
+            not long_mode
+            and budget.model_context_tokens is not None
+            and next_input + output_tokens + 1024 > budget.model_context_tokens
+        ):
+            return False, next_input, next_basis
         if long_mode:
             # 大上下文不能只预留固定 4096 输出后塞满原文：本批输出额度必须
             # 真的容纳本批待译文本，否则长译文极易被截断。
             room = budget.batch_budget_tokens - next_input
-            if output_budget_for_batch(budget, next_basis) > room:
+            if output_tokens > room:
                 return False, next_input, next_basis
         return True, next_input, next_basis
 
@@ -244,7 +265,7 @@ def _unsatisfiable_message(
         return (
             f"第 {source_index + 1} 行单独一批也无法满足上下文预算："
             f"该行约 {line_tokens:,} token，协议开销约 {protocol_tokens:,} token，"
-            f"可用输入额度 {budget.batch_budget_tokens:,} token"
+            f"可用输入与输出共同额度 {budget.batch_budget_tokens:,} token"
             f"（有效预算 {budget.effective_context_tokens:,} token）。"
             "请调大“单次上下文大小”，或更换支持更大上下文的模型。"
         )

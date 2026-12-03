@@ -45,6 +45,7 @@ class DocumentSession:
     mapping_dir: Path | None = None
     document: TranslationDocument = field(default_factory=TranslationDocument)
     dirty: bool = False
+    line_chapter_ids: tuple[str, ...] = ()
 
     @classmethod
     def create(
@@ -56,6 +57,7 @@ class DocumentSession:
         mapping_dir: Path | None = None,
         source_lines: List[str] | None = None,
         target_lines: List[str] | None = None,
+        line_chapter_ids: List[str] | None = None,
     ) -> DocumentSession:
         """创建新会话，同时构建文档模型。"""
         doc = TranslationDocument()
@@ -69,6 +71,9 @@ class DocumentSession:
             mapping_dir=mapping_dir,
             document=doc,
             dirty=False,
+            line_chapter_ids=tuple(line_chapter_ids or ())
+            if line_chapter_ids is not None and len(line_chapter_ids) == doc.row_count
+            else (),
         )
 
     @classmethod

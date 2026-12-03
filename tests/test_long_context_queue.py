@@ -461,8 +461,10 @@ class TestMixedModeIsolation:
                 context_policy=TranslationContextPolicy(ContextMode.LONG, 131072),
             ),
         )
-        # 命令入队后立刻加入第二个任务：它不在冻结集合里。
+        # 命令入队后立刻加入第二个任务：它不在冻结集合里。先确认
+        # Coordinator 已应用 add_task，避免测试侧竞态。
         add_task(coordinator, "t2", ["c", "d"])
+        wait_for_state(coordinator, "t2", {QueueTaskState.PENDING})
         wait_until_idle(coordinator, ["t1"])
 
         snapshot = coordinator.get_snapshot()

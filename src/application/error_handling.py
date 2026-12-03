@@ -20,7 +20,11 @@ from dataclasses import dataclass
 from enum import Enum
 from random import Random
 
-from ..domain.errors import TranslationRequestError
+from ..domain.errors import (
+    TranslationAdmissionError,
+    TranslationContextCapacityError,
+    TranslationRequestError,
+)
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -34,6 +38,10 @@ class ErrorCategory(str, Enum):
     RATE_LIMIT = "rate_limit"
     NETWORK = "network"
     MODEL_UNAVAILABLE = "model_unavailable"
+    #: Run identity rejected by the local policy (e.g. a changed endpoint/model).
+    MODEL_POLICY = "model_policy"
+    #: Provider explicitly rejected the request for exceeding context capacity.
+    CONTEXT_CAPACITY = "context_capacity"
     RESPONSE_FORMAT = "response_format"
     LOCAL_IO = "local_io"
     EPUB = "epub"
@@ -99,6 +107,8 @@ class ActionableError:
         recommended_action: 用户可执行的下一步（如「重新登录」「降低并发」）。
         retryable: 是否可自动重试（``RetryPolicy`` 据此决定是否重试）。
         correlation_id: 用于关联 UI、日志和诊断信息的 12 位短码。
+        capacity_recoverable: 仅容量类型错误为 ``True``：表示不得原样重发，
+            但允许引擎/队列把失败行交给有界内容拆分恢复。
     """
 
     category: ErrorCategory
@@ -106,6 +116,7 @@ class ActionableError:
     recommended_action: str
     retryable: bool
     correlation_id: str = ""
+    capacity_recoverable: bool = False
 
 
 def classify_error(
@@ -125,6 +136,27 @@ def classify_error(
     """
     if correlation_id is None:
         correlation_id = make_correlation_id()
+
+    # Typed policy errors must be classified before every text/status rule:
+    # a denial is not authentication, a capacity rejection is not a generic
+    # retryable client error, and neither may be mistaken for a rate limit.
+    if isinstance(error, TranslationAdmissionError):
+        return ActionableError(
+            ErrorCategory.MODEL_POLICY,
+            sanitize_error_message(str(error)) or "当前请求与运行时的模型身份不一致",
+            "请检查端点与模型配置，重新开始翻译任务。",
+            False,
+            correlation_id,
+        )
+    if isinstance(error, TranslationContextCapacityError):
+        return ActionableError(
+            ErrorCategory.CONTEXT_CAPACITY,
+            sanitize_error_message(str(error)) or "请求超出模型上下文容量",
+            "失败行将按更小批次自动重试；若单行仍失败，请调大预算或更换模型。",
+            False,
+            correlation_id,
+            capacity_recoverable=True,
+        )
 
     raw_message = str(error) or error.__class__.__name__
     safe_message = sanitize_error_message(raw_message)
@@ -200,6 +232,26 @@ def classify_error(
             safe_message or "模型不可用",
             "更换可用模型后重试失败行。",
             status_code == 503,
+            correlation_id,
+        )
+
+    # Match transport policy: other client errors need a configuration/content
+    # change; 408/425 remain transient. Never infer this from provider body text.
+    if status_code is not None and 400 <= status_code < 500 and status_code not in (408, 425):
+        return ActionableError(
+            ErrorCategory.UNKNOWN,
+            safe_message,
+            "检查请求参数、模型配置或输入内容后重试。",
+            False,
+            correlation_id,
+        )
+
+    if "content_filter" in lowered:
+        return ActionableError(
+            ErrorCategory.RESPONSE_FORMAT,
+            safe_message,
+            "检查输入内容或更换模型后重试。",
+            False,
             correlation_id,
         )
 

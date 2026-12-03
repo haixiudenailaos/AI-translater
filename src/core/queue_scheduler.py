@@ -20,15 +20,16 @@
 
 from __future__ import annotations
 
+import inspect
 import threading
 import time
 import uuid
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 from ..application.batch_planner import (
     BatchPlanningError,
@@ -39,22 +40,40 @@ from ..application.batch_planner import (
 from ..application.batch_planner import (  # noqa: I001 - plan_batches 别名需与上方同源
     plan_batches as plan_shared_batches,
 )
+from ..application.context_budget import output_budget_for_batch
 from ..application.error_handling import (
     ActionableError,
     ErrorCategory,
     classify_error,
     log_classified_error,
 )
+from ..application.translation_admission import (
+    require_translation_admission,
+    resolve_translation_admission,
+    supports_thinking_disable,
+)
+from ..application.translation_recovery import plan_recovery
 from ..config.translation_profile import (
     MAX_QUEUE_CUSTOM_CONCURRENCY,
     SMALL_MODEL_MODE_CONFIG_KEY,
 )
-from ..domain.errors import TranslationCancelled, TranslationRequestError
+from ..domain.errors import (
+    TranslationAdmissionError,
+    TranslationCancelled,
+    TranslationContextCapacityError,
+    TranslationRequestError,
+    TranslationResponseIncomplete,
+)
 from ..domain.project import TranslationProject
 from ..domain.translation_policy import (
     ContextMode,
     ResolvedContextBudget,
     TranslationContextPolicy,
+)
+from ..domain.translation_runtime import (
+    AdmissionDecision,
+    RequestBudgetDecision,
+    ThinkingState,
 )
 
 # P1-UX-2：TXT 队列跨重启续传所需的指纹 / 项目仓库支持
@@ -75,12 +94,32 @@ from .queue_provider import (
     ProviderLimiterRegistry,
     provider_runtime_key_for,
 )
+from .translation_execution_runtime import (
+    TranslationExecutionRuntime,
+)
 from .translation_result import BatchTranslationResult, TranslationStatus
-from .translator import TranslationRunContext, TranslatorEngine
+from .translator import TranslationRunContext, TranslatorEngine, resolve_batch_glossary
 
 logger = get_logger(__name__)
 
 _QUEUE_CLOSE_TIMEOUT_SECONDS = 10.0
+
+
+def _accepts_keyword(func, name: str) -> bool:
+    """Return whether ``func`` accepts a keyword argument ``name``.
+
+    Test doubles and legacy adapters may not implement the newest engine
+    signals.  They are still supported for scheduling; the queue simply skips
+    the optional signal instead of failing the whole attempt.
+    """
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return True
+    return name in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
+
 
 # 小模型模式与超长上下文翻译互斥（实现指南 §3.2）。与
 # ``src/core/translator.py`` 的同名消息保持一致，避免两条入口给出不同解释。
@@ -214,9 +253,15 @@ class BatchJob:
     source_lines: Tuple[str, ...]
     estimated_input_tokens: int
     run_context: TranslationRunContext
-    #: 该批允许的输出 token 额度（超长模式的输出预留）；``None`` 表示普通模式
-    #: 沿用固定预留语义。截断判断与诊断记录使用。
+    #: 预估输出需求 ``E``（旧字段只读兼容别名，不是请求额度）。
     output_budget_tokens: int | None = None
+    #: 派发时冻结的 final 预算决策；worker 直接消费其 output_token_limit。
+    budget_decision: RequestBudgetDecision | None = None
+    #: 派发时冻结的批次术语注入（实体术语方案 §8）；恢复子批次继承同一
+    #: 对象，保证"重试沿用原批快照"。BatchGlossaryInjection 或 None。
+    batch_glossary: Any = None
+    recovery_depth: int = 0
+    single_attempt: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,6 +295,13 @@ class BatchOutcome:
     recommended_action: str | None = None
     error_retryable: bool = False
     correlation_id: str | None = None
+    recoverable_partial: bool = False
+    output_truncated: bool = False
+    finish_reason: str | None = None
+    #: Typed capacity rejection: no verbatim retry, but bounded content split.
+    capacity_recoverable: bool = False
+    #: One non-blocking "thinking may be slow" notice for this attempt.
+    thinking_notice: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,6 +356,8 @@ class QueueTaskSnapshot:
     requested_context_tokens: int | None = None
     effective_context_tokens: int | None = None
     budget_limited: bool = False
+    #: 非阻塞“思考可能较慢”提醒；同一 attempt 不重复。
+    thinking_notice: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,6 +425,8 @@ def plan_batches(
         safety_margin_tokens=0,
         batch_budget_tokens=input_token_budget,
         max_batch_lines=policy.max_batch_lines,
+        model_max_output_tokens=run_context.max_output_tokens,
+        model_context_tokens=run_context.model_context_tokens,
     )
     protocol = compute_protocol_overhead(run_context.system_prompt or "")
     planned = plan_shared_batches(
@@ -390,6 +446,7 @@ def plan_batches(
             estimated_input_tokens=batch.estimated_input_tokens,
             run_context=run_context,
             output_budget_tokens=batch.output_budget_tokens,
+            budget_decision=batch.budget_decision,
         )
         for batch in planned
     ]
@@ -435,6 +492,7 @@ def plan_long_context_batches(
             estimated_input_tokens=batch.estimated_input_tokens,
             run_context=run_context,
             output_budget_tokens=batch.output_budget_tokens,
+            budget_decision=batch.budget_decision,
         )
         for batch in planned
     ]
@@ -448,6 +506,7 @@ def execute_batch_job(
     engine: TranslatorEngine,
     cancel_event: threading.Event,
     limiter: ProviderLimiter,
+    execution_runtime: TranslationExecutionRuntime | None = None,
 ) -> BatchOutcome:
     """执行一个 BatchJob，返回不可变 BatchOutcome（§5.1）。
 
@@ -493,9 +552,35 @@ def execute_batch_job(
     if _api is not None and hasattr(_api, "set_on_retryable_response"):
         _api.set_on_retryable_response(_on_retryable)
 
+    # The attempt-level observation sink is installed once by the Coordinator.
+    # Here we only take (at most once) the pending non-blocking notice.
+    def _take_notice() -> str | None:
+        return execution_runtime.consume_notice() if execution_runtime is not None else None
+
     try:
         # 复用 engine._translate_batch 的协议构造、行号标记解析和 Hunyuan 路径。
         # progress_callback 置空：Coordinator 从 Snapshot 驱动 UI，不接收逐 token 回调。
+        translate_kwargs: dict[str, Any] = {}
+        if _accepts_keyword(engine._translate_batch, "budget_decision"):
+            translate_kwargs["budget_decision"] = job.budget_decision
+        if _accepts_keyword(engine._translate_batch, "execution_runtime"):
+            translate_kwargs["execution_runtime"] = execution_runtime
+        # 实体术语方案 §8：批次派发时取一次不可变规则快照，预算按实际渲染
+        # 的提示词重建；恢复子批次沿用 Job 携带的原批快照（§8/审核发现 4）。
+        if _accepts_keyword(engine._translate_batch, "batch_glossary"):
+            batch_glossary = getattr(job, "batch_glossary", None)
+            if batch_glossary is None:
+                batch_glossary = resolve_batch_glossary(job.run_context, batch_lines)
+            if batch_glossary is not None:
+                translate_kwargs["batch_glossary"] = batch_glossary
+                if _accepts_keyword(engine.prepare_request_budget, "system_prompt"):
+                    translate_kwargs["budget_decision"] = engine.prepare_request_budget(
+                        batch_lines,
+                        run_context=job.run_context,
+                        execution_runtime=execution_runtime,
+                        system_prompt=(job.run_context.system_prompt or "")
+                        + batch_glossary.system_prompt,
+                    )
         result: BatchTranslationResult = engine._translate_batch(
             batch_lines,
             lambda *_: None,
@@ -503,8 +588,41 @@ def execute_batch_job(
             len(batch_lines),
             emit_stream_progress=False,
             run_context=job.run_context,
+            **translate_kwargs,
         )
         request_seconds = time.monotonic() - started_at
+
+        metadata_getter = getattr(_api, "last_request_metadata", None)
+        raw_metadata = metadata_getter() if callable(metadata_getter) else {}
+        metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
+        decision = job.budget_decision
+        logger.info(
+            "queue_batch task=%s attempt=%s batch=%s depth=%s rows=%s first_index=%s last_index=%s "
+            "input_est=%s output_est=%s output_need=%s output_limit=%s branch=%s thinking=%s "
+            "revision=%s policy=%s input_digest=%s preview=%s local_tpm_scope=input_only "
+            "finish=%s usage=%s missing=%s seconds=%.3f",
+            job.task_id,
+            job.attempt_id,
+            job.batch_id,
+            job.recovery_depth,
+            len(job.source_indices),
+            min(job.source_indices, default=-1),
+            max(job.source_indices, default=-1),
+            job.estimated_input_tokens,
+            job.output_budget_tokens,
+            decision.estimated_output_tokens if decision is not None else None,
+            metadata.get("max_tokens"),
+            decision.branch.value if decision is not None else None,
+            decision.thinking_state.value if decision is not None else None,
+            decision.observation_revision if decision is not None else None,
+            decision.policy_version if decision is not None else None,
+            decision.input_digest if decision is not None else None,
+            decision.preview if decision is not None else None,
+            result.finish_reason,
+            metadata.get("usage"),
+            len(result.failed_indices),
+            request_seconds,
+        )
 
         # 结果上报：成功（含 PARTIAL 也算请求成功，只是部分行缺失）
         limiter.record_success()
@@ -524,6 +642,10 @@ def execute_batch_job(
             request_seconds=request_seconds,
             error_message=result.error_message,
             cancelled=(result.status == TranslationStatus.CANCELLED),
+            recoverable_partial=(result.status == TranslationStatus.PARTIAL),
+            output_truncated=result.output_truncated,
+            finish_reason=result.finish_reason,
+            thinking_notice=_take_notice(),
         )
 
     except TranslationCancelled:
@@ -541,24 +663,69 @@ def execute_batch_job(
             request_seconds=request_seconds,
             error_message="cancelled",
             cancelled=True,
+            thinking_notice=_take_notice(),
+        )
+    except TranslationResponseIncomplete as exc:
+        return BatchOutcome(
+            task_id=job.task_id,
+            attempt_id=job.attempt_id,
+            batch_id=job.batch_id,
+            source_indices=job.source_indices,
+            translated_lines=tuple("" for _ in batch_lines),
+            failed_relative_indices=tuple(range(len(batch_lines))),
+            retry_count=_retry_count,
+            rate_limited=False,
+            retry_after_seconds=None,
+            request_seconds=time.monotonic() - started_at,
+            error_message=str(exc),
+            recoverable_partial=True,
+            thinking_notice=_take_notice(),
+        )
+
+    except TranslationContextCapacityError as exc:
+        # Typed capacity failure: no verbatim retry, bounded content split.
+        request_seconds = time.monotonic() - started_at
+        actionable = classify_error(exc)
+        log_classified_error(
+            exc,
+            actionable,
+            context={
+                "task_id": job.task_id,
+                "batch_id": job.batch_id,
+                "status_code": exc.status_code,
+                "capacity_evidence": exc.capacity_evidence_code,
+            },
+        )
+        return BatchOutcome(
+            task_id=job.task_id,
+            attempt_id=job.attempt_id,
+            batch_id=job.batch_id,
+            source_indices=job.source_indices,
+            translated_lines=tuple(),
+            failed_relative_indices=tuple(range(len(batch_lines))),
+            retry_count=_retry_count,
+            rate_limited=False,
+            retry_after_seconds=None,
+            request_seconds=request_seconds,
+            error_message=str(exc),
+            error_category=actionable.category.value,
+            error_safe_message=actionable.safe_message,
+            recommended_action=actionable.recommended_action,
+            error_retryable=actionable.retryable,
+            correlation_id=actionable.correlation_id,
+            capacity_recoverable=True,
+            thinking_notice=_take_notice(),
         )
     except TranslationRequestError as exc:
         request_seconds = time.monotonic() - started_at
         rate_limited = exc.status_code == 429
-        # Batch-D: hook already notified limiter for intermediate retry 429s.
-        # Only notify here if no hook notification occurred (e.g. max_attempts=1
-        # or the final attempt after retries exhausted without hook firing).
-        if _retry_count == 0:
-            if rate_limited:
-                # 立即上报 429，让共享 Limiter 在 Provider 范围统一 cooldown（§8.2）
-                limiter.record_rate_limited(
-                    retry_after_seconds=exc.retry_after_seconds,
-                )
-            elif exc.status_code in (408, 504) or "timeout" in str(exc).lower():
-                limiter.record_timeout()
-            else:
-                # 其他失败不计入限流指标，但重置成功计数阻止立即恢复
-                limiter.record_timeout()
+        # Hooks report intermediate attempts only. This exception represents
+        # the separate final failure: renew cooldown from *this* response, even
+        # if a previous response already caused a retry and its wait has ended.
+        if rate_limited:
+            limiter.record_rate_limited(retry_after_seconds=exc.retry_after_seconds)
+        else:
+            limiter.record_timeout()
         # P1-UX-3：转换为 ActionableError，记录原始异常到脱敏日志
         actionable = classify_error(exc)
         log_classified_error(
@@ -587,6 +754,7 @@ def execute_batch_job(
             recommended_action=actionable.recommended_action,
             error_retryable=actionable.retryable,
             correlation_id=actionable.correlation_id,
+            thinking_notice=_take_notice(),
         )
     except Exception as exc:  # noqa: BLE001 - Worker 边界必须兜底
         request_seconds = time.monotonic() - started_at
@@ -619,14 +787,13 @@ def execute_batch_job(
             recommended_action=actionable.recommended_action,
             error_retryable=actionable.retryable,
             correlation_id=actionable.correlation_id,
+            thinking_notice=_take_notice(),
         )
     finally:
         # Batch-D: always clear hook to avoid cross-job interference
         if _api is not None and hasattr(_api, "set_on_retryable_response"):
             _api.set_on_retryable_response(None)
-
-
-# ── 内部任务槽（Coordinator 私有，受 _lock 保护） ──────
+        # ── 内部任务槽（Coordinator 私有，受 _lock 保护） ──────
 
 
 @dataclass
@@ -693,6 +860,10 @@ class _TaskSlot:
     # 本 attempt 专属引擎/API 会话归属：该 attempt 的全部 BatchJob 复用同一实例。
     # 不进入持久化快照、日志或跨 attempt 复用。
     session_owned: bool = False
+    # 本 attempt 独有的思考观测运行时；新 attempt 创建全新实例，旧事件按身份丢弃。
+    execution_runtime: TranslationExecutionRuntime | None = None
+    # 非阻塞“思考可能较慢”提示；同一 attempt 只保留一条。
+    thinking_notice: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1455,6 +1626,48 @@ class QueueTranslationCoordinator:
             if slot.state == QueueTaskState.ERROR:
                 slot.start_requested = False
 
+    def _deliver_thinking_notice(self, task_id: str, attempt_id: str, message: str) -> None:
+        """Publish worker diagnostics immediately; never call Tk from a worker."""
+        with self._lock:
+            slot = self._tasks.get(task_id)
+            if self._closed or slot is None or slot.attempt_id != attempt_id:
+                return
+            if slot.thinking_notice is None:
+                slot.thinking_notice = message
+        self._wake_event.set()
+
+    def _glossary_runtime_for_slot(self, slot: _TaskSlot):
+        """Build the per-book glossary runtime for one task slot, or ``None``.
+
+        EPUB 任务用映射目录作为书籍身份；TXT 任务复用项目 ID。构建失败只
+        记录日志并退回全局规则，不得阻断任务启动。
+        """
+        from ..application.glossary_runtime import (
+            runtime_for_mapping_dir,
+            runtime_for_project,
+        )
+
+        try:
+            if slot.file_type == "epub" and slot.mapping_dir:
+                return runtime_for_mapping_dir(
+                    self._config_manager,
+                    slot.mapping_dir,
+                    source_lines=slot.source_lines,
+                    chapter_ids=getattr(slot.project, "line_chapter_ids", ()) or (),
+                )
+            project = slot.project
+            if project is not None and self._project_repository is not None:
+                return runtime_for_project(
+                    self._config_manager,
+                    self._project_repository.projects_dir,
+                    project.project_id,
+                    source_lines=slot.source_lines,
+                    chapter_ids=getattr(project, "line_chapter_ids", ()) or (),
+                )
+        except Exception as exc:  # noqa: BLE001 - 术语运行时失败不阻断任务
+            logger.warning("任务 %s 的本书术语运行时构建失败: %s", slot.task_id, exc)
+        return None
+
     def _prepare_attempt_locked(self, slot: _TaskSlot) -> None:
         """准备一次新的翻译尝试：生成 attempt_id、重建引擎、规划批次。
 
@@ -1480,6 +1693,37 @@ class QueueTranslationCoordinator:
         slot.finalization_scheduled = False
         slot.finalization_complete = False
         slot.final_state_hint = None
+        slot.thinking_notice = None
+        # Boundary 2: admission is resolved before planning and before any
+        # cache/HTTP work.  A denied model becomes a terminal ERROR; other
+        # tasks continue to be scheduled.
+        api_config = self._config_manager.get_api_config()
+        admission = resolve_translation_admission(api_config)
+        try:
+            require_translation_admission(admission)
+        except TranslationAdmissionError as exc:
+            slot.state = QueueTaskState.ERROR
+            slot.error_message = str(exc)
+            slot.actionable_error = classify_error(exc)
+            log_classified_error(
+                exc,
+                slot.actionable_error,
+                context={"task_id": slot.task_id, "phase": "admission"},
+            )
+            return
+        thinking_supported = supports_thinking_disable(api_config)
+        slot.execution_runtime = TranslationExecutionRuntime(
+            run_id=f"queue:{slot.task_id}",
+            attempt_id=slot.attempt_id,
+            initial_state=(
+                ThinkingState.OFF_REQUESTED if thinking_supported else ThinkingState.UNKNOWN
+            ),
+            notice_callback=lambda message, task_id=slot.task_id, attempt_id=slot.attempt_id: (
+                self._deliver_thinking_notice(task_id, attempt_id, message)
+            ),
+        )
+        # The slow-thinking notice is claimed only when a real request starts
+        # (the transport sink), so pure cache replays do not emit it.
         # 超长上下文翻译的互斥校验必须在准备阶段拦住：小模型模式强制逐行，
         # 与超长批次语义冲突，不得静默覆盖任一方设置。
         if slot.context_policy.is_long:
@@ -1500,6 +1744,9 @@ class QueueTranslationCoordinator:
             engine = TranslatorEngine(self._config_manager)
         else:
             engine = TranslatorEngine(self._config_manager, cache_dir=self._cache_dir)
+        # 实体术语方案 §5/§8：本书规则只作用于本书任务，绝不跨书污染。
+        # TXT 任务挂在项目 ID 上，EPUB 任务挂在其映射目录（书籍身份）上。
+        engine.glossary_runtime = self._glossary_runtime_for_slot(slot)
         slot.engine = engine
         slot.session_owned = True
         preparation_error: Exception | None = None
@@ -1510,20 +1757,60 @@ class QueueTranslationCoordinator:
         self._lock.release()
         try:
             engine._ensure_api()
+            # Prefer the actual transport instance's decision so the attempt
+            # snapshot and its HTTP requests share one identity digest.
+            api_admission = getattr(engine.api, "_admission", None)
+            if isinstance(api_admission, AdmissionDecision):
+                admission = api_admission
+                require_translation_admission(admission)
             preparation_stage = "run_context"
             # 超长模式：预算由任务自己的策略解析（不受全局 QueuePolicy 的行数/
             # token 上限影响），并把预算快照放进 run_context 供全部批次复用。
             # 普通模式保持原有解析顺序与语义。
+            context_kwargs: dict[str, Any] = {}
             if slot.context_policy.is_long:
                 resolved_budget = engine.resolve_run_budget(slot.context_policy)
-                run_context = engine.build_run_context(budget=resolved_budget)
                 input_token_budget = resolved_budget.batch_budget_tokens
+                context_kwargs["budget"] = resolved_budget
             else:
                 preparation_stage = "input_budget"
                 input_token_budget = engine.compute_input_token_budget(
                     self._policy.target_batch_input_tokens
                 )
-                run_context = engine.build_run_context()
+            if admission is not None and _accepts_keyword(engine.build_run_context, "admission"):
+                context_kwargs["admission"] = admission
+            if not _accepts_keyword(engine.build_run_context, "budget"):
+                context_kwargs.pop("budget", None)
+            run_context = engine.build_run_context(**context_kwargs)
+            if resolved_budget is not None:
+                logger.info(
+                    "queue_budget_context task=%s mode=%s U=%s C=%s S=%s K=%s policy=%s "
+                    "admission=%s",
+                    slot.task_id,
+                    resolved_budget.mode.value,
+                    resolved_budget.requested_context_tokens,
+                    resolved_budget.effective_context_tokens,
+                    resolved_budget.safety_margin_tokens,
+                    resolved_budget.model_max_output_tokens,
+                    resolved_budget.policy_version,
+                    admission.source.value if admission is not None else None,
+                )
+            # One attempt-level sink shared by all concurrent BatchJobs of this
+            # attempt.  It writes only to this attempt's runtime, so a later
+            # attempt or a different task can never receive these events.
+            api = getattr(engine, "api", None)
+            sink_setter = getattr(api, "set_translation_observation_sink", None)
+            if callable(sink_setter) and slot.execution_runtime is not None:
+                runtime = slot.execution_runtime
+
+                def _attempt_sink(evidence, *, _runtime=runtime):
+                    _runtime.observe(
+                        evidence,
+                        run_id=_runtime.run_id,
+                        attempt_id=_runtime.attempt_id,
+                    )
+
+                sink_setter(_attempt_sink)
         except Exception as exc:  # noqa: BLE001
             preparation_error = exc
         finally:
@@ -1610,6 +1897,8 @@ class QueueTranslationCoordinator:
                 source_lines=j.source_lines,
                 estimated_input_tokens=j.estimated_input_tokens,
                 run_context=j.run_context,
+                output_budget_tokens=j.output_budget_tokens,
+                budget_decision=j.budget_decision,
             )
             for j in jobs
         ]
@@ -1749,6 +2038,9 @@ class QueueTranslationCoordinator:
                     "failed_indices": list(slot.failed_indices),
                     "manually_edited_indices": set(slot.manually_edited_indices),
                     "completed_indices": set(slot.completed_indices),
+                    "context_mode": slot.context_policy.mode.value,
+                    "context_window_tokens": slot.context_policy.context_window_tokens,
+                    "budget": slot.resolved_budget,
                 }
                 save_fn = self._make_save_fn(slot, snapshot_data)
                 if save_fn is not None:
@@ -1806,7 +2098,9 @@ class QueueTranslationCoordinator:
                     src_indices: Tuple[int, ...] = ()
                     src_len = 0
                     if slot is not None:
-                        job = slot.in_flight_batches.pop(batch_id, None)
+                        # Keep the in-flight entry so _apply_outcome can pop
+                        # it and still run failure/completion bookkeeping.
+                        job = slot.in_flight_batches.get(batch_id)
                         if job is not None:
                             src_indices = job.source_indices
                             src_len = len(job.source_lines)
@@ -1852,9 +2146,12 @@ class QueueTranslationCoordinator:
                 return
             # attempt_id 校验：取消/重启后旧 Outcome 一律丢弃
             if outcome.attempt_id != slot.attempt_id:
-                # 即使结果属于旧 attempt，也必须释放当前 slot 对该 batch
-                # 的跟踪；否则取消后的任务会永远认为仍有 in-flight batch。
-                slot.in_flight_batches.pop(outcome.batch_id, None)
+                # 只清理确实属于该旧 attempt 的批次。新 attempt 会从 0 重新
+                # 编号 batch_id，直接 pop 会把新 attempt 正在执行的同号批次
+                # 从跟踪表里误删，导致其译文被丢弃。
+                stale_job = slot.in_flight_batches.get(outcome.batch_id)
+                if stale_job is not None and stale_job.attempt_id == outcome.attempt_id:
+                    slot.in_flight_batches.pop(outcome.batch_id, None)
                 logger.debug(
                     "丢弃过期 Outcome: task=%s batch=%s (attempt %s != current %s)",
                     outcome.task_id,
@@ -1877,24 +2174,56 @@ class QueueTranslationCoordinator:
 
             # 写回：按 source_indices 写入固定位置
             written = 0
+            committed: dict[int, str] = {}
+            failed_relative = set(outcome.failed_relative_indices)
             for rel_idx, abs_idx in enumerate(outcome.source_indices):
                 if rel_idx >= len(outcome.translated_lines):
                     break
+                if rel_idx in failed_relative or abs_idx in slot.manually_edited_indices:
+                    continue
                 translated = outcome.translated_lines[rel_idx]
                 # 成功译文非空时才覆盖（§10.1）
                 if translated and translated.strip() and abs_idx < len(slot.target_lines):
                     slot.target_lines[abs_idx] = translated.strip()
+                    committed[abs_idx] = translated.strip()
                     # P1-UX-2：显式标记完成（空字符串也可能是有效结果，
                     # 所以不依赖"译文非空"作为唯一完成信号）
+                    if abs_idx not in slot.completed_indices:
+                        written += 1
                     slot.completed_indices.add(abs_idx)
-                    written += 1
+                    if abs_idx in slot.failed_indices:
+                        slot.failed_indices.remove(abs_idx)
+
+            runtime = getattr(slot.engine, "glossary_runtime", None)
+            if committed and runtime is not None:
+                injection = job.batch_glossary
+                runtime.record_committed(
+                    committed,
+                    job.run_context.target_language,
+                    injection.rules_json(list(job.source_lines)) if injection else "",
+                    f"{job.attempt_id}:{job.batch_id}",
+                )
 
             # 失败索引（相对 -> 绝对）
             for rel_idx in outcome.failed_relative_indices:
-                if rel_idx < len(outcome.source_indices):
+                if 0 <= rel_idx < len(outcome.source_indices):
                     abs_idx = outcome.source_indices[rel_idx]
-                    if abs_idx not in slot.failed_indices:
+                    if (
+                        abs_idx not in slot.manually_edited_indices
+                        and abs_idx not in slot.failed_indices
+                    ):
                         slot.failed_indices.append(abs_idx)
+                        slot.completed_indices.discard(abs_idx)
+
+            # 非阻塞思考提醒：同一 attempt 只保留第一条，不等待人工确认。
+            if outcome.thinking_notice and slot.thinking_notice is None:
+                slot.thinking_notice = outcome.thinking_notice
+                logger.info(
+                    "queue_thinking_notice task=%s attempt=%s notice=%s",
+                    slot.task_id,
+                    slot.attempt_id,
+                    outcome.thinking_notice,
+                )
 
             # 错误消息（保留最后一次）
             if outcome.error_message and not outcome.cancelled:
@@ -1911,6 +2240,95 @@ class QueueTranslationCoordinator:
                     recommended_action=outcome.recommended_action or "",
                     retryable=outcome.error_retryable,
                     correlation_id=outcome.correlation_id or "",
+                )
+
+            # Content recovery is scheduled by the same coordinator, so every
+            # child request obeys fairness, cancellation, RPM/TPM and checkpoints.
+            # Typed capacity failures use the same bounded split without any
+            # verbatim transport retry.
+            if (
+                outcome.recoverable_partial or outcome.capacity_recoverable
+            ) and not slot.cancel_event.is_set():
+                failed_absolute = [
+                    outcome.source_indices[i]
+                    for i in sorted(failed_relative)
+                    if 0 <= i < len(outcome.source_indices)
+                    and outcome.source_indices[i] not in slot.manually_edited_indices
+                ]
+                groups = (
+                    ()
+                    if outcome.capacity_recoverable and len(failed_absolute) <= 1
+                    else plan_recovery(
+                        failed_absolute,
+                        depth=job.recovery_depth,
+                        single_attempt=job.single_attempt,
+                    )
+                )
+                used_ids = (
+                    slot.completed_batch_ids
+                    | set(slot.in_flight_batches)
+                    | {j.batch_id for j in slot.pending_batches}
+                    | {job.batch_id}
+                )
+                next_id = max(used_ids, default=-1) + 1
+                for group in groups:
+                    source = tuple(slot.source_lines[i] for i in group.indices)
+                    # Rebuild the child preview through the same budget entry;
+                    # the parent's final quota is never inherited.
+                    child_decision: RequestBudgetDecision | None = None
+                    prepare_budget = (
+                        getattr(slot.engine, "prepare_request_budget", None)
+                        if slot.engine is not None
+                        else None
+                    )
+                    if callable(prepare_budget) and slot.execution_runtime is not None:
+                        candidate_decision = prepare_budget(
+                            list(source),
+                            run_context=job.run_context,
+                            execution_runtime=slot.execution_runtime,
+                        )
+                        if isinstance(candidate_decision, RequestBudgetDecision):
+                            child_decision = replace(candidate_decision, preview=True)
+                    if child_decision is not None:
+                        child_input = child_decision.estimated_input_tokens
+                        child_output = child_decision.estimated_output_tokens
+                    else:
+                        protocol_tokens = compute_protocol_overhead(
+                            job.run_context.system_prompt or ""
+                        ).fixed_tokens
+                        basis = sum(
+                            estimate_tokens(f"[LINE_{i + 1:03d}]{line}\n")
+                            for i, line in enumerate(source)
+                        )
+                        child_input = protocol_tokens + basis
+                        child_output = (
+                            output_budget_for_batch(job.run_context.budget, basis)
+                            if job.run_context.budget is not None
+                            else None
+                        )
+                    slot.pending_batches.append(
+                        replace(
+                            job,
+                            batch_id=next_id,
+                            source_indices=group.indices,
+                            source_lines=source,
+                            estimated_input_tokens=child_input,
+                            recovery_depth=group.depth,
+                            output_budget_tokens=child_output,
+                            budget_decision=child_decision,
+                            single_attempt=group.single_attempt,
+                        )
+                    )
+                    next_id += 1
+                logger.info(
+                    "queue_recovery task=%s attempt=%s batch=%s depth=%s missing=%s children=%s finish=%s",
+                    slot.task_id,
+                    slot.attempt_id,
+                    job.batch_id,
+                    job.recovery_depth,
+                    len(failed_absolute),
+                    len(groups),
+                    outcome.finish_reason,
                 )
 
             # 标记批次完成
@@ -1954,6 +2372,9 @@ class QueueTranslationCoordinator:
             return
         # 检查点 flush 与引擎 close 可能等待磁盘、网络或线程；锁内只切换
         # 内存状态。_handle_terminal_tasks 会将资源交给独立 finalizer。
+        if not slot.failed_indices:
+            slot.error_message = None
+            slot.actionable_error = None
         slot.final_state_hint = (
             QueueTaskState.PARTIAL if slot.failed_indices else QueueTaskState.COMPLETED
         )
@@ -1994,6 +2415,7 @@ class QueueTranslationCoordinator:
                 self._finalize_task_resources,
                 checkpoint,
                 engine,
+                close_checkpoint=False,
             )
             future.add_done_callback(lambda _future: self._wake_event.set())
             self._finalizing[future] = task_id
@@ -2002,8 +2424,15 @@ class QueueTranslationCoordinator:
     def _finalize_task_resources(
         checkpoint: CheckpointCoordinator | None,
         engine: TranslatorEngine | None,
+        *,
+        close_checkpoint: bool = True,
     ) -> tuple[bool, str | None]:
-        """Flush persistence and close runtime resources without coordinator lock."""
+        """Flush persistence and close runtime resources without coordinator lock.
+
+        A terminal attempt retains the task's checkpoint for restart and manual
+        edits. Only task removal or queue shutdown closes that coordinator, so
+        all attempts share the same single-flight writer and generation order.
+        """
         checkpoint_ok = True
         checkpoint_error: str | None = None
         if checkpoint is not None:
@@ -2013,12 +2442,17 @@ class QueueTranslationCoordinator:
             except Exception as exc:  # noqa: BLE001
                 checkpoint_ok = False
                 checkpoint_error = str(exc)
-            try:
-                checkpoint.close()
-            except Exception as exc:  # noqa: BLE001
-                checkpoint_ok = False
-                checkpoint_error = checkpoint_error or str(exc)
+            if close_checkpoint:
+                try:
+                    checkpoint.close()
+                except Exception as exc:  # noqa: BLE001
+                    checkpoint_ok = False
+                    checkpoint_error = checkpoint_error or str(exc)
         if engine is not None:
+            api = getattr(engine, "api", None)
+            sink_setter = getattr(api, "set_translation_observation_sink", None)
+            if callable(sink_setter):
+                sink_setter(None)
             try:
                 engine.close()
             except Exception as exc:  # noqa: BLE001
@@ -2187,9 +2621,58 @@ class QueueTranslationCoordinator:
         # 首个 Job 提交后才进入 RUNNING（§9.1）
         if slot.state == QueueTaskState.READY:
             slot.state = QueueTaskState.RUNNING
+        engine = slot.engine
+        # 实体术语方案 §8：派发边界冻结本批规则快照并随 Job 携带；恢复子
+        # 批次经 replace(job, ...) 继承同一对象，重试不重取（审核发现 4）。
+        if (
+            engine is not None
+            and getattr(job, "batch_glossary", None) is None
+            and _accepts_keyword(engine._translate_batch, "batch_glossary")
+        ):
+            injection = resolve_batch_glossary(job.run_context, list(job.source_lines))
+            if injection is not None:
+                job = replace(job, batch_glossary=injection)
+        prepare_budget = getattr(engine, "prepare_request_budget", None) if engine else None
+        if callable(prepare_budget) and slot.execution_runtime is not None:
+            # Freeze the final decision at the dispatch boundary.  Pending jobs
+            # may be re-decided on a later pass; submitted jobs are never
+            # retroactively changed.
+            final_decision: RequestBudgetDecision | None = None
+            try:
+                candidate_decision = prepare_budget(
+                    list(job.source_lines),
+                    run_context=job.run_context,
+                    execution_runtime=slot.execution_runtime,
+                )
+            except Exception as exc:  # noqa: BLE001 - adapter boundary
+                slot.pending_batches.appendleft(job)
+                limiter.release(consumer_id=consumer_id)
+                slot.state = QueueTaskState.ERROR
+                slot.error_message = f"准备请求预算失败：{exc}"
+                slot.actionable_error = classify_error(exc)
+                log_classified_error(
+                    exc,
+                    slot.actionable_error,
+                    context={"task_id": slot.task_id, "phase": "request_budget"},
+                )
+                return False
+            if isinstance(candidate_decision, RequestBudgetDecision):
+                final_decision = candidate_decision
+            if final_decision is not None:
+                job = replace(job, budget_decision=final_decision)
+            if final_decision is not None and final_decision.disposition.value in (
+                "split_required",
+                "unsatisfiable",
+            ):
+                logger.info(
+                    "queue_budget_preflight task=%s batch=%s disposition=%s reason=%s",
+                    slot.task_id,
+                    job.batch_id,
+                    final_decision.disposition.value,
+                    final_decision.limit_reason,
+                )
         slot.in_flight_batches[job.batch_id] = job
         # 提交到执行池（锁外执行 Worker）
-        engine = slot.engine
         if engine is None:
             slot.pending_batches.appendleft(job)
             slot.in_flight_batches.pop(job.batch_id, None)
@@ -2198,7 +2681,14 @@ class QueueTranslationCoordinator:
         cancel_event = slot.cancel_event
         # 释放锁后提交？为简化，在锁内 submit（submit 不阻塞，只入队）
         try:
-            future = self._executor.submit(execute_batch_job, job, engine, cancel_event, limiter)
+            future = self._executor.submit(
+                execute_batch_job,
+                job,
+                engine,
+                cancel_event,
+                limiter,
+                slot.execution_runtime,
+            )
         except Exception as exc:  # noqa: BLE001
             # 提交失败时尚没有 Future 可以在收割阶段释放槽位，因此必须在
             # 此处完成回滚。任务进入 ERROR，用户重新开始时会重建批次。
@@ -2336,6 +2826,9 @@ class QueueTranslationCoordinator:
                 )
                 if resolved_budget is not None:
                     project.model_snapshot.context_policy_version = resolved_budget.policy_version
+                    project.model_snapshot.max_output_tokens = (
+                        resolved_budget.model_max_output_tokens
+                    )
                 project_repo.save(project)
 
         return _save_txt_with_project
@@ -2446,6 +2939,7 @@ class QueueTranslationCoordinator:
                 else None
             ),
             budget_limited=bool(slot.resolved_budget and slot.resolved_budget.is_limited),
+            thinking_notice=slot.thinking_notice,
         )
 
     # ── Limiter / 引擎 / 写锁 辅助 ──────────────────────
@@ -2557,6 +3051,7 @@ class QueueTranslationCoordinator:
             "error_retryable": actionable_error.retryable if actionable_error else False,
             "correlation_id": actionable_error.correlation_id if actionable_error else None,
             "failed_count": len(slot.failed_indices),
+            "thinking_notice": slot.thinking_notice,
         }
 
     def save_task_now(self, task_id: str) -> bool:
@@ -2595,6 +3090,8 @@ class QueueTranslationCoordinator:
                 return True
             slot.target_lines[row_idx] = new_value
             slot.manually_edited_indices.add(row_idx)
+            if row_idx in slot.failed_indices:
+                slot.failed_indices.remove(row_idx)
             if new_value and new_value.strip():
                 slot.completed_indices.add(row_idx)
             else:

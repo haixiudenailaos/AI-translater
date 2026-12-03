@@ -3,6 +3,7 @@
 设置窗口模块
 """
 
+import math
 import os
 import subprocess
 import sys
@@ -615,6 +616,71 @@ class SettingsWindow:
             "<Configure>", lambda event: capacity_tip.configure(wraplength=event.width - 4)
         )
 
+        ttk.Label(api_frame, text="模型最大输出（token）:").grid(
+            row=7, column=0, sticky=tk.W, padx=10, pady=(4, 10)
+        )
+        output_cap = coerce_context_window_tokens(self.api_config.get("max_output_tokens"))
+        self.model_max_output_var = tk.StringVar(value=str(output_cap) if output_cap else "")
+        ttk.Entry(api_frame, textvariable=self.model_max_output_var, width=30).grid(
+            row=7, column=1, sticky=tk.EW, padx=10, pady=(4, 10)
+        )
+        output_tip = ttk.Label(
+            api_frame,
+            text="填写服务商声明的单次输出上限；留空时使用已核验能力或自动拆批补译。",
+            foreground=COLORS["muted"],
+            justify=tk.LEFT,
+        )
+        output_tip.grid(row=8, column=0, columnspan=3, sticky=tk.EW, padx=10, pady=(0, 6))
+        output_tip.bind(
+            "<Configure>", lambda e: output_tip.configure(wraplength=max(100, e.width - 4))
+        )
+        self._output_cap_identity = (
+            self.provider_var.get(),
+            self.model_var.get(),
+            self.base_url_var.get(),
+        )
+
+        def clear_stale_output_cap(*_args):
+            identity = (self.provider_var.get(), self.model_var.get(), self.base_url_var.get())
+            if identity != self._output_cap_identity:
+                self.model_max_output_var.set("")
+                for key in (
+                    "input_price_per_million",
+                    "output_price_per_million",
+                    "price_currency",
+                ):
+                    price_var = getattr(self, key + "_var", None)
+                    if price_var is not None:
+                        price_var.set("")
+                self._output_cap_identity = identity
+
+        for variable in (self.provider_var, self.model_var, self.base_url_var):
+            variable.trace_add("write", clear_stale_output_cap)
+
+        for row, key, label in (
+            (9, "input_price_per_million", "输入单价 / 百万 token:"),
+            (10, "output_price_per_million", "输出单价 / 百万 token:"),
+        ):
+            value = self.api_config.get(key)
+            variable = tk.StringVar(value="" if value is None else str(value))
+            setattr(self, key + "_var", variable)
+            ttk.Label(api_frame, text=label).grid(row=row, column=0, sticky=tk.W, padx=10, pady=6)
+            ttk.Entry(api_frame, textvariable=variable, width=30).grid(
+                row=row, column=1, sticky=tk.EW, padx=10, pady=6
+            )
+        self.price_currency_var = tk.StringVar(value=self.api_config.get("price_currency", ""))
+        ttk.Label(api_frame, text="单价币种（如 CNY / USD）:").grid(
+            row=11, column=0, sticky=tk.W, padx=10, pady=6
+        )
+        ttk.Entry(api_frame, textvariable=self.price_currency_var, width=30).grid(
+            row=11, column=1, sticky=tk.EW, padx=10, pady=6
+        )
+        ttk.Label(
+            api_frame,
+            text="单价可全部留空；仅用于估算，请按当前模型价格填写。",
+            foreground=COLORS["muted"],
+        ).grid(row=12, column=0, columnspan=3, sticky=tk.W, padx=10, pady=6)
+
     def create_translation_tab(self, notebook):
         """创建翻译设置页面"""
         trans_frame = self._create_scrollable_tab(notebook, "翻译设置")
@@ -810,7 +876,15 @@ class SettingsWindow:
         )
         self._on_queue_concurrency_preset_changed()
 
-        self._create_long_context_section(trans_frame, start_row=11)
+        self.glossary_injection_var = tk.BooleanVar(
+            value=self.app_config.get("glossary_injection_enabled", True)
+        )
+        ttk.Checkbutton(
+            trans_frame,
+            text="启用术语注入（全局与本书；关闭后保留词表，新任务生效）",
+            variable=self.glossary_injection_var,
+        ).grid(row=11, column=0, columnspan=2, sticky=tk.W, padx=10, pady=8)
+        self._create_long_context_section(trans_frame, start_row=12)
 
     # ── 超长上下文翻译设置（实现指南 §3.1） ────────────────
 
@@ -1569,6 +1643,10 @@ class SettingsWindow:
 
             custom_config = self.api_config.copy()
             custom_config.pop("max_tokens", None)
+            # This dialog switches endpoint/model without exposing an output
+            # cap field; keeping the previous model's explicit cap would
+            # silently constrain the new endpoint.
+            custom_config["max_output_tokens"] = None
             custom_config.update(
                 {
                     "provider": OPENAI_COMPATIBLE_PROVIDER,
@@ -1669,6 +1747,15 @@ class SettingsWindow:
             base_url = normalize_openai_base_url(base_url)
             if not actual_model:
                 raise ValueError("请输入接口支持的模型名称")
+            # Updating identity before the programmatic URL write prevents the
+            # stale-cap trace from treating normalization as an endpoint edit
+            # and silently clearing the user's output capacity.
+            if hasattr(self, "_output_cap_identity"):
+                self._output_cap_identity = (
+                    self.provider_var.get(),
+                    self.model_var.get(),
+                    base_url,
+                )
             self.base_url_var.set(base_url)
 
         config = {
@@ -1684,6 +1771,34 @@ class SettingsWindow:
             if capacity is None:
                 raise ValueError("模型容量必须是不含空值/0/负数/小数的正整数 token 数")
             config["context_window_tokens"] = capacity
+        output_var = getattr(self, "model_max_output_var", None)
+        if output_var is not None:
+            raw_output = output_var.get().strip()
+            output_cap = parse_positive_int_text(raw_output) if raw_output else None
+            if raw_output and output_cap is None:
+                raise ValueError("模型最大输出必须为正整数 token 数，未知时请留空")
+            config["max_output_tokens"] = output_cap
+        price_values = []
+        for key in ("input_price_per_million", "output_price_per_million"):
+            variable = getattr(self, key + "_var", None)
+            if variable is None:
+                continue
+            text = variable.get().strip()
+            try:
+                price = float(text) if text else None
+            except ValueError as exc:
+                raise ValueError("输入和输出单价必须为非负数字，未知时请全部留空") from exc
+            if price is not None and (not math.isfinite(price) or price < 0):
+                raise ValueError("输入和输出单价必须为有限的非负数字")
+            config[key] = price
+            price_values.append(price)
+        if len(price_values) == 2 and (price_values[0] is None) != (price_values[1] is None):
+            raise ValueError("请同时填写输入、输出单价，或全部留空")
+        currency = getattr(self, "price_currency_var", None)
+        if currency is not None:
+            config["price_currency"] = currency.get().strip()[:24]
+            if any(price is not None for price in price_values) and not config["price_currency"]:
+                raise ValueError("填写单价时请同时填写币种（如 CNY / USD）")
         return config
 
     def test_connection(self):
@@ -1791,6 +1906,9 @@ class SettingsWindow:
 
             # 更新应用配置
             new_app_config = self.app_config.copy()
+            injection_var = getattr(self, "glossary_injection_var", None)
+            if injection_var is not None:
+                new_app_config["glossary_injection_enabled"] = bool(injection_var.get())
             new_app_config.pop("batch_max_input_tokens", None)
             new_app_config.pop("queue_batch_max_input_tokens", None)
             queue_preset = self.queue_concurrency_preset_var.get()
@@ -1930,12 +2048,21 @@ class SettingsWindow:
         capacity = parse_positive_int_text(capacity_var.get()) if capacity_var is not None else None
         base_url_var = getattr(self, "base_url_var", None)
         base_url = (base_url_var.get().strip() or None) if base_url_var is not None else None
+        output_var = getattr(self, "model_max_output_var", None)
+        raw_output = output_var.get().strip() if output_var is not None else ""
+        output_cap = parse_positive_int_text(raw_output) if raw_output else None
+        if raw_output and output_cap is None:
+            messagebox.showerror(
+                "保存失败", "模型最大输出必须为正整数，未知时请留空", parent=self.window
+            )
+            return
         # ENG-2：返回 SecretSaveResult，按三态分支提示
         result = self.config_manager.save_api_and_model_preset(
             preset_name,
             api_key,
             model_name,
             context_window_tokens=capacity,
+            max_output_tokens=output_cap,
             base_url=base_url,
         )
         if result.failed:
@@ -2031,6 +2158,10 @@ class SettingsWindow:
                 self.model_context_window_var.set(str(capacity))
                 self._refresh_long_context_preview()
 
+            output_var = getattr(self, "model_max_output_var", None)
+            if output_var is not None:
+                cap = coerce_context_window_tokens(preset_data.get("max_output_tokens"))
+                output_var.set(str(cap) if cap is not None else "")
             preset_window.destroy()
             messagebox.showinfo("加载成功", f"已加载预设 '{preset_name}'")
 

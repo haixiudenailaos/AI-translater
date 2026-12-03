@@ -57,7 +57,7 @@ class TranslationEventMailbox:
                     for stream_key, value in self._latest_stream.items()
                     if stream_key[0] != event.run_id
                 }
-            else:
+            elif event.kind is TranslationEventKind.BATCH_COMPLETED:
                 # BATCH_COMPLETED 清除同批次流式状态，避免终态处理后又
                 # 被残留流式快照覆盖。
                 self._latest_stream.pop(key, None)

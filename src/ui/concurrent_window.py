@@ -394,6 +394,8 @@ class ConcurrentWindow:
             failed_text = str(failed_count) if failed_count > 0 else ""
             # 优先使用脱敏 safe_message；缺失时回退 error_message；空字符串保持空
             error_summary = task.error_safe_message or task.error_message or ""
+            if not error_summary:
+                error_summary = getattr(task, "thinking_notice", None) or ""
             # 截断过长的摘要，避免挤掉其他列
             if len(error_summary) > 80:
                 error_summary = error_summary[:77] + "..."

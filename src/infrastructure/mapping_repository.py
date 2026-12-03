@@ -418,6 +418,27 @@ def load_content_mapping(mapping_dir: str) -> Tuple[List[str], List[str]]:
     return originals, translations
 
 
+def load_line_chapter_ids(mapping_dir: str | Path, sources: List[str]) -> list[str]:
+    """Read document boundaries only if they match the already loaded source."""
+    try:
+        data = read_content_mapping_snapshot(mapping_dir)
+        entries = list(data["content_mappings"].values())
+        entries.sort(key=lambda entry: int(entry["line_number"]))
+        if len(entries) != len(sources) or any(
+            int(entry["line_number"]) != index or entry.get("original_text", "") != source
+            for index, (entry, source) in enumerate(zip(entries, sources, strict=True), start=1)
+        ):
+            logger.warning("章节元数据与已载入原文不一致，跳过章节关联")
+            return [""] * len(sources)
+        return [
+            chapter if isinstance(chapter := entry.get("chapter_id"), str) else ""
+            for entry in entries
+        ]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, MappingSnapshotError) as exc:
+        logger.warning("无法读取章节元数据，保留原文继续导入: %s", exc)
+        return [""] * len(sources)
+
+
 def save_translations(mapping_dir: str, translated_lines: List[str]) -> None:
     """将译文列表按行号严格对齐保存到 content_mapping.json。
 

@@ -69,6 +69,7 @@ from ..infrastructure.mapping_repository import (
 from ..infrastructure.mapping_repository import (
     save_translations as _save_translations_impl,
 )
+from ..infrastructure.ruby_evidence import RUBY_EVIDENCE_VERSION, extract_ruby_evidence
 from ..infrastructure.segment_extractor import (
     BLOCK_TAGS as _BLOCK_TAGS,
 )
@@ -120,6 +121,8 @@ class _SoupNode(Protocol):
     name: str | None
 
     def find_all(self, *args: object, **kwargs: object) -> list["_SoupNode"]: ...
+
+    def find(self, *args: object, **kwargs: object) -> "_SoupNode | None": ...
 
     def get_text(self) -> str: ...
 
@@ -333,6 +336,7 @@ class EPUBProcessor:
                     manifest.get("source_file_size") == stat.st_size
                     and manifest.get("source_file_mtime") == stat.st_mtime
                     and manifest.get("schema_version") == IMAGE_MAPPING_SCHEMA_VERSION
+                    and manifest.get("ruby_evidence_version") == RUBY_EVIDENCE_VERSION
                 ):
                     logger.info(
                         "[import_epub] 源文件未变化（size=%s, mtime=%s），跳过重解析",
@@ -520,11 +524,31 @@ class EPUBProcessor:
         existing_translations = {}  # 按原文文本匹配（降级用）
         existing_by_locator = {}  # 按稳定定位符匹配（优先用）
         existing_by_chapter_seq = {}  # 按 chapter_id+block_index 匹配（次优先）
+        legacy_ruby_sources: dict[tuple[str, int], dict] = {}
         content_file = resolve_mapping_file(mapping_dir, "content_mapping.json")
         if content_file.exists():
             try:
                 old_data = json.loads(content_file.read_text(encoding="utf-8"))
                 old_mappings = old_data.get("content_mappings", {})
+                # An evidence-only upgrade must not rewrite legacy ruby text,
+                # even if a different BeautifulSoup version handles rt differently.
+                # Reuse positions only after proving the EPUB bytes are identical.
+                old_hash = old_data.get("project_info", {}).get("source_content_hash")
+                if (
+                    old_hash
+                    and any("ruby_evidence" not in item for item in old_mappings.values())
+                    and old_hash == self._compute_file_hash(epub_path_obj)
+                ):
+                    for item in old_mappings.values():
+                        chapter = item.get("chapter_id")
+                        block = item.get("block_index")
+                        if (
+                            "ruby_evidence" not in item
+                            and isinstance(chapter, str)
+                            and isinstance(block, int)
+                            and item.get("original_text")
+                        ):
+                            legacy_ruby_sources[(chapter, block)] = item
                 for _key, item in old_mappings.items():
                     _raise_if_epub_import_cancelled(cancel_requested)
                     original = item.get("original_text", "")
@@ -609,12 +633,19 @@ class EPUBProcessor:
 
                             # 提取文本（递归获取所有文本，因为此时确认没有块级子标签）
                             text = (node.get_text() or "").strip()
+                            legacy_source = legacy_ruby_sources.get(
+                                (base_name, block_index_in_chapter)
+                            )
+                            if legacy_source is not None and node.find("ruby") is not None:
+                                text = legacy_source["original_text"]
                             if text:
                                 # 使用全局行号作为键（采用6位数字填充）
                                 cid = f"line_{global_line_number:06d}"
 
                                 # BUG-003：计算稳定定位符
                                 checksum = self._source_checksum(text)
+                                if legacy_source is not None and node.find("ruby") is not None:
+                                    checksum = legacy_source.get("source_checksum") or checksum
                                 locator = f"{base_name}|{block_index_in_chapter}|{checksum}"
 
                                 # BUG-003：按优先级匹配旧译文
@@ -665,6 +696,7 @@ class EPUBProcessor:
                                     "chapter_id": base_name,
                                     "block_index": block_index_in_chapter,  # BUG-003：章节内块索引
                                     "source_checksum": checksum,  # BUG-003：原文校验和
+                                    "ruby_evidence": extract_ruby_evidence(node),
                                     "translated_at": translated_at,  # 保留翻译时间戳
                                 }
                                 global_line_number += 1
@@ -878,6 +910,7 @@ class EPUBProcessor:
                     "source_file_size": project_info["source_file_size"],
                     "source_file_mtime": project_info["source_file_mtime"],
                     "schema_version": IMAGE_MAPPING_SCHEMA_VERSION,
+                    "ruby_evidence_version": RUBY_EVIDENCE_VERSION,
                     "image_count": len(images_mapping),
                 },
             )

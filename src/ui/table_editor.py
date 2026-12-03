@@ -16,7 +16,8 @@ class TableCellEditor:
         editor = TableCellEditor(tree, editable_columns={1, 2}, on_save=my_callback)
         tree.bind('<Double-Button-1>', editor.on_double_click)
 
-    on_save(item_id, col_index, old_value, new_value) 在值变更时被调用。
+    on_save(item_id, col_index, old_value, new_value) 在值变更时被调用；
+    notify_unchanged_columns 可为需要登记人工确认的列启用同值提交。
     """
 
     def __init__(
@@ -25,11 +26,13 @@ class TableCellEditor:
         *,
         editable_columns: set | None = None,
         on_save: Callable | None = None,
+        notify_unchanged_columns: set[int] | None = None,
         font: tuple = ("微软雅黑", 10),
     ):
         self.tree = tree
         self.editable_columns = editable_columns or {1, 2}
         self.on_save = on_save
+        self.notify_unchanged_columns = notify_unchanged_columns or set()
         self.font = font
 
         self.edit_entry: tk.Entry | None = None
@@ -125,7 +128,7 @@ class TableCellEditor:
 
         self._destroy_entry()
 
-        if old_value != new_value and self.on_save:
+        if self.on_save and (old_value != new_value or col_idx in self.notify_unchanged_columns):
             self.on_save(item_id, col_idx, old_value, new_value)
 
     def cancel(self):

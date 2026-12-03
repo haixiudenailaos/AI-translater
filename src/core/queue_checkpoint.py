@@ -91,8 +91,9 @@ class _TaskSaveState:
 class CheckpointCoordinator:
     """单任务检查点协调器：single-flight + debounce 原子保存。
 
-    生命周期由 ``QueueTranslationCoordinator`` 管理：每任务一个实例，
-    在任务移除/终态时 ``close()``。
+    生命周期由 ``QueueTranslationCoordinator`` 管理：每任务一个实例。
+    单次翻译终态只 flush，供续跑和详情编辑继续使用；任务移除或队列关闭时
+    才 ``close()``。空闲保存线程自行退出，不占用等待线程。
     """
 
     def __init__(
@@ -227,10 +228,11 @@ class CheckpointCoordinator:
             self._state.closed = True
             self._state.wake_event.set()
             self._ensure_save_thread_locked()
+            save_thread = self._save_thread
         # 等待保存线程结束。
-        if self._save_thread is not None:
-            self._save_thread.join(timeout=max(0.0, timeout))
-            if self._save_thread.is_alive():
+        if save_thread is not None:
+            save_thread.join(timeout=max(0.0, timeout))
+            if save_thread.is_alive():
                 logger.warning(
                     "任务 %s 检查点保存线程在 close 后仍未退出",
                     self._task_id,
@@ -255,13 +257,22 @@ class CheckpointCoordinator:
             # 取下一个待保存快照（带 debounce 等待）。
             snapshot = self._await_next_snapshot()
             if snapshot is None:
-                return  # 已关闭且无待保存
+                with self._lock:
+                    # A new generation may have cleared terminal failure after
+                    # _await_next_snapshot decided to stop. Keep ownership and
+                    # process it rather than leaving the new snapshot stranded.
+                    if self._state.dirty and not self._state.failed_terminal:
+                        continue
+                    self._save_thread = None
+                    return
             self._execute_save(snapshot)
             # 保存完成后检查是否又有新 dirty；若有则继续循环。
             with self._lock:
-                if self._state.closed and not self._state.dirty:
-                    return
                 if not self._state.dirty:
+                    # Release ownership under the same lock as the exit
+                    # decision. The OS thread may still be alive, but it will
+                    # never save again; a producer must start its successor.
+                    self._save_thread = None
                     return
 
     def _await_next_snapshot(self) -> CheckpointSnapshot | None:

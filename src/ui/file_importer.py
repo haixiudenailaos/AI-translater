@@ -18,7 +18,7 @@ from ..application.document_session import (
 )
 from ..application.translation_document import TranslationDocument
 from ..core.epub_processor import EpubImportCancelled
-from ..infrastructure.mapping_repository import resolve_mapping_file
+from ..infrastructure.mapping_repository import load_line_chapter_ids, resolve_mapping_file
 from ..utils.logger import get_logger
 from .ui_callback_mailbox import TkUICallbackPump, UICallbackMailbox
 
@@ -404,6 +404,7 @@ class FileImporter:
                 mapping_dir=new_mapping_dir,
                 source_lines=originals,
                 target_lines=translations,
+                line_chapter_ids=load_line_chapter_ids(new_mapping_dir, originals),
             )
             return ImportResult.success(session)
         except EpubImportCancelled:

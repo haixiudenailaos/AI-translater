@@ -16,18 +16,25 @@ from typing import Callable, List, Tuple
 
 from ..application.error_handling import (
     ActionableError,
+    ErrorCategory,
     RetryPolicy,
     classify_error,
     log_classified_error,
+    make_correlation_id,
 )
 from ..application.export_job import ExportJob, ExportProgress, ExportResult, TextExportJob
+from ..application.translation_admission import ADMISSION_DENIAL_MARKER
 from ..application.translation_document import TranslationDocument
 from ..application.translation_events import (
     TranslationEventKind,
     TranslationProgressEvent,
 )
 from ..config.translation_profile import SMALL_MODEL_MODE_CONFIG_KEY
-from ..core.translation_result import BatchTranslationResult, TranslationStatus
+from ..core.translation_result import (
+    BatchTranslationResult,
+    TranslationRequestError,
+    TranslationStatus,
+)
 from ..domain.epub_export import (
     BilingualExportReport,
     EpubDocumentSnapshot,
@@ -35,6 +42,8 @@ from ..domain.epub_export import (
     EpubTextMode,
     resolve_language_tag,
 )
+from ..domain.errors import CONTEXT_CAPACITY_MARKER
+from ..domain.glossary import normalize_target_language
 from ..domain.translation_policy import ContextMode, TranslationContextPolicy
 from ..utils.logger import get_logger
 from .export_helpers import (
@@ -50,7 +59,7 @@ from .translation_table_adapter import TranslationTableAdapter
 
 logger = get_logger(__name__)
 
-# BUG-004：自动查漏单行/单批最多补译次数
+# 兼容旧命名：仅限制连续没有新增可信译文的查漏轮数，不是总轮数或单行重试数。
 MAX_MISSING_CHECK_ROUNDS = 2
 
 # PERF：事件泵默认刷新间隔（20 次/秒，满足"不超过 25 次/秒"的验收标准）
@@ -114,6 +123,7 @@ class TranslationController:
         long_context_btn=None,
         capture_export_snapshot: Callable[[], EpubDocumentSnapshot] | None = None,
         get_session_id: Callable[[], str | None] | None = None,
+        get_chapter_ids: Callable[[], tuple[str, ...]] | None = None,
     ):
         self.root = root
         self.config_manager = config_manager
@@ -164,6 +174,9 @@ class TranslationController:
         # BUG-004：自动查漏轮次计数与失败索引记录
         self._missing_check_rounds = 0
         self._last_missing_failed_indices = []
+        # 本次运行冻结的上下文策略；补译必须继承当前运行，不能沿用上一次
+        # 超长运行的策略。工作线程在取走 run 策略后刷新该值。
+        self._missing_context_policy: TranslationContextPolicy | None = None
         self._missing_retry_policy = RetryPolicy(max_attempts=MAX_MISSING_CHECK_ROUNDS)
 
         # Continuation mode flags
@@ -208,6 +221,7 @@ class TranslationController:
         # 双语导出使用主线程快照回调，任务槽在终态被消费前保持占用。
         self._capture_export_snapshot = capture_export_snapshot
         self._get_session_id = get_session_id or (lambda: None)
+        self._get_chapter_ids = get_chapter_ids or (lambda: ())
         self._export_session_id: str | None = None
         self._export_report_queue: queue.SimpleQueue[BilingualExportReport] | None = None
         # 每个 run_id 冻结的上下文策略（None = 普通模式）。工作线程按 run_id
@@ -330,6 +344,47 @@ class TranslationController:
             self._retire_run(self._current_run_id)
         self._current_run_id = run_id
         self._current_mode = mode
+        document = getattr(self, "_document", None)
+        self._write_document = document
+        self._activity_sources = tuple(document.source_lines()) if document is not None else ()
+        self._activity_chapters = getattr(self, "_get_chapter_ids", lambda: ())()
+        self._write_rows = (
+            tuple(
+                (document.row(i), document.row(i).edit_revision) for i in range(document.row_count)
+            )
+            if document is not None
+            else ()
+        )
+        session_getter = getattr(self, "_get_session_id", lambda: None)
+        self._write_session_id = session_getter()
+        self._skipped_write_indices: set[int] = set()
+        self._active_glossary_runtime = None
+        config_manager = getattr(self, "config_manager", None)
+        getter = getattr(config_manager, "get_app_config", None)
+        raw_config = getter() if callable(getter) else {}
+        config = raw_config if isinstance(raw_config, dict) else {}
+        self._result_target_language = normalize_target_language(
+            str(config.get("target_language", "")) if isinstance(config, dict) else ""
+        )
+        self._write_glossary_runtime = None
+        self._write_glossary_digest = ""
+        if (
+            mode in ("retranslate", "term_recheck")
+            and config_manager is not None
+            and config.get("glossary_injection_enabled", True)
+        ):
+            from ..application.glossary_runtime import GlossaryRuntime, runtime_for_mapping_dir
+
+            mapping_getter = getattr(self, "get_mapping_dir", None)
+            raw_mapping = mapping_getter() if callable(mapping_getter) else None
+            mapping_dir = str(raw_mapping) if raw_mapping else None
+            runtime = runtime_for_mapping_dir(config_manager, mapping_dir) or GlossaryRuntime(
+                config_manager
+            )
+            self._write_glossary_runtime = runtime
+            self._write_glossary_digest = runtime.snapshot(
+                self._result_target_language
+            ).execution_digest()
         return run_id
 
     def start_translation(self, *, context_policy: TranslationContextPolicy | None = None):
@@ -352,6 +407,7 @@ class TranslationController:
             messagebox.showwarning("配置警告", "请先配置API设置")
             self.open_settings()
             return
+        self._missing_context_policy = context_policy
         action = "long_context" if (context_policy and context_policy.is_long) else "full"
         if not self._confirm_preflight(action):
             return
@@ -491,6 +547,41 @@ class TranslationController:
         )
         translation_thread.daemon = True
         translation_thread.start()
+
+    def retranslate_indices(self, indices, run_label: str = "term_recheck") -> bool:
+        """实体术语方案 §10：只重译给定行，不触碰其他任何内容。
+
+        启动时冻结逐行身份与编辑版本；提交时再次核对，拒绝过期结果。
+        结果沿用 ``_continue_missing_indices`` 的稀疏映射写回。
+        """
+        if not self._can_start_translation():
+            return False
+        source_lines, _target_lines = self.get_table_data()
+        valid = [
+            index
+            for index in indices
+            if isinstance(index, int)
+            and 0 <= index < len(source_lines)
+            and source_lines[index].strip()
+        ]
+        if not valid:
+            return False
+
+        self.is_translating = True
+        self._set_control_states(tk.DISABLED, tk.DISABLED, tk.NORMAL)
+        self._continue_start_line = 0
+        self._continue_missing_indices = list(valid)
+
+        run_id = self._new_run_id(run_label)
+        self._start_liveness_ticker(f"正在重译 {len(valid)} 行…")
+        source_content = "\n".join(source_lines[index] for index in valid)
+        self._run_context_policies[run_id] = None
+        translation_thread = threading.Thread(
+            target=self._translate_worker, args=(source_content, run_id)
+        )
+        translation_thread.daemon = True
+        translation_thread.start()
+        return True
 
     def continue_translation(self):
         """继续翻译（R2-BUG-014：只处理真正缺失的行，不覆盖已有译文）
@@ -677,6 +768,35 @@ class TranslationController:
         translation_thread.daemon = True
         translation_thread.start()
 
+    def _prepare_glossary_runtime(self) -> None:
+        """实体术语方案 §8：翻译开始前把本书规则运行时挂到引擎。
+
+        通过 ``translator.get()`` 直接设置引擎属性——LazyService 的
+        ``__getattr__`` 只转发读取，实例上的赋值不会到达被包装的引擎。
+        """
+        getter = getattr(self, "get_mapping_dir", None)
+        mapping_dir = str(getter()) if callable(getter) and getter() is not None else None
+        runtime = None
+        if mapping_dir:
+            from ..application.glossary_runtime import runtime_for_mapping_dir
+
+            try:
+                runtime = runtime_for_mapping_dir(
+                    self.config_manager,
+                    mapping_dir,
+                    source_lines=getattr(self, "_activity_sources", ()),
+                    chapter_ids=getattr(self, "_activity_chapters", ()),
+                )
+            except Exception as exc:  # noqa: BLE001 - 术语运行时失败不阻断翻译
+                logger.warning("构建本书术语运行时失败，本次运行使用全局词表: %s", exc)
+        try:
+            engine = self.translator.get()
+            if engine is not None and hasattr(engine, "glossary_runtime"):
+                engine.glossary_runtime = runtime
+            self._active_glossary_runtime = runtime
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("同步本书术语运行时失败: %s", exc)
+
     def _translate_worker(self, content, run_id):
         """全文翻译工作线程。
 
@@ -690,7 +810,12 @@ class TranslationController:
         在途运行。
         """
         try:
+            self._prepare_glossary_runtime()
             context_policy = self._take_run_context_policy(run_id)
+            # The follow-up missing check must inherit *this* run's policy.
+            # Retranslate/continue runs carry no policy, which resets any stale
+            # long-context snapshot left by an earlier full run.
+            self._missing_context_policy = context_policy
             if context_policy is not None and context_policy.is_long:
                 self.translator.translate_long_context_mode(
                     content,
@@ -713,6 +838,7 @@ class TranslationController:
     def _translate_selected_worker(self, content, run_id):
         """选中行翻译工作线程。只调用 ``mailbox.publish()``。"""
         try:
+            self._prepare_glossary_runtime()
             self.translator.translate_fast_mode(
                 content,
                 lambda progress, data: self._publish_progress_event(progress, data, run_id),
@@ -745,7 +871,13 @@ class TranslationController:
         batch_start = int(batch_data.get("batch_start", 0))
         expected_lines = int(batch_data.get("expected_lines", 0))
 
-        if is_streaming:
+        if batch_data.get("notice_only"):
+            kind = TranslationEventKind.NOTICE
+            translated_lines = ()
+            stream_lines = ()
+            stream_start_line = 0
+            completed_lines = 0
+        elif is_streaming:
             stream_lines, stream_start_line = self._get_stream_snapshot(batch_data)
             translated_lines: tuple[str, ...] = ()
             completed_lines = int(batch_data.get("completed_lines", len(stream_lines)))
@@ -768,7 +900,8 @@ class TranslationController:
             stream_lines=tuple(stream_lines),
             translated_lines=translated_lines,
             display_batch_start=batch_data.get("display_batch_start"),
-            message=batch_data.get("message"),
+            message=batch_data.get("thinking_notice") or batch_data.get("message"),
+            glossary_rules_json=str(batch_data.get("glossary_rules_json", "")),
         )
         self._mailbox.publish(event)
 
@@ -837,7 +970,9 @@ class TranslationController:
         4. 标记自动保存 dirty
         """
         if progress >= 0:
-            self.progress_var.set(progress)
+            # A finished batch may still contain failed rows; only the
+            # terminal handler can confirm the document is complete.
+            self.progress_var.set(min(99.0, progress))
             # PERF-002：移除 update_idletasks()，让 Tk 事件循环自然刷新
 
         if not batch_data or not isinstance(batch_data, dict):
@@ -947,6 +1082,25 @@ class TranslationController:
         if event.run_id != self._current_run_id:
             return
 
+        # Non-blocking diagnostic notice (e.g. thinking mode may be slow).
+        # It never pauses the run and never asks for confirmation.  Only
+        # progress events are eligible: terminal failure messages go through
+        # the existing sanitized failure path.
+        if (
+            event.kind
+            in (
+                TranslationEventKind.STREAM,
+                TranslationEventKind.BATCH_COMPLETED,
+                TranslationEventKind.NOTICE,
+            )
+            and event.message
+            and callable(getattr(self, "status_updater", None))
+        ):
+            self.status_updater(event.message)
+
+        if event.kind is TranslationEventKind.NOTICE:
+            return
+
         if event.kind is TranslationEventKind.STREAM:
             self._note_stream_activity()
             self._dispatch_stream_event(event)
@@ -975,14 +1129,65 @@ class TranslationController:
         if not updates:
             return {}
         accepted: dict[int, str] = {}
+        committed_updates: dict[int, str] = {}
         retranslated_indices: set[int] = set()
         if self._document:
+            guard = getattr(self, "_write_rows", ())
+            session_getter = getattr(self, "_get_session_id", lambda: None)
+            session_matches = not hasattr(self, "_write_document") or (
+                self._write_document is self._document
+                and self._write_session_id == session_getter()
+            )
+            runtime = getattr(self, "_write_glossary_runtime", None)
+            rules_match = True
+            if runtime is not None:
+                snapshot = runtime.snapshot(self._result_target_language)
+                payload = getattr(self, "_committing_rules_json", "")
+                if payload:
+                    from ..application.glossary_activity import decode_rules, encode_rules
+
+                    current = {r.source: r for r in snapshot.rules}
+                    rules_match = all(
+                        r.source in current
+                        and encode_rules((r,)) == encode_rules((current[r.source],))
+                        for r in decode_rules(payload)
+                    )
+                else:
+                    rules_match = snapshot.execution_digest() == self._write_glossary_digest
             for row_index, value in updates.items():
-                if getattr(self, "_current_mode", None) == "retranslate":
-                    # 用户已明确同意覆盖；只在拿到非空新结果时解除人工保护。
+                if not 0 <= row_index < self._document.row_count:
+                    continue
+                row = self._document.row(row_index)
+                unchanged = (
+                    row_index < len(guard)
+                    and guard[row_index][0] is row
+                    and guard[row_index][1] == row.edit_revision
+                )
+                if (
+                    not session_matches
+                    or not rules_match
+                    or (hasattr(self, "_write_document") and not unchanged)
+                ):
+                    skipped = getattr(self, "_skipped_write_indices", set())
+                    skipped.add(row_index)
+                    self._skipped_write_indices = skipped
+                    updater = getattr(self, "status_updater", None)
+                    if callable(updater):
+                        updater(f"已保护 {len(skipped)} 行新编辑或过期结果，请复检后重试。")
+                    continue
+                if getattr(self, "_current_mode", None) == "retranslate" and unchanged:
+                    # 授权仅适用于启动前的内容；没有启动快照时保守保留人工译文。
                     self._document.clear_manual_flag(row_index)
                     retranslated_indices.add(row_index)
-                if self._document.update_target(row_index, value):
+                if row.manually_edited:
+                    continue
+                changed = self._document.update_target(
+                    row_index,
+                    value,
+                    target_language=getattr(self, "_result_target_language", ""),
+                )
+                committed_updates[row_index] = value
+                if changed:
                     accepted[row_index] = value
         else:
             accepted = dict(updates)
@@ -990,6 +1195,14 @@ class TranslationController:
                 retranslated_indices.update(updates)
         if retranslated_indices:
             self._on_retranslated(retranslated_indices)
+        activity_runtime = getattr(self, "_active_glossary_runtime", None)
+        if committed_updates and activity_runtime is not None:
+            activity_runtime.record_committed(
+                committed_updates,
+                getattr(self, "_result_target_language", ""),
+                getattr(self, "_committing_rules_json", ""),
+                f"{getattr(self, '_current_run_id', '')}:{getattr(self, '_committing_batch_start', 0)}",
+            )
         return accepted
 
     def _revert_streaming_preview(self) -> None:
@@ -1029,7 +1242,12 @@ class TranslationController:
             "display_batch_start": event.display_batch_start,
             "completed_lines": event.completed_lines,
         }
-        self._route_progress_render(event.overall_progress, batch_data)
+        self._committing_rules_json = event.glossary_rules_json
+        self._committing_batch_start = event.batch_start
+        try:
+            self._route_progress_render(event.overall_progress, batch_data)
+        finally:
+            self._committing_rules_json = ""
 
     def _dispatch_batch_completed_event(self, event: TranslationProgressEvent) -> None:
         """批次完成事件：转回 ``(progress, data)`` 调用模式对应的渲染方法。"""
@@ -1039,7 +1257,12 @@ class TranslationController:
             "translated_lines": list(event.translated_lines),
             "display_batch_start": event.display_batch_start,
         }
-        self._route_progress_render(event.overall_progress, batch_data)
+        self._committing_rules_json = event.glossary_rules_json
+        self._committing_batch_start = event.batch_start
+        try:
+            self._route_progress_render(event.overall_progress, batch_data)
+        finally:
+            self._committing_rules_json = ""
 
     def _route_progress_render(self, progress: float, batch_data: dict) -> None:
         """根据当前模式路由到对应的渲染方法。"""
@@ -1077,6 +1300,11 @@ class TranslationController:
                 self._handle_missing_translation_complete(result)
             else:
                 self._handle_full_translation_complete(result)
+            skipped = getattr(self, "_skipped_write_indices", set())
+            if skipped:
+                self.status_updater(
+                    f"本次翻译已结束；{len(skipped)} 行因新编辑或规则/会话变化未写入，请复检后重试。"
+                )
         finally:
             # A RUN terminal is the final reducer event for this run.  Retire
             # every residual stream/pending value before a later run starts.
@@ -1213,11 +1441,38 @@ class TranslationController:
 
         if result.is_failed:
             # 全部失败：显示错误，不触发查漏
-            self._handle_translation_failed(result.error_message or "未知错误")
+            self._handle_translation_failed(
+                result.error_message or "未知错误", result.error_status_code
+            )
             return
 
-        # 成功或部分成功
-        self.progress_var.set(100)
+        # 成功或部分成功：存在未可信完成的行时不得显示最终的 100%。
+        if result.status == TranslationStatus.PARTIAL:
+            source_lines, target_lines = self.get_table_data()
+            self._set_completed_progress(source_lines, target_lines, incomplete=True)
+        else:
+            self.progress_var.set(100)
+
+        actionable = self._classify_translation_error(
+            result.error_message, result.error_status_code
+        )
+        if actionable is not None and not actionable.retryable:
+            self.status_updater(f"翻译已停止：{actionable.safe_message}")
+            self._show_actionable_error(actionable)
+            return
+
+        if result.status == TranslationStatus.PARTIAL and result.recovery_exhausted:
+            reason = (result.error_message or "").strip()
+            self.status_updater(
+                f"自动补译已结束，仍有 {len(result.failed_indices)} 行未完成"
+                + (f"：{reason}" if reason else "")
+            )
+            messagebox.showwarning(
+                "翻译部分完成",
+                "剩余行多次尝试仍未完成，可更换模型后重试未完成行。"
+                + (f"\n\n原因：{reason}" if reason else ""),
+            )
+            return
 
         if result.status == TranslationStatus.PARTIAL:
             failed_count = len(result.failed_indices)
@@ -1225,10 +1480,6 @@ class TranslationController:
             self.status_updater(f"{operation_name}部分完成（{failed_count} 行失败）")
             # 记录失败索引用于查漏
             self._last_missing_failed_indices = list(result.failed_indices)
-            actionable = self._classify_translation_error(result.error_message)
-            if actionable is not None and not actionable.retryable:
-                self._show_actionable_error(actionable)
-                return
             if is_retranslation:
                 messagebox.showwarning(
                     "重新翻译部分完成",
@@ -1260,25 +1511,55 @@ class TranslationController:
         self._missing_check_rounds = 0
         self.root.after(500, self._start_missing_translation_check)
 
-    def _handle_translation_failed(self, error_msg: str):
+    def _set_completed_progress(self, source_lines, target_lines, *, incomplete: bool):
+        """Set terminal progress from trusted document rows, not processed batches."""
+        translatable = sum(1 for line in source_lines if line.strip())
+        translated = sum(
+            1
+            for index, line in enumerate(source_lines)
+            if line.strip() and index < len(target_lines) and target_lines[index].strip()
+        )
+        progress = translated / translatable * 100 if translatable else 100.0
+        self.progress_var.set(min(99.0, progress) if incomplete else progress)
+
+    def _handle_translation_failed(self, error_msg: str, status_code: int | None = None):
         """Restore the UI and present a safe, actionable error summary."""
         self.is_translating = False
         self._stop_liveness_ticker()
         self._set_control_states(tk.NORMAL, tk.NORMAL, tk.DISABLED)
         # P0-2：worker 异常时回退未提交的流式预览
         self._revert_streaming_preview()
-        actionable = self._classify_translation_error(error_msg) or classify_error(
+        actionable = self._classify_translation_error(error_msg, status_code) or classify_error(
             RuntimeError("未知翻译错误")
         )
         self.status_updater(f"翻译失败：{actionable.safe_message}")
         self._show_actionable_error(actionable)
 
     @staticmethod
-    def _classify_translation_error(error_message: str | None) -> ActionableError | None:
+    def _classify_translation_error(
+        error_message: str | None, status_code: int | None = None
+    ) -> ActionableError | None:
         """Classify an opaque worker message without exposing it directly to Tk."""
         if not error_message:
             return None
-        return classify_error(RuntimeError(error_message))
+        if error_message.startswith(ADMISSION_DENIAL_MARKER):
+            return ActionableError(
+                ErrorCategory.MODEL_POLICY,
+                error_message,
+                "请检查端点与模型配置，重新开始翻译任务。",
+                False,
+                make_correlation_id(),
+            )
+        if error_message.startswith(CONTEXT_CAPACITY_MARKER):
+            return ActionableError(
+                ErrorCategory.CONTEXT_CAPACITY,
+                error_message,
+                "失败行将按更小批次自动重试；若单行仍失败，请调大预算或更换模型。",
+                False,
+                make_correlation_id(),
+                capacity_recoverable=True,
+            )
+        return classify_error(TranslationRequestError(error_message, status_code=status_code))
 
     @staticmethod
     def _format_actionable_error(actionable: ActionableError) -> str:
@@ -1317,7 +1598,9 @@ class TranslationController:
         再更新文档模型和表格适配器。
         """
         if progress >= 0:
-            self.progress_var.set(progress)
+            # A finished batch may still contain failed rows; only the
+            # terminal handler can confirm the selection is complete.
+            self.progress_var.set(min(99.0, progress))
             # PERF-002：移除 update_idletasks()
 
         if not batch_data or not isinstance(batch_data, dict):
@@ -1414,40 +1697,41 @@ class TranslationController:
             messagebox.showerror("翻译错误", f"选中行翻译失败：{error_detail}")
             return
 
-        # 设置进度为100%
-        self.progress_var.set(100)
-
         if result.status == TranslationStatus.PARTIAL:
             failed_count = len(result.failed_indices)
+            # 部分完成不得显示 100%；按实际可信完成行计算。
+            source_lines, target_lines = self.get_table_data()
+            self._set_completed_progress(source_lines, target_lines, incomplete=True)
             self.status_updater(f"选中行翻译部分完成（{failed_count} 行失败）")
             messagebox.showwarning(
                 "翻译部分完成", f"选中 {selected_count} 行，其中 {failed_count} 行翻译失败。"
             )
         else:
+            self.progress_var.set(100)
             self.status_updater(f"选中的 {selected_count} 行翻译完成")
             messagebox.showinfo("翻译完成", f"已完成 {selected_count} 行的翻译")
 
     def _start_missing_translation_check(self):
-        """启动翻译查漏机制（BUG-004：增加补译次数上限）
+        """启动翻译查漏机制，连续无进展时停止。
 
         核心逻辑：
         1. 检查所有行，找出原文不为空但译文为空的行
         2. 如果存在空行，自动启动翻译
-        3. 一次最多翻译20个空行
-        4. 翻译完成后继续检查，直到所有行都翻译完成或达到补译上限
+        3. 所有缺失行交给引擎按预算规划和恢复
+        4. 成功推进不消耗失败额度，连续无进展才停止
         """
         # 如果正在翻译，跳过
         if self.is_translating:
             return
 
-        # BUG-004：达到补译上限后停止自动循环，允许用户手工重试
+        # Only consecutive rounds with no new trusted results consume this limit.
         if self._missing_check_rounds >= MAX_MISSING_CHECK_ROUNDS:
             self.status_updater(
-                f"已达到自动补译上限（{MAX_MISSING_CHECK_ROUNDS} 次），剩余空行可手动重试"
+                f"自动补译连续 {MAX_MISSING_CHECK_ROUNDS} 次无进展，剩余空行可手动重试"
             )
             messagebox.showwarning(
                 "翻译查漏",
-                f"已达到自动补译上限（{MAX_MISSING_CHECK_ROUNDS} 次）。\n"
+                f"自动补译连续 {MAX_MISSING_CHECK_ROUNDS} 次无进展。\n"
                 "仍有部分行未翻译，可点击「继续翻译」手动重试。",
             )
             self._missing_check_rounds = 0
@@ -1472,16 +1756,15 @@ class TranslationController:
             return
 
         # 有空行，开始翻译查漏
-        self._missing_check_rounds += 1
+        self._missing_before_count = len(empty_indices)
         total_empty = len(empty_indices)
         self.status_updater(
-            f"正在进行翻译查漏（第 {self._missing_check_rounds}/{MAX_MISSING_CHECK_ROUNDS} 次）："
+            f"正在补译未完成行（连续无进展 {self._missing_check_rounds}/{MAX_MISSING_CHECK_ROUNDS} 次）："
             f"发现 {total_empty} 个空行"
         )
 
-        # 一次最多翻译20个空行
-        batch_size = 20
-        current_batch_indices = empty_indices[:batch_size]
+        # 全部缺失行共用引擎的预算与恢复策略
+        current_batch_indices = empty_indices
 
         # 提取这些空行的原文
         empty_source_lines = [source_lines[i] for i in current_batch_indices]
@@ -1500,7 +1783,7 @@ class TranslationController:
         # P0-3：捕获 run_id 并传入工作线程，避免回调签名不匹配而崩溃。
         run_id = self._new_run_id("missing")
         self._start_liveness_ticker(
-            f"正在进行翻译查漏（第 {self._missing_check_rounds}/{MAX_MISSING_CHECK_ROUNDS} 次）"
+            f"正在补译未完成行（连续无进展 {self._missing_check_rounds}/{MAX_MISSING_CHECK_ROUNDS} 次）"
         )
 
         # 在新线程中执行翻译
@@ -1520,11 +1803,20 @@ class TranslationController:
         与全文、选中行 worker 保持同一模式，避免签名再次漂移。
         """
         try:
-            self.translator.translate_fast_mode(
-                content,
-                lambda progress, data: self._publish_progress_event(progress, data, run_id),
-                lambda result: self._publish_terminal_event(result, run_id),
-            )
+            policy = getattr(self, "_missing_context_policy", None)
+
+            def progress(value, data):
+                self._publish_progress_event(value, data, run_id)
+
+            def complete(result):
+                self._publish_terminal_event(result, run_id)
+
+            if policy is not None and policy.is_long:
+                self.translator.translate_long_context_mode(
+                    content, progress, complete, wallet=policy
+                )
+            else:
+                self.translator.translate_fast_mode(content, progress, complete)
         except Exception as exc:
             error_message = str(exc)
             logger.exception("翻译查漏失败")
@@ -1537,7 +1829,9 @@ class TranslationController:
         ``missing_indices`` 已存储绝对行号，直接用于模型和适配器。
         """
         if progress >= 0:
-            self.progress_var.set(progress)
+            # A completed batch may still contain failed rows. Only the
+            # terminal handler can confirm that the document is complete.
+            self.progress_var.set(min(99.0, progress))
             # PERF-002：移除 update_idletasks()
 
         if not batch_data or not isinstance(batch_data, dict):
@@ -1639,6 +1933,14 @@ class TranslationController:
         # P0-2：回退未提交的流式预览到文档值
         self._revert_streaming_preview()
 
+        source, target = self.get_table_data()
+        remaining = sum(
+            bool(line.strip()) and (i >= len(target) or not target[i].strip())
+            for i, line in enumerate(source)
+        )
+        self._set_completed_progress(source, target, incomplete=bool(remaining))
+        before = getattr(self, "_missing_before_count", remaining)
+        self._missing_check_rounds = 0 if remaining < before else self._missing_check_rounds + 1
         # 清理临时数据
         if hasattr(self, "_missing_translation_indices"):
             delattr(self, "_missing_translation_indices")
@@ -1656,14 +1958,27 @@ class TranslationController:
             return
 
         # 失败：达到上限或继续受限重试
+        actionable = self._classify_translation_error(
+            result.error_message, result.error_status_code
+        )
+        if actionable is not None and not actionable.retryable:
+            self._schedule_missing_check_retry(actionable)
+            return
+
         if result.is_failed:
             error_detail = result.error_message or "未知错误"
-            actionable = self._classify_translation_error(error_detail)
+            actionable = self._classify_translation_error(error_detail, result.error_status_code)
             if actionable is None:
                 actionable = classify_error(RuntimeError("未知翻译查漏错误"))
             self._schedule_missing_check_retry(actionable)
             return
 
+        if result.recovery_exhausted:
+            reason = (result.error_message or "").strip()
+            self.status_updater(
+                f"自动补译已结束，仍有 {remaining} 行未完成" + (f"：{reason}" if reason else "")
+            )
+            return
         # 成功或部分成功：继续检查是否还有空行
         self.root.after(1000, self._start_missing_translation_check)
 

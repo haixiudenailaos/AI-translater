@@ -18,6 +18,7 @@ import hashlib
 from typing import Dict, Tuple
 
 from ..utils.logger import get_logger
+from .ruby_evidence import extract_ruby_evidence
 
 logger = get_logger(__name__)
 
@@ -83,6 +84,7 @@ def extract_segments_from_document(
                     "chapter_id": chapter_id,
                     "block_index": block_index_in_chapter,
                     "source_checksum": checksum,
+                    "ruby_evidence": extract_ruby_evidence(node),
                 }
                 global_line_number += 1
                 block_index_in_chapter += 1

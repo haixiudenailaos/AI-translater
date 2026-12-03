@@ -158,6 +158,12 @@ class SmartCache:
             self._store.move_to_end(key)
             self._persist_locked()
 
+    def delete(self, text: str, context: Dict[str, Any] | None = None) -> None:
+        key = self._make_key(text, context)
+        with self._lock:
+            if self._store.pop(key, None) is not None:
+                self._persist_locked()
+
     def get_stats(self) -> Dict[str, Any]:
         with self._lock:
             return {

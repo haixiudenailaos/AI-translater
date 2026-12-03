@@ -184,7 +184,11 @@ class TestSmallDeclaredOutputCapacity:
         b = budget(131_072, model_max_output_tokens=4096)
         assert b.model_max_output_tokens == 4096
         # 输入额度被收紧到能容纳 4096 输出：I <= 4096 + S。
-        assert b.batch_budget_tokens == 4096 + b.safety_margin_tokens
+        assert b.batch_budget_tokens == b.effective_context_tokens - b.safety_margin_tokens
+        lines = ["x" * 400] * 300
+        assert all(
+            p.output_budget_tokens <= 4096 for p in plan_batches(lines, range(len(lines)), budget=b)
+        )
 
     def test_small_output_capacity_shrinks_batches(self):
         lines = [f"第{i}行" + "内容" * 40 for i in range(200)]

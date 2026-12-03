@@ -9,7 +9,7 @@ import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
-from typing import cast
+from typing import Any, cast
 
 from ..application.autosave import (
     CLEAN,
@@ -27,7 +27,7 @@ from ..application.context_budget import (
 )
 from ..application.document_session import SessionKind
 from ..application.preflight import PreflightSeverity, build_preflight_report
-from ..application.quality_review import inspect_quality
+from ..application.quality_review import QualitySeverity, inspect_quality
 from ..application.translation_document import TranslationDocument
 from ..application.usage import UsageStatistics
 from ..config.translation_profile import (
@@ -35,6 +35,7 @@ from ..config.translation_profile import (
     build_queue_policy_from_app_config,
 )
 from ..domain.epub_export import EpubDocumentSnapshot
+from ..domain.glossary import GlossaryRule
 from ..domain.project import TranslationProject
 from ..domain.translation import TranslationOptions
 from ..utils.logger import get_logger
@@ -214,6 +215,7 @@ class MainWindow:
             ),
             capture_export_snapshot=self.capture_epub_export_snapshot,
             get_session_id=lambda: self.file_importer.session.session_id,
+            get_chapter_ids=lambda: tuple(self.file_importer.session.line_chapter_ids or ()),
         )
 
         # PERF §8：自动保存协调器（generation 状态机 + 单飞 + debounce）。
@@ -415,6 +417,7 @@ class MainWindow:
         tools_menu = tk.Menu(menu_bar, tearoff=0)
         tools_menu.add_command(label="批量翻译队列...", command=self.open_concurrent)
         tools_menu.add_command(label="术语库", command=self.open_glossary)
+        tools_menu.add_command(label="本书术语复检", command=self.run_book_term_recheck)
         tools_menu.add_separator()
         tools_menu.add_command(label="设置", command=self.open_settings)
         menu_bar.add_cascade(label="工具", menu=tools_menu)
@@ -512,7 +515,10 @@ class MainWindow:
 
         # 单元格编辑
         self._cell_editor = TableCellEditor(
-            self.translation_table, editable_columns={1, 2}, on_save=self._on_cell_edited
+            self.translation_table,
+            editable_columns={1, 2},
+            on_save=self._on_cell_edited,
+            notify_unchanged_columns={2},
         )
         self.translation_table.bind("<Double-Button-1>", self._cell_editor.on_double_click)
         self.translation_table.bind("<F2>", lambda _event: self.open_context_editor())
@@ -855,7 +861,7 @@ class MainWindow:
         if not values or col_idx >= len(values):
             return
         old_value = values[col_idx]
-        if old_value == value:
+        if old_value == value and not (col_idx == 2 and record):
             return
         values[col_idx] = value
         self.translation_table.item(item_id, values=values)
@@ -1159,11 +1165,28 @@ class MainWindow:
 
     def run_quality_check(self):
         project = self._build_runtime_project()
-        report = inspect_quality(project, glossary_terms=self._glossary_pairs())
+        language = str(self.config_manager.get_app_config().get("target_language", ""))
+        # getattr 回退兼容最小构造的测试替身。
+        rules_getter = getattr(self, "_effective_glossary_rules", None)
+        raw_rules: object = rules_getter() if callable(rules_getter) else ()
+        glossary_terms: tuple[GlossaryRule, ...] = (
+            cast("tuple[GlossaryRule, ...]", raw_rules)
+            if callable(rules_getter)
+            else self.config_manager.get_glossary_rules(language)
+        )
+        report = inspect_quality(
+            project,
+            glossary_terms=glossary_terms,
+            target_language=language,
+        )
         issues = []
         for issue in report.issues:
             item = self._table_adapter.item_id(issue.line_index)
-            if item is not None:
+            if (
+                item is not None
+                and issue.severity is not QualitySeverity.INFO
+                and item not in issues
+            ):
                 issues.append(item)
         self._quality_issue_items = set(issues)
         # 新手指导：通知质检已接触，不自动把总状态改为 completed
@@ -1176,10 +1199,11 @@ class MainWindow:
             self.translation_table.selection_set(issues[0])
             self.translation_table.see(issues[0])
             self.update_status(
-                f"质检发现 {len(issues)} 行问题（错误 {report.error_count}，可在筛选中查看）"
+                f"质检发现 {len(issues)} 行问题（错误 {report.error_count}，可在筛选中查看）；"
+                f"词形/分词待核 {report.glossary_review_lines} 行"
             )
         else:
-            self.update_status("质检完成，未发现需要处理的问题")
+            self.update_status(f"质检完成，词形/分词待人工复核 {report.glossary_review_lines} 行")
 
     def _build_runtime_project(self) -> TranslationProject:
         source_lines = self._document.source_lines()
@@ -1195,6 +1219,10 @@ class MainWindow:
             if self._document.is_manually_edited(index)
         }
         completed_indices.update(manually_edited_indices)
+        session = getattr(getattr(self, "file_importer", None), "session", None)
+        chapter_ids: list[str] = list(getattr(session, "line_chapter_ids", ()))
+        if len(chapter_ids) != len(source_lines):
+            chapter_ids = []
         return TranslationProject(
             project_id="active-session",
             source_path=str(source_path or ""),
@@ -1202,12 +1230,17 @@ class MainWindow:
             file_type="epub" if mapping_dir else "txt",
             mapping_dir=str(mapping_dir or ""),
             original_lines=source_lines,
+            line_chapter_ids=chapter_ids,
             translated_lines=target_lines,
             manually_edited_indices=manually_edited_indices,
             completed_indices=completed_indices,
         )
 
     def _glossary_pairs(self) -> tuple[tuple[str, str], ...]:
+        getter = getattr(type(self.config_manager), "get_glossary_rules", None)
+        if callable(getter):
+            rules = self._effective_glossary_rules()
+            return tuple((rule.source, rule.target) for rule in rules)
         terms = self.config_manager.get_glossary().get("terms", [])
         if not isinstance(terms, list):
             return ()
@@ -1884,10 +1917,198 @@ class MainWindow:
         if onboarding is not None:
             onboarding.start(force=True)
 
+    def _current_book_glossary_store(self):
+        """Resolve the current session's book glossary store, or ``None``.
+
+        实体术语方案 §5：EPUB 会话用映射目录作为书籍身份；纯 TXT 会话
+        （无项目目录）仅使用全局词表。
+        """
+        mapping_dir = getattr(getattr(self, "file_importer", None), "current_mapping_dir", None)
+        if not mapping_dir:
+            return None
+        from ..application.book_glossary_store import BookGlossaryStore
+
+        return BookGlossaryStore.for_directory(mapping_dir)
+
+    def _book_scan_context(self):
+        """Capture scan inputs, chapters and known translation languages.
+
+        空会话返回空列表，扫描按钮据此禁用；指纹按当前原文内容计算，
+        候选文件据此判断过期（§4）。
+        """
+        source_lines = list(self._document.source_lines())
+        translated_lines = list(self._document.target_lines())
+        fingerprint = ""
+        if source_lines:
+            from ..infrastructure.project_repository import compute_text_fingerprint
+
+            fingerprint = compute_text_fingerprint("\n".join(source_lines))
+        from ..application.candidate_scan_context import CandidateScanContext
+
+        session = getattr(getattr(self, "file_importer", None), "session", None)
+        chapter_ids = tuple(getattr(session, "line_chapter_ids", ()))
+        if len(chapter_ids) != len(source_lines):
+            chapter_ids = ()
+        return CandidateScanContext(
+            tuple(source_lines),
+            tuple(translated_lines),
+            fingerprint,
+            chapter_ids,
+            tuple(self._document.row(index).target_language for index in range(len(source_lines))),
+        )
+
+    def _candidate_ai_request_fn(self):
+        """Return a (prompt -> text) callable, or ``None`` when unavailable.
+
+        §7：候选分析复用引擎的传输实现，但使用独立客户端与取消标记；
+        不写翻译缓存、不带行号协议，不改变正文任务的停止状态。
+        """
+        try:
+            engine = self.translator.get()
+            api = getattr(engine, "api", None)
+            if api is None or not self.config_manager.is_api_configured():
+                return None
+            complete = getattr(api, "complete_auxiliary", None)
+            if not callable(complete):
+                return None
+
+            from ..application.candidate_ai_analysis import build_analysis_system_prompt
+
+            language = str(self.config_manager.get_app_config().get("target_language", "中文"))
+            system_prompt = build_analysis_system_prompt(language)
+
+            def request(prompt: str):
+                return complete(prompt, system_prompt=system_prompt, temperature=0.2)
+
+            return request
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("候选分析请求函数构建失败: %s", exc)
+            return None
+
+    def _effective_glossary_rules(self) -> tuple[GlossaryRule, ...]:
+        """Global rules merged with the current book's confirmed rules (§5)."""
+        language = str(self.config_manager.get_app_config().get("target_language", ""))
+        global_rules = self.config_manager.get_glossary_rules(language)
+        store = self._current_book_glossary_store()
+        if store is None:
+            return global_rules
+        from ..domain.book_glossary import merge_effective_rules
+
+        document = store.load()
+        if document is None:
+            return global_rules
+        return merge_effective_rules(global_rules, document.confirmed_rules(), language)
+
+    def run_book_term_recheck(self):
+        """实体术语方案 §10（迭代 4）：本书规则本地复检 + 选择性稀疏重译。
+
+        - 先本地复检：找出当前译文不符合本书确认规则的行。
+        - 人工修改行只报告、不自动重译（不自动批量覆盖人工修改）。
+        - 用户确认后才派发，沿用稀疏行号协议与取消能力。
+        """
+        store = self._current_book_glossary_store()
+        if store is None:
+            messagebox.showinfo(
+                "本书术语复检", "当前会话没有本书作用域（仅 EPUB 会话支持）。", parent=self.root
+            )
+            return
+        document = store.load()
+        if document is None:
+            messagebox.showwarning(
+                "本书术语复检",
+                f"本书术语表未载入：{store.corrupt_error or '文件不存在'}",
+                parent=self.root,
+            )
+            return
+        rules = document.confirmed_rules()
+        from ..application.glossary_impact import (
+            analyze_book_rule_impact,
+            select_retranslation_indices,
+        )
+
+        project = self._build_runtime_project()
+        # 运行时项目没有 model_snapshot（target_language 为空），必须显式传
+        # 当前应用目标语言，否则语言过滤会丢掉全部规则（审核发现 1）。
+        language = str(self.config_manager.get_app_config().get("target_language", ""))
+        from ..application.glossary_activity import GlossaryUsageStore
+        from ..infrastructure.project_repository import compute_text_fingerprint
+
+        usage_path = store.path.parent / "term_rule_usage.json" if hasattr(store, "path") else None
+        usage_rows = []
+        if usage_path is not None:
+            try:
+                usage_rows = GlossaryUsageStore(usage_path).load(
+                    compute_text_fingerprint("\n".join(project.original_lines))
+                )
+            except (OSError, ValueError):
+                logger.warning("本书历史规则消费索引不可用，仍执行当前规则复检")
+        if usage_rows:
+            report = analyze_book_rule_impact(
+                project,
+                rules,
+                target_language=language,
+                usage_rows=usage_rows,
+                current_execution_rules=self._effective_glossary_rules(),
+            )
+        else:
+            report = analyze_book_rule_impact(project, rules, target_language=language)
+        if not report.nonconforming_indices:
+            self.update_status(
+                f"本书术语复检完成：{report.affected_indices.__len__()} 行含术语，全部符合。"
+            )
+            messagebox.showinfo(
+                "本书术语复检",
+                f"{len(report.affected_indices)} 行含本书术语，译文全部符合。",
+                parent=self.root,
+            )
+            return
+        blocked = len(report.manually_edited_indices)
+        message = (
+            f"{len(report.affected_indices)} 行含本书术语，其中 {len(report.nonconforming_indices)} 行"
+            "译文不符合当前规则。\n"
+        )
+        if report.historical_batch_ids:
+            message += f"含 {len(report.historical_batch_ids)} 个曾使用已变更规则的批次，{len(report.historical_indices)} 行。\n"
+        if report.details:
+            sample = report.details[0]
+            message += f"示例：第 {sample[0] + 1} 行“{sample[1]}”应译作“{sample[2]}”。\n"
+        if blocked:
+            message += f"含 {blocked} 行人工修改，将保持不变。\n"
+        message += "\n只重译受影响行（不全书替换）。是否继续？"
+        if not messagebox.askyesno("本书术语复检", message, parent=self.root):
+            return
+        indices = select_retranslation_indices(report)
+        if not indices:
+            self.update_status("本书术语复检：不符合行均为人工修改，保持不变。")
+            return
+        if self.translation_controller.retranslate_indices(indices):
+            self.update_status(f"开始重译 {len(indices)} 行（本书术语复检）…")
+
     def open_glossary(self):
         from .glossary_window import GlossaryWindow
 
-        GlossaryWindow(self.root, self.config_manager)
+        # 实体术语方案 §11：第三位置参数为本书作用域存储（None = 仅全局）。
+        # getattr 回退兼容最小构造的测试替身。
+        store_getter = getattr(self, "_current_book_glossary_store", None)
+        book_store: Any = store_getter() if callable(store_getter) else None
+        context_provider = getattr(self, "_book_scan_context", None)
+        glossary = GlossaryWindow(
+            self.root,
+            self.config_manager,
+            book_store,
+            context_provider if callable(context_provider) else None,
+        )
+        # AI 候选分析（§7/§13）：默认关闭；勾选后才经 provider 拿到模型请求函数。
+        # getattr 回退兼容最小构造的测试替身。
+        ai_provider = getattr(self, "_candidate_ai_request_fn", None)
+        if callable(ai_provider):
+            glossary.ai_request_provider = ai_provider  # type: ignore[assignment]
+
+        def refresh_language_notice(event):
+            if event.widget is glossary.window and not self._closed:
+                self._apply_api_status(self._api_configured)
+
+        glossary.window.bind("<Destroy>", refresh_language_notice, add="+")
 
     def open_concurrent(self):
         from ..core.concurrent_manager import ConcurrentTranslationManager
@@ -2083,6 +2304,11 @@ class MainWindow:
         else:
             self.api_status_label.config(text="API: 未配置")
             self.model_label.config(text="请配置 API")
+        notice_getter = getattr(type(self.config_manager), "get_glossary_language_notice", None)
+        if callable(notice_getter):
+            notice = notice_getter(self.config_manager)
+            if notice:
+                self.model_label.config(text=f"{self.model_label.cget('text')}；{notice}")
         self.setup_table_styles()
         if hasattr(self, "translate_btn"):
             self.refresh_action_state()

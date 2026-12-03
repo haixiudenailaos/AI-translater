@@ -123,6 +123,7 @@ class ModelSnapshot:
     context_window_tokens: int | None = None
     #: 解析预算时使用的估算策略版本，供恢复时诊断（不参与判定）。
     context_policy_version: int = 1
+    max_output_tokens: int | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -135,6 +136,7 @@ class ModelSnapshot:
             "context_mode": self.context_mode,
             "context_window_tokens": self.context_window_tokens,
             "context_policy_version": self.context_policy_version,
+            "max_output_tokens": self.max_output_tokens,
         }
 
     @classmethod
@@ -160,6 +162,7 @@ class ModelSnapshot:
             context_mode=context_mode,
             context_window_tokens=requested if context_mode == "long" else None,
             context_policy_version=_coerce_int(data.get("context_policy_version"), default=1),
+            max_output_tokens=coerce_context_window_tokens(data.get("max_output_tokens")),
         )
 
     @property
@@ -213,6 +216,8 @@ class TranslationProject:
     created_at: str = ""
     last_opened_at: str = ""
     last_saved_at: str = ""
+    # EPUB document boundaries aligned with original_lines; optional for legacy/TXT.
+    line_chapter_ids: list[str] = field(default_factory=_new_string_list)
 
     # ── 查询方法 ──────────────────────────────────
 
@@ -417,6 +422,7 @@ class TranslationProject:
             "file_type": self.file_type,
             "mapping_dir": self.mapping_dir,
             "original_lines": list(self.original_lines),
+            "line_chapter_ids": list(self.line_chapter_ids),
             "translated_lines": list(self.translated_lines),
             "manually_edited_indices": sorted(self.manually_edited_indices),
             "failed_indices": sorted(self.failed_indices),
@@ -459,6 +465,7 @@ class TranslationProject:
         last_error_raw = data.get("last_error")
         model_snap_raw = data.get("model_snapshot")
         original_lines = _coerce_string_list(data.get("original_lines"))
+        chapter_ids = _coerce_string_list(data.get("line_chapter_ids"))
         translated_lines = _coerce_string_list(data.get("translated_lines"))
         completed_raw = data.get("completed_indices")
         if _is_json_collection(completed_raw):
@@ -475,6 +482,7 @@ class TranslationProject:
             file_type=str(data.get("file_type", "txt")),
             mapping_dir=str(data.get("mapping_dir", "")),
             original_lines=original_lines,
+            line_chapter_ids=chapter_ids if len(chapter_ids) == len(original_lines) else [],
             translated_lines=translated_lines,
             manually_edited_indices=_coerce_index_set(data.get("manually_edited_indices")),
             failed_indices=_coerce_index_set(data.get("failed_indices")),

@@ -9,6 +9,11 @@
 - ``ExclusiveWriteLockRegistry`` 同路径独占。
 """
 
+import sys
+import threading
+
+import pytest
+
 from src.core.queue_checkpoint import (
     CheckpointCoordinator,
     CheckpointSnapshot,
@@ -27,6 +32,129 @@ def _make_snapshot(task_id: str, generation: int, save_fn) -> CheckpointSnapshot
 
 
 class TestCheckpointSingleFlight:
+    @pytest.mark.parametrize("lazy", [False, True])
+    @pytest.mark.parametrize("finalize", ["flush", "close"])
+    @pytest.mark.parametrize(
+        ("first_save_fails", "exit_stage"),
+        [(False, "loop"), (True, "loop"), (True, "await")],
+    )
+    def test_new_generation_during_worker_exit_is_saved(
+        self, tmp_path, monkeypatch, lazy, finalize, first_save_fails, exit_stage
+    ):
+        """A live but retiring worker must not strand the final disk snapshot."""
+        from src.core import queue_checkpoint
+
+        monkeypatch.setattr(queue_checkpoint, "_MAX_SAVE_RETRIES", 1)
+        cc = CheckpointCoordinator("exit-handoff", debounce_seconds=0)
+        target = tmp_path / "translation.txt"
+        at_exit = threading.Event()
+        release_exit = threading.Event()
+        second_save_started = threading.Event()
+        release_second_save = threading.Event()
+        finalizer_checked = threading.Event()
+        finalized = threading.Event()
+        errors = []
+        results = []
+        original_loop = cc._save_loop
+        traced_code = (
+            original_loop.__func__.__code__
+            if exit_stage == "loop"
+            else cc._await_next_snapshot.__func__.__code__
+        )
+        original_ensure = cc._ensure_save_thread_locked
+
+        def trace_exit(frame, event, arg):
+            if (
+                event == "return"
+                and frame.f_code is traced_code
+                and (exit_stage == "loop" or arg is None)
+                and not at_exit.is_set()
+            ):
+                at_exit.set()
+                if not release_exit.wait(5):
+                    errors.append("worker exit barrier timed out")
+            return trace_exit
+
+        def traced_loop():
+            sys.settrace(trace_exit)
+            try:
+                original_loop()
+            finally:
+                sys.settrace(None)
+
+        def ensure_worker():
+            original_ensure()
+            if threading.current_thread().name == "checkpoint-finalizer-test":
+                finalizer_checked.set()
+
+        def save(generation):
+            if generation == 1 and first_save_fails:
+                raise OSError("synthetic first-generation failure")
+            if generation == 2:
+                second_save_started.set()
+                if not release_second_save.wait(5):
+                    raise TimeoutError("second save barrier timed out")
+            target.write_text(f"generation={generation}", encoding="utf-8")
+
+        def submit(generation):
+            if lazy:
+                cc.mark_dirty_lazy(
+                    generation, lambda gen: _make_snapshot("exit-handoff", gen, save)
+                )
+            else:
+                cc.mark_dirty(_make_snapshot("exit-handoff", generation, save))
+
+        def finish():
+            try:
+                if finalize == "flush":
+                    results.append(cc.flush_blocking(timeout=3))
+                else:
+                    cc.close(timeout=3)
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                finalized.set()
+
+        monkeypatch.setattr(cc, "_save_loop", traced_loop)
+        monkeypatch.setattr(cc, "_ensure_save_thread_locked", ensure_worker)
+        finalizer = threading.Thread(target=finish, name="checkpoint-finalizer-test")
+        old_worker = None
+        try:
+            submit(1)
+            assert at_exit.wait(3)
+            old_worker = next(
+                thread
+                for thread in threading.enumerate()
+                if thread.name == "queue-checkpoint-exit-handoff"
+            )
+            assert old_worker.is_alive()
+            submit(2)
+            finalizer.start()
+            assert finalizer_checked.wait(3)
+            release_exit.set()
+            if exit_stage == "loop":
+                old_worker.join(timeout=3)
+                assert not old_worker.is_alive()
+            assert second_save_started.wait(1)
+            assert not finalized.is_set(), "finalization returned before the latest write"
+            release_second_save.set()
+            finalizer.join(timeout=3)
+            assert finalized.is_set()
+            assert not errors
+            if finalize == "flush":
+                assert results == [True]
+            assert target.read_text(encoding="utf-8") == "generation=2"
+            assert not cc.is_dirty
+            assert cc.last_error is None
+        finally:
+            release_exit.set()
+            release_second_save.set()
+            if old_worker is not None:
+                old_worker.join(timeout=3)
+            if finalizer.ident is not None:
+                finalizer.join(timeout=4)
+            cc.close(timeout=1)
+
     def test_mark_dirty_triggers_save(self, tmp_path):
         target = tmp_path / "out.txt"
         fh = FileHandler()

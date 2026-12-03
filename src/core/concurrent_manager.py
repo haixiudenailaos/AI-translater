@@ -71,6 +71,7 @@ class TranslationTask:
     error_retryable: bool = False
     correlation_id: str | None = None
     failed_count: int = 0
+    thinking_notice: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -385,6 +386,7 @@ class ConcurrentTranslationManager:
             error_retryable=bool(data.get("error_retryable", False)),
             correlation_id=data.get("correlation_id"),
             failed_count=int(data.get("failed_count", 0)),
+            thinking_notice=data.get("thinking_notice"),
         )
 
     def get_all_tasks(self) -> List[TranslationTask]:

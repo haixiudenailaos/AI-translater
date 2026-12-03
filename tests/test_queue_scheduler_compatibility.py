@@ -39,5 +39,6 @@ def test_get_all_task_data_does_not_reacquire_coordinator_lock():
             "error_retryable": False,
             "correlation_id": None,
             "failed_count": 0,
+            "thinking_notice": None,
         }
     ]

@@ -66,6 +66,8 @@ def test_successful_retranslation_can_replace_manually_edited_row():
     controller._document.replace(["source"], ["old"])
     controller._document.update_target(0, "manual", manually_edited=True)
     controller._current_mode = "retranslate"
+    controller._current_run_id = None
+    controller._new_run_id("retranslate")
     retranslated = []
     controller._on_retranslated = lambda indices: retranslated.append(indices)
 
@@ -83,6 +85,8 @@ def test_equal_retranslation_still_clears_manual_marker():
     controller._document.replace(["source"], [""])
     controller._document.update_target(0, "same", manually_edited=True)
     controller._current_mode = "retranslate"
+    controller._current_run_id = None
+    controller._new_run_id("retranslate")
     retranslated = []
     controller._on_retranslated = lambda indices: retranslated.append(indices)
 

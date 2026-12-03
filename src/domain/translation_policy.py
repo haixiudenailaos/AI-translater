@@ -27,7 +27,9 @@ from typing import Tuple
 
 # ── 估算策略版本 ──────────────────────────────────────────────
 # 输出预留公式或安全余量比例变化时必须递增：缓存语义与恢复诊断都依赖它。
-LONG_CONTEXT_POLICY_VERSION = 1
+# 版本 3：LONG 已知输出能力的请求额度按思考状态分支（已确认关闭=E，
+# 无法确认/未生效=剩余空间 L），并接入 typed 容量恢复。缓存键不随版本变化。
+LONG_CONTEXT_POLICY_VERSION = 3
 
 # 新配置的默认用户总预算。兼容当前默认模型容量（32,768），
 # 是"默认配置值"而不是永久硬上限；用户可自行增大。
@@ -167,9 +169,10 @@ class ResolvedContextBudget:
         min_output_reserve_tokens: ``LONG`` 输出预留下限。
         output_estimate_percent: ``LONG`` 输出估算百分比（150 = 1.5 倍）。
         max_input_tokens: 额外的输入上限（``I <= max_input_tokens``）。用于
-            provider 动态建议（限流压力）或模型已知输出容量收紧**输入**侧，
+            provider 动态建议（限流压力）收紧输入侧，
             与 ``batch_budget_tokens`` 是两个并列约束；``None`` 表示无额外限制。
         model_max_output_tokens: 已知的模型单次输出容量上限，未知为 ``None``。
+        model_context_tokens: 普通模式检查输入加输出时使用的模型总容量。
         limit_reasons: 有效预算被收紧的原因，按发生顺序去重。
         policy_version: 估算策略版本，用于缓存语义升级与诊断记录。
     """
@@ -184,6 +187,7 @@ class ResolvedContextBudget:
     output_estimate_percent: int = LONG_CONTEXT_OUTPUT_ESTIMATE_PERCENT
     max_input_tokens: int | None = None
     model_max_output_tokens: int | None = None
+    model_context_tokens: int | None = None
     limit_reasons: Tuple[ContextLimitReason, ...] = field(default=())
     policy_version: int = LONG_CONTEXT_POLICY_VERSION
 

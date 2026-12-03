@@ -336,11 +336,11 @@ class TestLineMarkersAndMapping:
         engine = make_engine(api)
         content = "A\nB\nC"
 
-        result, _, _ = run_translation(engine, content, mode="long", budget=131072)
+        result = engine._translate_batch(content.split("\n"), lambda *_: None, 0)
 
         assert result.lines[0] == "译:A"
-        # 重复标记以最后一次为准，且不会写错行。
-        assert result.lines[1] == "译:B2"
+        # Duplicate markers are ambiguous and must be recovered, not accepted.
+        assert result.lines[1] == ""
         assert result.lines[2] == ""  # C 缺失，不得被越界标记填充
         assert result.status == TranslationStatus.PARTIAL
         assert 2 in result.failed_indices

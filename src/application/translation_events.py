@@ -28,6 +28,7 @@ class TranslationEventKind(str, Enum):
     """
 
     STREAM = "stream"
+    NOTICE = "notice"
     BATCH_COMPLETED = "batch_completed"
     RUN_COMPLETED = "run_completed"
     RUN_FAILED = "run_failed"
@@ -62,3 +63,4 @@ class TranslationProgressEvent:
     translated_lines: tuple[str, ...] = ()
     display_batch_start: int | None = None
     message: str | None = None
+    glossary_rules_json: str = ""

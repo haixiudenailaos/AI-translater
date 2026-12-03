@@ -918,8 +918,8 @@ class TestExecuteBatchJobBatchD:
         assert outcome.translated_lines == ("译:hello",)
         assert outcome.retry_count == 0
 
-    def test_429_no_double_count_when_hook_already_notified(self):
-        """Si le hook a déjà notifié le limiter, le handler TranslationRequestError ne re-notifie pas."""
+    def test_final_429_is_reported_separately_from_intermediate_retry(self):
+        """An intermediate retry and a final failed response are two distinct 429s."""
         job = self._make_job()
         engine = MockEngine()
         limiter = _make_limiter()
@@ -944,8 +944,8 @@ class TestExecuteBatchJobBatchD:
         outcome = execute_batch_job(job, engine, cancel_event, limiter)
 
         assert outcome.rate_limited is True
-        # total_429 == 1 (via hook), pas 2 (pas double-comptage)
-        assert limiter.metrics()["total_429"] == 1
+        assert outcome.retry_count == 1
+        assert limiter.metrics()["total_429"] == 2
 
     def test_429_notified_when_hook_never_fired(self):
         """Si le hook n'a jamais déclenché (max_attempts=1), le handler notifie le limiter."""

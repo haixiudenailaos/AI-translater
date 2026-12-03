@@ -12,6 +12,8 @@ from __future__ import annotations
 import threading
 from typing import List, Tuple
 
+import pytest
+
 from src.ui.ui_callback_mailbox import TkUICallbackPump, UICallbackMailbox
 
 # ── 线程检查 Fake Root ──────────────────────────────────
@@ -315,8 +317,16 @@ class TestTkUICallbackPump:
 
 
 class TestPumpErrorHandling:
-    def test_callback_exception_does_not_crash_pump(self):
+    @pytest.mark.parametrize("expire_frame", [False, True])
+    def test_callback_exception_does_not_crash_pump(self, monkeypatch, expire_frame):
         """回调抛异常不会中断 pump 或后续回调。"""
+        if expire_frame:
+            # Force each callback to exhaust the 8ms budget. The next callback
+            # must survive deferral, including one after an exception.
+            ticks = iter(range(100))
+            monkeypatch.setattr(
+                "src.ui.ui_callback_mailbox.time.perf_counter", lambda: next(ticks) * 0.01
+            )
         root = ThreadCheckingRoot()
         mailbox = UICallbackMailbox()
         executed: List[int] = []
@@ -328,7 +338,11 @@ class TestPumpErrorHandling:
         mailbox.submit(lambda: (_ for _ in ()).throw(ValueError("boom")))
         mailbox.submit(lambda: executed.append(3))
 
-        root.trigger_next()
+        # Budgeted polling may legally execute these in up to three frames.
+        for _ in range(3):
+            root.trigger_next()
+            if executed == [1, 3]:
+                break
 
         assert executed == [1, 3]  # 第二个回调失败但不影响第三个
         assert pump.error_count == 1

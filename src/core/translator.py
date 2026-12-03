@@ -8,12 +8,14 @@ import hashlib
 import re
 import threading
 import uuid
+from collections import deque
 from collections.abc import Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, List
 
+from ..api.base_api import BaseAPI
 from ..api.deepseek_api import DeepseekAPI
 from ..api.openai_compatible_api import OpenAICompatibleAPI
 from ..api.siliconflow_api import SiliconFlowAPI
@@ -22,7 +24,28 @@ from ..application.batch_planner import (
     compute_protocol_overhead,
     plan_batches,
 )
-from ..application.context_budget import is_unsatisfiable_for_provider
+from ..application.context_budget import (
+    is_unsatisfiable_for_provider,
+    resolve_model_context_tokens,
+    resolve_model_max_output_tokens,
+)
+from ..application.error_handling import classify_error
+from ..application.glossary_activity import encode_rules
+from ..application.glossary_runtime import (
+    GlossaryRuleSnapshot,
+    GlossaryRuntime,
+)
+from ..application.request_budget import (
+    ROLLOUT_TEMPORARY_OUTPUT,
+    build_request_budget_inputs,
+    resolve_request_budget,
+)
+from ..application.translation_admission import (
+    require_translation_admission,
+    resolve_translation_admission,
+    supports_thinking_disable,
+)
+from ..application.translation_recovery import RecoveryGroup, plan_recovery
 from ..config.translation_profile import (
     DEFAULT_OUTPUT_TOKEN_RESERVE,
     DEFAULT_QUEUE_TRANSLATION_BATCH_LINES,
@@ -39,16 +62,33 @@ from ..config.translation_profile import (
     SMALL_MODEL_MODE_CONFIG_KEY,
     apply_text_translation_profile,
 )
+from ..domain.errors import (
+    CONTEXT_CAPACITY_MARKER,
+    TranslationContextCapacityError,
+    TranslationResponseIncomplete,
+)
 from ..domain.translation_policy import (
     ContextMode,
     ResolvedContextBudget,
     TranslationContextPolicy,
 )
+from ..domain.translation_runtime import (
+    AdmissionDecision,
+    BudgetDisposition,
+    RequestBudgetDecision,
+    ThinkingEvidence,
+    ThinkingSnapshot,
+    ThinkingState,
+)
 from ..utils.logger import get_logger
+from ..utils.token_estimator import estimate_tokens
 from .queue_provider import (
     ProviderLimiter,
     ProviderLimiterRegistry,
     provider_runtime_key_for,
+)
+from .translation_execution_runtime import (
+    TranslationExecutionRuntime,
 )
 from .translation_result import (
     BatchTranslationResult,
@@ -153,6 +193,67 @@ def _small_model_terminal_error_message(error: TranslationRequestError) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class BatchGlossaryInjection:
+    """Per-batch glossary injection resolved once at dispatch (plan §8).
+
+    All request parameters for the batch derive from this object: the rendered
+    glossary prompt section, the budget-reduction flag and the cache
+    dependency digest.  A retry reuses the same object so the original batch
+    snapshot survives recovery.
+    """
+
+    snapshot: GlossaryRuleSnapshot
+    #: Rendered "常用术语 + 本批命中" section; appended after the base protocol.
+    system_prompt: str
+    include_core: bool
+    #: Injection digest of the rules actually sent — the cache key component.
+    cache_version: str
+
+    def rules_json(self, lines: List[str]) -> str:
+        return encode_rules(self.snapshot._injected_rules(lines, include_core=self.include_core))
+
+
+def resolve_batch_glossary(
+    run_context: "TranslationRunContext",
+    batch_lines: List[str],
+) -> "BatchGlossaryInjection | None":
+    """Fetch the per-dispatch rule snapshot for one batch (plan §8).
+
+    Returns ``None`` when the run has no dynamic glossary runtime or the model
+    protocol (Hunyuan-MT) does not accept glossary injections.  The snapshot
+    is fetched exactly once per dispatch; retries must reuse the returned
+    object instead of calling this again.
+    """
+    runtime = getattr(run_context, "glossary_runtime", None)
+    if runtime is None or run_context.is_hunyuan:
+        return None
+    try:
+        snapshot = runtime.snapshot(run_context.target_language)
+    except Exception as exc:  # noqa: BLE001 - 术语运行时故障不得阻断翻译（§4）
+        logger.warning("术语快照获取失败，本批不注入动态术语: %s", exc)
+        return None
+    if snapshot.empty:
+        return None
+    prompt = snapshot.render_batch_prompt(batch_lines, include_core=True)
+    return BatchGlossaryInjection(
+        snapshot=snapshot,
+        system_prompt=prompt,
+        include_core=True,
+        cache_version=snapshot.injection_digest(batch_lines, include_core=True),
+    )
+
+
+def _over_output_capacity(decision: RequestBudgetDecision | None) -> bool:
+    """Whether the decision reports the request cannot fit as planned."""
+    if decision is None:
+        return False
+    return decision.disposition in (
+        BudgetDisposition.SPLIT_REQUIRED,
+        BudgetDisposition.UNSATISFIABLE,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class TranslationRunContext:
     """PERF §9.5：单次翻译运行的不可变上下文。
 
@@ -183,6 +284,16 @@ class TranslationRunContext:
     # 不读取可变的 UI 或共享配置，因此设置改动只影响新开始的运行。
     # 普通模式为 ``None``（按原策略解析）。
     budget: ResolvedContextBudget | None = None
+    max_output_tokens: int | None = None
+    model_context_tokens: int | None = None
+    #: 冻结的模型准入决策；运行中的规划、恢复与传输兜底都复用这一份。
+    admission: AdmissionDecision | None = None
+    #: 该服务是否已核实支持显式关闭思考；未知/第三方为 ``False``。
+    thinking_disable_supported: bool = False
+    #: 实体术语方案 §8：批次动态规则来源。``None`` 表示沿用任务级冻结的
+    #: ``glossary_prompt``；非 ``None`` 时 ``system_prompt`` 只含基础协议，
+    #: 术语段由每个批次派发时的不可变快照派生。
+    glossary_runtime: GlossaryRuntime | None = None
 
     @property
     def context_mode(self) -> ContextMode:
@@ -205,8 +316,10 @@ class TranslationBatchPlan:
     start: int
     end: int
     estimated_input_tokens: int
-    #: 该批允许的输出 token 额度；``None`` 表示按旧的固定预留处理。
+    #: 预估输出需求 ``E``（旧字段只读兼容别名，不是请求额度）。
     output_budget_tokens: int | None = None
+    #: 规划预览决策；实际请求在发送边界用同一入口重建 final。
+    budget_decision: RequestBudgetDecision | None = None
 
 
 def _clean_stream_line(line: str) -> str:
@@ -243,6 +356,9 @@ class TranslatorEngine:
         self.config_manager = config_manager
         self.api = None
         self.is_stopped = False
+        # 实体术语方案 §8：批次动态规则的来源。调用方（主界面/队列）在知道
+        # 当前书籍项目后注入；``None`` 保持任务级冻结的全局术语提示词。
+        self.glossary_runtime: GlossaryRuntime | None = None
         # 仅主编辑器注入。队列引擎由 Coordinator 在派发前直接取得同一 Limiter，
         # 因而不会在这里重复取槽。
         self._limiter_registry = limiter_registry
@@ -306,7 +422,11 @@ class TranslatorEngine:
             self._init_api()
 
     def build_run_context(
-        self, *, budget: ResolvedContextBudget | None = None
+        self,
+        *,
+        budget: ResolvedContextBudget | None = None,
+        admission: AdmissionDecision | None = None,
+        glossary_runtime: GlossaryRuntime | None = None,
     ) -> TranslationRunContext:
         """PERF §9.5 + 队列并发优化阶段 2：构造不可变运行上下文。
 
@@ -315,12 +435,32 @@ class TranslatorEngine:
         必须在 ``_ensure_api`` 之后调用。
 
         ``budget`` 是本次运行解析好的上下文预算快照；普通模式传 ``None``。
+
+        ``glossary_runtime``（实体术语方案 §8）：传入后系统提示词只含基础
+        协议，术语段在每个批次派发时由不可变规则快照派生；``None``（或
+        ``None`` 结果）沿用任务级冻结的全局术语提示词。
         """
         app_config = self.config_manager.get_app_config()
         api_config = self.config_manager.get_api_config()
         target_language = app_config.get("target_language", "中文")
         base_prompt = app_config.get("translation_prompt", "")
-        glossary_prompt = self.config_manager.get_glossary_prompt()
+        runtime = glossary_runtime if glossary_runtime is not None else self.glossary_runtime
+        if not app_config.get("glossary_injection_enabled", True):
+            glossary_prompt = ""
+            run_glossary_version = ""
+            runtime = None
+        elif runtime is not None:
+            # 动态规则模式：基础协议与术语段分离。运行级 glossary_version 记录
+            # 开始时刻的有效规则摘要，供项目快照诊断；实际注入按批次计算。
+            glossary_prompt = ""
+            try:
+                run_glossary_version = runtime.snapshot(target_language).execution_digest()
+            except Exception as exc:  # noqa: BLE001 - 术语运行时故障不得阻断翻译
+                logger.warning("读取术语规则快照失败，本次运行不注入动态术语: %s", exc)
+                run_glossary_version = ""
+        else:
+            glossary_prompt = self._glossary_prompt_for_language(target_language)
+            run_glossary_version = hashlib.sha256(glossary_prompt.encode("utf-8")).hexdigest()[:16]
         model_name = api_config.get("model_name", "")
         is_hunyuan = "Hunyuan-MT" in model_name or "hunyuan-mt" in model_name.lower()
         system_prompt: str | None = None
@@ -332,7 +472,15 @@ class TranslatorEngine:
         prompt_schema_version = int(app_config.get("prompt_schema_version", 1))
         prompt_version_input = f"schema:{prompt_schema_version}\n{base_prompt}"
         run_prompt_version = hashlib.sha256(prompt_version_input.encode("utf-8")).hexdigest()[:16]
-        run_glossary_version = hashlib.sha256(glossary_prompt.encode("utf-8")).hexdigest()[:16]
+        # Prefer the transport instance's own decision so the run snapshot and
+        # the actual request share one identity digest even when the adapter
+        # was built from a normalized/overridden configuration.
+        api_admission = getattr(self.api, "_admission", None)
+        run_admission = (
+            admission
+            or (api_admission if isinstance(api_admission, AdmissionDecision) else None)
+            or resolve_translation_admission(api_config)
+        )
         return TranslationRunContext(
             provider=api_config.get("provider", ""),
             model_name=model_name,
@@ -346,6 +494,11 @@ class TranslatorEngine:
             prompt_schema_version=prompt_schema_version,
             glossary_version=run_glossary_version,
             budget=budget,
+            max_output_tokens=resolve_model_max_output_tokens(api_config),
+            model_context_tokens=resolve_model_context_tokens(api_config),
+            admission=run_admission,
+            thinking_disable_supported=supports_thinking_disable(api_config),
+            glossary_runtime=runtime,
         )
 
     def _provider_input_budget_hint(self, configured: int) -> int | None:
@@ -408,11 +561,73 @@ class TranslatorEngine:
                 configured_input_budget=configured,
                 max_batch_lines=max_batch_lines,
                 provider_recommended_input_budget=recommendation,
+                model_max_output_tokens=resolve_model_max_output_tokens(api_config),
             )
         return resolve_context_budget(
             context_policy,
             model_context_tokens=model_context,
             model_max_output_tokens=resolve_model_max_output_tokens(api_config),
+        )
+
+    @staticmethod
+    def _standard_budget_view(run_context: TranslationRunContext) -> ResolvedContextBudget:
+        """Build the minimal STANDARD budget view for legacy queue run contexts."""
+        context_tokens = max(4096, int(run_context.model_context_tokens or 32768))
+        return ResolvedContextBudget(
+            mode=ContextMode.STANDARD,
+            requested_context_tokens=context_tokens,
+            effective_context_tokens=context_tokens,
+            safety_margin_tokens=0,
+            batch_budget_tokens=context_tokens,
+            max_batch_lines=None,
+            model_max_output_tokens=run_context.max_output_tokens,
+            model_context_tokens=run_context.model_context_tokens,
+        )
+
+    def prepare_request_budget(
+        self,
+        source_lines: List[str],
+        *,
+        run_context: TranslationRunContext,
+        execution_runtime: TranslationExecutionRuntime | None = None,
+        system_prompt: str | None = None,
+    ) -> RequestBudgetDecision:
+        """Single engine adapter: build inputs, read one snapshot, resolve once.
+
+        Editor dispatch, queue dispatch and recovery group rebuilding all call
+        this method; callers must not keep their own ``E``/``L`` arithmetic.
+
+        ``system_prompt`` (实体术语方案 §8): the *actual* prompt rendered for
+        this batch.  Budgets must be computed after the final render, so batch
+        glossary dispatch passes the rendered section here instead of letting
+        the adapter fall back to the run-level protocol text.
+        """
+        budget = run_context.budget or self._standard_budget_view(run_context)
+        inputs = build_request_budget_inputs(
+            source_lines,
+            system_prompt=(
+                system_prompt if system_prompt is not None else run_context.system_prompt or ""
+            ),
+            budget=budget,
+        )
+        if execution_runtime is not None:
+            thinking = execution_runtime.snapshot()
+        else:
+            initial_state = (
+                ThinkingState.OFF_REQUESTED
+                if run_context.thinking_disable_supported
+                else ThinkingState.UNKNOWN
+            )
+            thinking = ThinkingSnapshot.initial(
+                run_id="direct",
+                attempt_id="direct",
+                state=initial_state,
+            )
+        return resolve_request_budget(
+            inputs,
+            thinking=thinking,
+            policy_version=inputs.policy_version,
+            rollout_stage=ROLLOUT_TEMPORARY_OUTPUT,
         )
 
     def compute_input_token_budget(self, configured_budget: int) -> int:
@@ -662,6 +877,16 @@ class TranslatorEngine:
         total_lines = len(lines)
         app_config = self.config_manager.get_app_config()
         api_config = self.config_manager.get_api_config()
+        # Admission is checked before planning and before any cache/HTTP request.
+        # The decision is frozen into the run context and reused by recovery and
+        # transport, so later configuration changes cannot silently reuse it.
+        api_admission = getattr(self.api, "_admission", None)
+        admission = (
+            api_admission
+            if isinstance(api_admission, AdmissionDecision)
+            else resolve_translation_admission(api_config)
+        )
+        require_translation_admission(admission)
         small_model_mode = bool(app_config.get(SMALL_MODEL_MODE_CONFIG_KEY, False))
         context_policy = context_policy or TranslationContextPolicy()
         if context_policy.mode is ContextMode.LONG and small_model_mode:
@@ -713,6 +938,23 @@ class TranslatorEngine:
                 )
             )
             return
+        logger.info(
+            "translation_budget_context mode=%s U=%s M=%s C=%s S=%s K=%s policy=%s "
+            "admission=%s thinking_supported=%s",
+            resolved_budget.mode.value,
+            resolved_budget.requested_context_tokens,
+            (
+                resolved_budget.model_context_tokens
+                if resolved_budget.model_context_tokens is not None
+                else resolve_model_context_tokens(api_config)
+            ),
+            resolved_budget.effective_context_tokens,
+            resolved_budget.safety_margin_tokens,
+            resolved_budget.model_max_output_tokens,
+            resolved_budget.policy_version,
+            admission.source.value,
+            supports_thinking_disable(api_config),
+        )
         # 超长模式不受旧的行数/token 上限约束：预算只来自用户设置、模型容量与
         # 输出预留。``max_batch_lines`` 为 ``None`` 表示"应用不设上限"。
         if resolved_budget.mode is ContextMode.LONG:
@@ -752,11 +994,37 @@ class TranslatorEngine:
         # PERF §9.5：一次构造不可变运行上下文。
         # 后续所有批次复用同一份配置/提示词，避免逐批重复读取和构造。
         target_language = app_config.get("target_language", "中文")
-        run_context = self.build_run_context(budget=resolved_budget)
+        run_context = self.build_run_context(budget=resolved_budget, admission=admission)
         if target_language != run_context.target_language:
             logger.debug(
                 "translation settings changed while starting a run; using the latest snapshot"
             )
+
+        # Per-run mutable runtime.  It is never attached to a reusable API
+        # instance outside this run and never shared with another attempt.
+        execution_runtime = TranslationExecutionRuntime(
+            run_id=f"editor:{uuid.uuid4().hex[:12]}",
+            attempt_id="editor",
+            initial_state=(
+                ThinkingState.OFF_REQUESTED
+                if run_context.thinking_disable_supported
+                else ThinkingState.UNKNOWN
+            ),
+            notice_callback=lambda message: progress_callback(
+                0.0, {"notice_only": True, "thinking_notice": message}
+            ),
+        )
+
+        def _thinking_evidence_sink(evidence: ThinkingEvidence) -> None:
+            execution_runtime.observe(
+                evidence,
+                run_id=execution_runtime.run_id,
+                attempt_id=execution_runtime.attempt_id,
+            )
+
+        sink_setter = getattr(self.api, "set_translation_observation_sink", None)
+        if callable(sink_setter):
+            sink_setter(_thinking_evidence_sink)
 
         # 主编辑器与后台队列共用同一个 Provider 请求额度。主编辑器仍保留
         # translation_concurrency 作为本次任务的局部并发上限，但实际网络请求
@@ -782,6 +1050,7 @@ class TranslatorEngine:
                     error_message=str(exc),
                 )
             )
+            self._detach_thinking_sink()
             return
 
         # 发送前检查不可满足的 TPM 请求：单个请求的输入估算若超过非零 TPM
@@ -805,6 +1074,7 @@ class TranslatorEngine:
                         error_message=_unsatisfiable_tpm_message(plan, tpm_limit),
                     )
                 )
+                self._detach_thinking_sink()
                 return
         limiter_consumer_id: str | None = None
         if shared_limiter is not None:
@@ -815,9 +1085,10 @@ class TranslatorEngine:
         fatal_error_event = threading.Event()
         fatal_error_lock = threading.Lock()
         fatal_error_message: str | None = None
+        fatal_error_status_code: int | None = None
 
         def mark_limiter_request_sent() -> None:
-            """Release the main run's reserved share once every request is sent."""
+            """Release reserved demand once all parent batches and their recovery finish."""
             nonlocal remaining_limiter_requests
             if shared_limiter is None or limiter_consumer_id is None:
                 return
@@ -829,13 +1100,14 @@ class TranslatorEngine:
 
         def abort_small_model_translation(error: TranslationRequestError) -> None:
             """Stop dispatch and cancel sibling streams after the first batch error."""
-            nonlocal fatal_error_message
+            nonlocal fatal_error_message, fatal_error_status_code
             if not small_model_mode:
                 return
             should_cancel = False
             with fatal_error_lock:
                 if fatal_error_message is None:
                     fatal_error_message = _small_model_terminal_error_message(error)
+                    fatal_error_status_code = error.status_code
                     fatal_error_event.set()
                     should_cancel = True
             if should_cancel and self.api is not None:
@@ -847,10 +1119,27 @@ class TranslatorEngine:
         all_translated_lines: List[str] = [""] * total_lines
         failed_indices: List[int] = []
         last_error: str | None = None
+        last_error_status_code: int | None = None
+
+        def record_error(message: str, status_code: int | None = None) -> None:
+            nonlocal last_error, last_error_status_code
+            # A later transient/content error must not hide an authentication,
+            # quota or other permanent failure from a concurrent batch.
+            if (
+                last_error
+                and not classify_error(
+                    TranslationRequestError(last_error, status_code=last_error_status_code)
+                ).retryable
+            ):
+                return
+            last_error = message
+            last_error_status_code = status_code
+
         any_success = False
         # 截断是运行级的结构性信息：任一批被截断即意味着整批输出不可信。
         output_truncated = False
         truncation_reason: str | None = None
+        recovery_exhausted = False
 
         progress_lock = threading.Lock()
         # PERF §9.6：以 TranslationBatchPlan.start 作为批次键（保持与原 tuple
@@ -902,26 +1191,87 @@ class TranslatorEngine:
 
         def submit_batch(executor, plan: TranslationBatchPlan):
             batch_source_lines = lines[plan.start : plan.end]
+            # §8：每个批次派发前取一次不可变规则快照；恢复重试沿用同一份，
+            # 规则修改只影响随后派发的批次。
+            batch_glossary = resolve_batch_glossary(run_context, batch_source_lines)
 
-            def _run_batch():
+            def _execute_batch(batch_source, recovery_depth):
+                nonlocal batch_glossary
                 limiter_acquired = False
                 if shared_limiter is not None:
+                    protocol_text = run_context.system_prompt or ""
+                    if batch_glossary is not None:
+                        protocol_text += batch_glossary.system_prompt
                     limiter_acquired = shared_limiter.acquire(
-                        estimated_tokens=plan.estimated_input_tokens,
+                        estimated_tokens=(
+                            compute_protocol_overhead(protocol_text).fixed_tokens
+                            + sum(
+                                estimate_tokens(f"[LINE_{i + 1:03d}]{line}\n")
+                                for i, line in enumerate(batch_source)
+                            )
+                        ),
                         consumer_id=limiter_consumer_id,
                         cancelled=lambda: self.is_stopped or fatal_error_event.is_set(),
                     )
                     if not limiter_acquired:
                         raise TranslationCancelled()
-                    mark_limiter_request_sent()
                 try:
+                    # Freeze the final decision at the execution boundary using
+                    # the latest observation.  Planner decisions are previews.
+                    # §8：预算在最终渲染后计算；超限时先删除不命中的核心规则
+                    # 再重算，本批命中的强制规则不在此丢弃（拆批交给规划器）。
+                    rendered_prompt = (
+                        run_context.system_prompt or ""
+                        if batch_glossary is None
+                        else (run_context.system_prompt or "") + batch_glossary.system_prompt
+                    )
+                    final_decision = self.prepare_request_budget(
+                        list(batch_source),
+                        run_context=run_context,
+                        execution_runtime=execution_runtime,
+                        system_prompt=rendered_prompt,
+                    )
+                    if (
+                        batch_glossary is not None
+                        and batch_glossary.include_core
+                        and batch_glossary.snapshot.core_rules
+                        and _over_output_capacity(final_decision)
+                    ):
+                        trimmed = BatchGlossaryInjection(
+                            snapshot=batch_glossary.snapshot,
+                            system_prompt=batch_glossary.snapshot.render_batch_prompt(
+                                batch_source, include_core=False
+                            ),
+                            include_core=False,
+                            cache_version=batch_glossary.snapshot.injection_digest(
+                                batch_source, include_core=False
+                            ),
+                        )
+                        trimmed_decision = self.prepare_request_budget(
+                            list(batch_source),
+                            run_context=run_context,
+                            execution_runtime=execution_runtime,
+                            system_prompt=(run_context.system_prompt or "") + trimmed.system_prompt,
+                        )
+                        # §8 的顺序：删核心 → 拆批。即使删后仍超限也采用精简
+                        # 版本，让拆批在更小的输入上重新规划。
+                        if trimmed.system_prompt != batch_glossary.system_prompt:
+                            batch_glossary = trimmed
+                            final_decision = trimmed_decision
+                            logger.info(
+                                "批次 %s 预算超限，已移除不命中的核心术语后重算",
+                                plan.start,
+                            )
                     result = self._translate_batch(
-                        batch_source_lines,
-                        batch_progress,
+                        batch_source,
+                        batch_progress if recovery_depth == 0 else lambda *_: None,
                         plan.start,
                         total_lines,
-                        emit_stream_progress,
+                        emit_stream_progress and recovery_depth == 0,
                         run_context,
+                        budget_decision=final_decision,
+                        execution_runtime=execution_runtime,
+                        batch_glossary=batch_glossary,
                     )
                     if small_model_mode and result.status != TranslationStatus.SUCCEEDED:
                         raise TranslationRequestError(
@@ -950,9 +1300,41 @@ class TranslatorEngine:
                     if shared_limiter is not None and limiter_acquired:
                         shared_limiter.release(consumer_id=limiter_consumer_id)
 
-            return executor.submit(
-                _run_batch,
-            )
+            def _run_batch():
+                try:
+                    if small_model_mode:
+                        result = _execute_batch(batch_source_lines, 0)
+                        return replace(
+                            result,
+                            glossary_rules_json=batch_glossary.rules_json(batch_source_lines)
+                            if batch_glossary
+                            else "",
+                        )
+                    result = self._recover_batch(
+                        batch_source_lines,
+                        _execute_batch,
+                        lambda accepted: batch_progress(
+                            0,
+                            {
+                                "batch_start": plan.start,
+                                "translated_lines": accepted,
+                                "streaming": False,
+                                "glossary_rules_json": batch_glossary.rules_json(batch_source_lines)
+                                if batch_glossary
+                                else "",
+                            },
+                        ),
+                    )
+                    return replace(
+                        result,
+                        glossary_rules_json=batch_glossary.rules_json(batch_source_lines)
+                        if batch_glossary
+                        else "",
+                    )
+                finally:
+                    mark_limiter_request_sent()
+
+            return executor.submit(_run_batch)
 
         next_batch = 0
         # PERF §9.6：in_flight 值由 tuple[int, int] 改为 TranslationBatchPlan，
@@ -1003,7 +1385,7 @@ class TranslatorEngine:
                         with progress_lock:
                             mark_batch_finished(batch_start)
                         failed_indices.extend(range(batch_start, batch_end))
-                        last_error = str(exc)
+                        record_error(str(exc), exc.status_code)
                         logger.error(
                             "批次 %s-%s 翻译失败: %s",
                             batch_start,
@@ -1018,13 +1400,13 @@ class TranslatorEngine:
                             self.is_stopped = True
                         break
 
+                    for index, translated in enumerate(batch_result.lines):
+                        all_translated_lines[batch_start + index] = translated
                     if batch_result.status == TranslationStatus.CANCELLED:
                         if not fatal_error_event.is_set():
                             self.is_stopped = True
                         break
 
-                    for index, translated in enumerate(batch_result.lines):
-                        all_translated_lines[batch_start + index] = translated
                     failed_indices.extend(
                         batch_start + index for index in batch_result.failed_indices
                     )
@@ -1034,8 +1416,9 @@ class TranslatorEngine:
                         TranslationStatus.PARTIAL,
                     ):
                         any_success = True
+                    recovery_exhausted = recovery_exhausted or batch_result.recovery_exhausted
                     if batch_result.error_message:
-                        last_error = batch_result.error_message
+                        record_error(batch_result.error_message, batch_result.error_status_code)
                     # 任一批次被 provider 明确截断时，本次运行必须把该结构性
                     # 信息带到顶层结果，调用方才能区分"HTTP 成功"与"输出完整"。
                     if batch_result.output_truncated:
@@ -1058,6 +1441,7 @@ class TranslatorEngine:
                         {
                             "batch_start": batch_start,
                             "translated_lines": batch_result.lines,
+                            "glossary_rules_json": batch_result.glossary_rules_json,
                             "streaming": False,
                             "display_batch_start": display_start,
                         },
@@ -1083,11 +1467,14 @@ class TranslatorEngine:
             )
             if shared_limiter is not None and limiter_consumer_id is not None:
                 shared_limiter.unregister_consumer(limiter_consumer_id)
+            # Detach late observation callbacks so they cannot pollute a new run.
+            self._detach_thinking_sink()
 
         # 根据停止状态和成功情况决定最终状态
         if fatal_error_message is not None:
             status = TranslationStatus.FAILED
             last_error = fatal_error_message
+            last_error_status_code = fatal_error_status_code
             failed_indices = sorted(
                 set(failed_indices).union(
                     index
@@ -1114,6 +1501,8 @@ class TranslatorEngine:
             error_message=last_error,
             output_truncated=output_truncated,
             finish_reason=truncation_reason,
+            recovery_exhausted=recovery_exhausted,
+            error_status_code=last_error_status_code,
         )
         complete_callback(result)
 
@@ -1132,7 +1521,7 @@ class TranslatorEngine:
         if self._is_hunyuan_mt():
             return ""
         base_prompt = app_config.get("translation_prompt", "")
-        glossary_prompt = self.config_manager.get_glossary_prompt()
+        glossary_prompt = self._glossary_prompt_for_language(target_language)
         return self._translation_system_prompt(target_language, base_prompt, glossary_prompt)
 
     def _build_batch_ranges(
@@ -1169,9 +1558,18 @@ class TranslatorEngine:
                 end=batch.source_indices[-1] + 1,
                 estimated_input_tokens=batch.estimated_input_tokens,
                 output_budget_tokens=batch.output_budget_tokens,
+                budget_decision=batch.budget_decision,
             )
             for batch in planned
         ]
+
+    def _glossary_prompt_for_language(self, target_language: str) -> str:
+        # Retain old configuration adapters while binding the real provider to
+        # the same language snapshot as the request (including queue tasks).
+        renderer = getattr(type(self.config_manager), "get_glossary_prompt_for_language", None)
+        if callable(renderer):
+            return str(renderer(self.config_manager, target_language))
+        return self.config_manager.get_glossary_prompt()
 
     @staticmethod
     def _translation_system_prompt(
@@ -1204,6 +1602,77 @@ class TranslatorEngine:
             return None
         return reason if isinstance(reason, str) and reason else None
 
+    def _detach_thinking_sink(self) -> None:
+        """Clear the per-run observation sink; safe for adapters without one."""
+        sink_setter = getattr(self.api, "set_translation_observation_sink", None)
+        if callable(sink_setter):
+            sink_setter(None)
+
+    @staticmethod
+    def _record_thinking_evidence(
+        *,
+        run_context: TranslationRunContext,
+        execution_runtime: TranslationExecutionRuntime,
+        metadata: Mapping[str, object],
+    ) -> ThinkingSnapshot:
+        """Record safe reasoning-presence evidence from request metadata."""
+        usage = metadata.get("usage")
+        reasoning_tokens: int | None = None
+        valid_completion = False
+        if isinstance(usage, Mapping):
+            completion = usage.get("completion_tokens")
+            valid_completion = (
+                isinstance(completion, int) and not isinstance(completion, bool) and completion > 0
+            )
+            details = usage.get("completion_tokens_details")
+            if isinstance(details, Mapping):
+                raw_tokens = details.get("reasoning_tokens")
+                if (
+                    isinstance(raw_tokens, int)
+                    and not isinstance(raw_tokens, bool)
+                    and raw_tokens >= 0
+                ):
+                    reasoning_tokens = raw_tokens
+        observed = bool(metadata.get("reasoning_observed"))
+        from_cache = bool(metadata.get("from_cache"))
+        request_id = str(metadata.get("request_id") or "")
+
+        if from_cache:
+            return execution_runtime.snapshot()
+
+        if observed or (reasoning_tokens is not None and reasoning_tokens > 0):
+            state = (
+                ThinkingState.INEFFECTIVE
+                if run_context.thinking_disable_supported
+                else ThinkingState.UNKNOWN
+            )
+            evidence_code = (
+                "reasoning_content_nonempty" if observed else "reasoning_tokens_positive"
+            )
+        elif (
+            run_context.thinking_disable_supported
+            and metadata.get("thinking_disable_sent") is True
+            and valid_completion
+            and reasoning_tokens == 0
+            and metadata.get("stream_complete")
+        ):
+            # Explicit disable was sent, the response completed, and a valid
+            # reasoning count of zero was reported: promote to verified.
+            state = ThinkingState.OFF_VERIFIED
+            evidence_code = "reasoning_tokens_zero"
+        else:
+            return execution_runtime.snapshot()
+
+        return execution_runtime.observe(
+            ThinkingEvidence(
+                state=state,
+                evidence_code=evidence_code,
+                request_id=request_id,
+            ),
+            run_id=execution_runtime.run_id,
+            attempt_id=execution_runtime.attempt_id,
+        )
+
     def _is_hunyuan_mt(self) -> bool:
         """判断当前模型是否为混元翻译模型"""
         api_config = self.config_manager.get_api_config()
@@ -1233,6 +1702,128 @@ class TranslatorEngine:
 
         return lines
 
+    def _recover_batch(self, source_lines, execute, publish):
+        """Execute shared recovery groups in the existing worker, without a pool."""
+        accepted = [""] * len(source_lines)
+        unresolved = {i for i, line in enumerate(source_lines) if line.strip()}
+        pending = deque([RecoveryGroup(tuple(range(len(source_lines))), 0)])
+        last_error = None
+        truncated = False
+        reason = None
+        while pending:
+            if self.is_stopped:
+                return BatchTranslationResult(
+                    TranslationStatus.CANCELLED,
+                    accepted,
+                    sorted(unresolved),
+                    recovery_exhausted=True,
+                )
+            self.pause_event.wait()
+            group = pending.popleft()
+            try:
+                result = execute([source_lines[i] for i in group.indices], group.depth)
+            except TranslationCancelled:
+                return BatchTranslationResult(
+                    TranslationStatus.CANCELLED,
+                    accepted,
+                    sorted(unresolved),
+                    recovery_exhausted=True,
+                )
+            except TranslationResponseIncomplete as exc:
+                result = BatchTranslationResult(
+                    TranslationStatus.PARTIAL,
+                    [""] * len(group.indices),
+                    list(range(len(group.indices))),
+                    str(exc),
+                )
+            except TranslationContextCapacityError as exc:
+                # A typed capacity rejection must not replay the same request.
+                # Only multi-row groups may split; a rejected singleton stops
+                # immediately as an explicit capacity failure.
+                last_error = str(exc)
+                if len(group.indices) <= 1:
+                    logger.info(
+                        "translation_recovery capacity_singleton_stop rows=%s evidence=%s",
+                        len(group.indices),
+                        exc.capacity_evidence_code,
+                    )
+                    continue
+                children = plan_recovery(
+                    list(group.indices),
+                    depth=group.depth,
+                    single_attempt=group.single_attempt,
+                )
+                if not children:
+                    # A single line repeatedly rejected still ends as PARTIAL.
+                    logger.info(
+                        "translation_recovery capacity_group_exhausted depth=%s rows=%s evidence=%s",
+                        group.depth,
+                        len(group.indices),
+                        exc.capacity_evidence_code,
+                    )
+                    continue
+                pending.extend(children)
+                logger.info(
+                    "translation_recovery capacity_split depth=%s rows=%s children=%s evidence=%s",
+                    group.depth,
+                    len(group.indices),
+                    len(children),
+                    exc.capacity_evidence_code,
+                )
+                continue
+            except TranslationRequestError as exc:
+                # HTTP/network retry belongs to transport, not content splitting.
+                # Recovery is aborted, not exhausted: the UI may schedule a new
+                # bounded recovery run for the rows that were never attempted.
+                if not any(accepted):
+                    raise
+                return BatchTranslationResult(
+                    TranslationStatus.PARTIAL,
+                    accepted,
+                    sorted(unresolved),
+                    str(exc),
+                    error_status_code=exc.status_code,
+                )
+            failed = set(result.failed_indices)
+            for relative, absolute in enumerate(group.indices):
+                if relative not in failed and relative < len(result.lines):
+                    value = result.lines[relative]
+                    if value.strip() or not source_lines[absolute].strip():
+                        accepted[absolute] = value
+                        unresolved.discard(absolute)
+            publish(list(accepted))
+            if result.is_cancelled:
+                return BatchTranslationResult(
+                    TranslationStatus.CANCELLED,
+                    accepted,
+                    sorted(unresolved),
+                    recovery_exhausted=True,
+                )
+            failed_absolute = [i for i in group.indices if i in unresolved]
+            if failed_absolute:
+                last_error = result.error_message
+                truncated = truncated or result.output_truncated
+                reason = result.finish_reason or reason
+                children = plan_recovery(
+                    failed_absolute, depth=group.depth, single_attempt=group.single_attempt
+                )
+                pending.extend(children)
+                logger.info(
+                    "translation_recovery depth=%s missing=%s children=%s",
+                    group.depth,
+                    len(failed_absolute),
+                    len(children),
+                )
+        return BatchTranslationResult(
+            TranslationStatus.PARTIAL if unresolved else TranslationStatus.SUCCEEDED,
+            accepted,
+            sorted(unresolved),
+            last_error if unresolved else None,
+            truncated if unresolved else False,
+            reason if unresolved else "stop",
+            recovery_exhausted=bool(unresolved),
+        )
+
     def _translate_batch(
         self,
         batch_lines: List[str],
@@ -1241,6 +1832,10 @@ class TranslatorEngine:
         total_lines: int | None = None,
         emit_stream_progress: bool = True,
         run_context: TranslationRunContext | None = None,
+        *,
+        budget_decision: RequestBudgetDecision | None = None,
+        execution_runtime: TranslationExecutionRuntime | None = None,
+        batch_glossary: "BatchGlossaryInjection | None" = None,
     ) -> BatchTranslationResult:
         """翻译一批原文行，使用流式输出提升体验（增强：行号标记机制）
 
@@ -1272,13 +1867,17 @@ class TranslatorEngine:
             target_language = run_context.target_language
             is_hunyuan = run_context.is_hunyuan
             system_prompt = run_context.system_prompt
+            if batch_glossary is not None and not is_hunyuan:
+                # §8：本批实际注入的术语段由派发时快照渲染，附加在基础协议之后；
+                # 固定顺序保证 provider 前缀缓存的稳定前缀尽量长。
+                system_prompt = (run_context.system_prompt or "") + batch_glossary.system_prompt
         else:
             app_config = self.config_manager.get_app_config()
             target_language = app_config.get("target_language", "中文")
             is_hunyuan = self._is_hunyuan_mt()
             if not is_hunyuan:
                 base_prompt = app_config.get("translation_prompt", "")
-                glossary_prompt = self.config_manager.get_glossary_prompt()
+                glossary_prompt = self._glossary_prompt_for_language(target_language)
                 system_prompt = self._translation_system_prompt(
                     target_language, base_prompt, glossary_prompt
                 )
@@ -1298,6 +1897,53 @@ class TranslatorEngine:
 
             batch_content = "\n".join(marked_lines)
             user_prompt = batch_content
+
+        # Admission and the final request-budget decision are both resolved
+        # before the first cache lookup / HTTP request for this batch.
+        final_budget: RequestBudgetDecision | None = None
+        if run_context is not None:
+            if run_context.admission is not None:
+                require_translation_admission(run_context.admission)
+            fresh_budget = self.prepare_request_budget(
+                batch_lines,
+                run_context=run_context,
+                execution_runtime=execution_runtime,
+                system_prompt=(system_prompt if batch_glossary is not None else None),
+            )
+            if budget_decision is not None:
+                if budget_decision.input_digest != fresh_budget.input_digest:
+                    logger.warning(
+                        "请求预算决策已过期（input_digest 不一致），按当前输入重建 final 决策"
+                    )
+                    final_budget = fresh_budget
+                else:
+                    # In-flight/frozen decisions are not retroactively changed.
+                    final_budget = budget_decision
+            else:
+                final_budget = fresh_budget
+            if final_budget.disposition in (
+                BudgetDisposition.SPLIT_REQUIRED,
+                BudgetDisposition.UNSATISFIABLE,
+            ):
+                logger.info(
+                    "translation_budget disposition=%s reason=%s input_est=%s output_need=%s "
+                    "available=%s rows=%s",
+                    final_budget.disposition.value,
+                    final_budget.limit_reason,
+                    final_budget.estimated_input_tokens,
+                    final_budget.estimated_output_tokens,
+                    final_budget.available_output_tokens,
+                    expected_lines,
+                )
+                # Only LONG produces these dispositions.  STANDARD always uses
+                # legacy_forward and lets the provider decide; it is never
+                # rejected by the LONG capacity rule.
+                raise TranslationContextCapacityError(
+                    f"{CONTEXT_CAPACITY_MARKER}本批预计输出或输入超过当前可用额度，"
+                    "需要拆分后再请求",
+                    capacity_evidence_code=final_budget.limit_reason,
+                    failed_indices=list(range(expected_lines)),
+                )
 
         # 网络与 HTTP 重试统一由 API 层负责，翻译层只解析一次响应。
         max_retries = 1
@@ -1428,7 +2074,12 @@ class TranslatorEngine:
                         cache_temperature = run_context.temperature
                         cache_prompt_version = run_context.prompt_version
                         cache_prompt_schema_version = run_context.prompt_schema_version
-                        cache_glossary_version = run_context.glossary_version
+                        if batch_glossary is not None:
+                            # §9：缓存键反映本批实际注入的规则（执行摘要）。
+                            # 无关规则变化不改变本批 key；命中的规则变化必须失效。
+                            cache_glossary_version = batch_glossary.cache_version
+                        else:
+                            cache_glossary_version = run_context.glossary_version
                     else:
                         api_cfg = self.config_manager.get_api_config()
                         cache_provider = api_cfg.get("provider", "")
@@ -1437,7 +2088,7 @@ class TranslatorEngine:
                         cache_prompt_schema_version = int(
                             app_config.get("prompt_schema_version", 1)
                         )
-                        cache_glossary_prompt = self.config_manager.get_glossary_prompt()
+                        cache_glossary_prompt = self._glossary_prompt_for_language(target_language)
                         cache_temperature = float(api_cfg.get("temperature", 0.3))
                         cache_prompt_version = hashlib.sha256(
                             f"schema:{cache_prompt_schema_version}\n{cache_base_prompt}".encode()
@@ -1453,13 +2104,48 @@ class TranslatorEngine:
                         "prompt_version": cache_prompt_version,
                         "prompt_schema_version": cache_prompt_schema_version,
                         "glossary_version": cache_glossary_version,
-                        "normalization_version": "line-marker-v2",
+                        # Review §8.8: this is the documented working-tree
+                        # baseline and must not change in this rollout.
+                        "normalization_version": "line-marker-v3-validated",
+                        "endpoint": getattr(self.api, "base_url", ""),
                     }
-                    response = enhanced_stream(
+                    document_stream = getattr(self.api, "translate_document_stream", None)
+                    transport = document_stream if callable(document_stream) else enhanced_stream
+                    request_options = {}
+                    if callable(document_stream) and run_context is not None:
+                        # The request quota comes only from the frozen decision;
+                        # there is no second E/L computation here.
+                        if final_budget is not None and final_budget.output_token_limit is not None:
+                            request_options["output_token_limit"] = final_budget.output_token_limit
+                        if isinstance(self.api, BaseAPI) and execution_runtime is not None:
+                            # A rejected thinking switch starts a new request.
+                            # Reuse the same decision entry with current evidence.
+                            def refresh_output_limit() -> int | None:
+                                nonlocal final_budget
+                                final_budget = self.prepare_request_budget(
+                                    batch_lines,
+                                    run_context=run_context,
+                                    execution_runtime=execution_runtime,
+                                    system_prompt=(
+                                        system_prompt if batch_glossary is not None else None
+                                    ),
+                                )
+                                return final_budget.output_token_limit
+
+                            request_options["refresh_output_token_limit"] = refresh_output_limit
+                        if (
+                            run_context.admission is not None
+                            and getattr(self.api, "_admission", None) is not None
+                        ):
+                            request_options["expected_identity_digest"] = (
+                                run_context.admission.identity_digest
+                            )
+                    response = transport(
                         user_prompt,
                         stream_callback,
                         cache_context,
                         system_prompt=system_prompt,
+                        **request_options,
                     )
                 else:
                     # 旧 provider 不支持 system_prompt 时保持单字符串兼容。
@@ -1469,6 +2155,11 @@ class TranslatorEngine:
                     response = self.api.translate_stream(legacy_prompt, stream_callback)
 
                 # 检查翻译结果是否有效
+                if self._last_finish_reason() == "content_filter":
+                    raise TranslationRequestError(
+                        "服务商拒绝输出译文（content_filter），请检查内容或更换模型",
+                        failed_indices=list(range(expected_lines)),
+                    )
                 response_text = response if isinstance(response, str) else ""
                 if not response_text or not response_text.strip():
                     # R2-BUG-009：用户取消时抛出 TranslationCancelled，不再返回空列表
@@ -1479,7 +2170,17 @@ class TranslatorEngine:
                     # 没有翻译结果，使用流式缓冲区的内容（可能为空）
                     translated_content = "".join(stream_buffer).strip()
                     if not translated_content:
-                        raise TranslationRequestError(
+                        if callable(enhanced_stream):
+                            metadata_getter = getattr(self.api, "last_request_metadata", None)
+                            metadata = metadata_getter() if callable(metadata_getter) else {}
+                            if isinstance(metadata, dict) and metadata.get("from_cache"):
+                                # A cached empty/whitespace response failed the
+                                # completeness gate: drop it so later attempts
+                                # reach the network instead of replaying it.
+                                invalidate = getattr(self.api, "invalidate_translation_cache", None)
+                                if callable(invalidate):
+                                    invalidate(user_prompt, cache_context)
+                        raise TranslationResponseIncomplete(
                             "翻译失败：API 未返回任何内容",
                             failed_indices=list(range(expected_lines)),
                         )
@@ -1487,6 +2188,7 @@ class TranslatorEngine:
                     translated_content = response_text.strip()
 
                 # 解析翻译结果
+                last_response_index = None
                 if is_hunyuan:
                     # Hunyuan-MT：直接按换行拆分，清理响应
                     translated_lines = self._clean_hunyuan_response(
@@ -1497,27 +2199,33 @@ class TranslatorEngine:
                     all_lines = translated_content.split("\n")
 
                     line_mapping = {}
+                    duplicate_numbers = set()
                     unmarked_lines = []
-
+                    has_markers = False
                     for line in all_lines:
                         match = _LINE_MARKER_PARSE_RE.match(line)
                         if match:
+                            has_markers = True
                             line_num = int(match.group("line_number"))
-                            content = match.group("content")
-                            line_mapping[line_num] = content
-                        else:
-                            if line.strip():
-                                unmarked_lines.append(line)
-
-                    translated_lines = []
-                    for i in range(1, expected_lines + 1):
-                        if i in line_mapping:
-                            translated_lines.append(line_mapping[i])
-                        else:
-                            if unmarked_lines:
-                                translated_lines.append(unmarked_lines.pop(0))
-                            else:
-                                translated_lines.append("")
+                            if line_num in line_mapping:
+                                duplicate_numbers.add(line_num)
+                            if 1 <= line_num <= expected_lines:
+                                line_mapping[line_num] = match.group("content")
+                                if match.group("content").strip():
+                                    last_response_index = line_num - 1
+                        elif line.strip():
+                            unmarked_lines.append(line)
+                    # A response that uses markers must not fill gaps with
+                    # explanations or unmarked continuation paragraphs.
+                    if has_markers:
+                        translated_lines = [
+                            line_mapping.get(i, "") if i not in duplicate_numbers else ""
+                            for i in range(1, expected_lines + 1)
+                        ]
+                    elif len(unmarked_lines) == expected_lines:
+                        translated_lines = unmarked_lines
+                    else:
+                        translated_lines = [""] * expected_lines
 
                 # 关键：确保译文行数 = 原文行数
                 if len(translated_lines) < expected_lines:
@@ -1539,15 +2247,81 @@ class TranslatorEngine:
                 # 缺失的行保持失败并进入现有补漏流程，而不是被补齐成假成功。
                 finish_reason = self._last_finish_reason()
                 truncated = finish_reason == "length"
+                # A terminal event confirms transport completion, not successful
+                # translation. Unknown/abnormal reasons cannot certify the tail.
+                abnormal_finish = finish_reason is not None and finish_reason not in {
+                    "stop",
+                    "length",
+                }
 
-                if truncated and not batch_failed:
-                    # 解析结果看似完整但被明确截断：整批不可信，全部重试/补漏。
-                    batch_failed = list(range(expected_lines))
+                metadata_getter = getattr(self.api, "last_request_metadata", None)
+                raw_metadata = metadata_getter() if callable(metadata_getter) else {}
+                metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
+                # Intentional contract (review §11.2/§12.5): a missing finish_reason and
+                # [DONE] means the tail cannot be proven complete.  Do not treat a
+                # clean-looking EOF as success; the tail must be withdrawn and
+                # retried under the bounded recovery policy.
+                interrupted = abnormal_finish or bool(
+                    metadata and not metadata.get("stream_complete", True)
+                )
+                if execution_runtime is not None and run_context is not None:
+                    # Fallback observation for adapters that do not call the
+                    # request sink directly.  Reasoning text is never stored.
+                    self._record_thinking_evidence(
+                        run_context=run_context,
+                        execution_runtime=execution_runtime,
+                        metadata=metadata,
+                    )
+                if truncated or interrupted:
+                    returned = [i for i, value in enumerate(translated_lines) if value.strip()]
+                    if last_response_index is not None:
+                        batch_failed.append(last_response_index)
+                    elif returned:
+                        batch_failed.append(returned[-1])
+                batch_failed = sorted(set(batch_failed))
+                # Never publish or mark an untrusted half sentence complete.
+                for i in batch_failed:
+                    translated_lines[i] = ""
+                logger.info(
+                    "translation_batch start=%s rows=%s input_est=%s output_est=%s output_need=%s "
+                    "output_cap=%s output_limit=%s branch=%s thinking=%s revision=%s policy=%s "
+                    "input_digest=%s finish_reason=%s usage=%s cache=%s missing=%s interrupted=%s",
+                    batch_start,
+                    expected_lines,
+                    estimate_tokens((system_prompt or "") + user_prompt),
+                    (estimate_tokens(user_prompt) * 3 + 1) // 2,
+                    (
+                        final_budget.estimated_output_tokens
+                        if final_budget is not None
+                        else (estimate_tokens(user_prompt) * 3 + 1) // 2
+                    ),
+                    run_context.max_output_tokens if run_context is not None else None,
+                    metadata.get("max_tokens"),
+                    final_budget.branch.value if final_budget is not None else None,
+                    (final_budget.thinking_state.value if final_budget is not None else None),
+                    final_budget.observation_revision if final_budget is not None else None,
+                    final_budget.policy_version if final_budget is not None else None,
+                    final_budget.input_digest if final_budget is not None else None,
+                    finish_reason,
+                    metadata.get("usage"),
+                    metadata.get("from_cache", False),
+                    len(batch_failed),
+                    interrupted,
+                )
+                if batch_failed and callable(enhanced_stream):
+                    invalidate = getattr(self.api, "invalidate_translation_cache", None)
+                    if callable(invalidate):
+                        invalidate(user_prompt, cache_context)
 
                 if batch_failed:
                     error_message = (
                         _truncated_result_message(finish_reason)
                         if truncated
+                        else f"服务提前结束输出（finish_reason={finish_reason}），尾行需重新翻译"
+                        if abnormal_finish
+                        else "流式响应缺少 finish_reason 和 [DONE] 结束信号，尾行无法确认完整；"
+                        "请检查服务商或代理的流式协议"
+                        if interrupted
                         else f"批次内 {len(batch_failed)} 行译文缺失"
                     )
                     # 存在缺失译文：返回 PARTIAL，不写入成功缓存。
@@ -1560,6 +2334,10 @@ class TranslatorEngine:
                         finish_reason=finish_reason,
                     )
 
+                # Only the owner of completeness validation may commit cache.
+                commit = getattr(self.api, "commit_translation_cache", None)
+                if callable(commit) and callable(enhanced_stream) and not self.is_stopped:
+                    commit(user_prompt, translated_content, cache_context)
                 # 全部必需行都有译文：返回 SUCCEEDED
                 return BatchTranslationResult(
                     status=TranslationStatus.SUCCEEDED,

@@ -11,7 +11,8 @@
     I = 估算后的完整请求输入 token
     O = max(4096, ceil(本批待译文本（含标记）估算 token * 1.5))
     接受该批的条件：I + O + S <= C
-    输入额度 = C - S；并要求 I <= max_input_tokens（若 provider 给出建议）
+    LONG 模式下 C - S 是输入与输出共同可用额度；并要求 I <= max_input_tokens
+    （若 provider 给出建议）
 
 普通模式沿用旧的"输入预算 + 固定输出预留"语义（见
 :func:`resolve_standard_budget`），因此不会引入行为回归。两个模式共用同一个
@@ -54,13 +55,30 @@ def resolve_model_context_tokens(api_config: Mapping[str, object] | None) -> int
 
 
 def resolve_model_max_output_tokens(api_config: Mapping[str, object] | None) -> int | None:
-    """从 API 配置读取可选的模型输出容量上限；未声明时返回 ``None``。
+    """解析输出容量：显式配置、官方能力回退、未知三种情况。
 
-    只接受用户/预设显式写入的正整数，不根据模型名称推断能力，也不编造
-    内置能力表。
+    已核实的官方端点/provider/模型精确匹配时，未配置返回 393216，
+    配置了则取配置值与官方上限的较小值。其他模型只返回显式正整数；
+    既无有效配置、又不匹配已核实能力时才返回 ``None``。
     """
     raw = api_config.get("max_output_tokens") if api_config is not None else None
     tokens = coerce_context_window_tokens(raw)
+    if api_config is not None:
+        from urllib.parse import urlsplit
+
+        host = urlsplit(str(api_config.get("base_url", ""))).hostname
+        model = api_config.get("model_name")
+        # Official maximum output capacity: 384 * 1024, checked 2026-11-30:
+        # https://api-docs.deepseek.com/quick_start/pricing/
+        # https://api-docs.deepseek.com/api/create-chat-completion/
+        # This is a maximum, not the default response allowance.
+        if (
+            host == "api.deepseek.com"
+            and api_config.get("provider") == "deepseek"
+            and model in {"deepseek-flash", "deepseek-v4-pro", "deepseek-v4-flash"}
+        ):
+            verified_cap = 393216
+            return min(tokens, verified_cap) if tokens is not None else verified_cap
     return tokens
 
 
@@ -69,6 +87,7 @@ def resolve_standard_budget(
     configured_input_budget: int,
     model_context_tokens: int,
     output_reserve_tokens: int = DEFAULT_OUTPUT_TOKEN_RESERVE,
+    model_max_output_tokens: int | None = None,
     max_batch_lines: int | None = None,
     provider_recommended_input_budget: int | None = None,
 ) -> ResolvedContextBudget:
@@ -103,6 +122,8 @@ def resolve_standard_budget(
 
     return ResolvedContextBudget(
         mode=ContextMode.STANDARD,
+        model_max_output_tokens=model_max_output_tokens,
+        model_context_tokens=context_tokens,
         requested_context_tokens=configured,
         effective_context_tokens=min(configured, context_safe_budget),
         safety_margin_tokens=max(0, context_tokens - context_safe_budget),
@@ -124,10 +145,10 @@ def resolve_long_budget(
 
     - ``C = min(U, M)``：模型容量仍然有效，不宣称无限上下文。
     - ``S = max(1024, ceil(C * 2%))``。
-    - 输入额度 ``= C - S``；输出预留按批动态计算（见
+    - 输入与输出共同可用额度 ``= C - S``；输出预留按批动态计算（见
       :func:`output_budget_for_batch`），因此这里不扣减固定 4096。
-    - 模型已知输出容量小于输出预留下限时，按输出容量收紧输入额度，
-      并记录 ``MODEL_OUTPUT_CAPACITY`` 原因。
+    - 已知模型输出容量是独立约束：规划器要求预计输出不超过该容量，
+      不通过改写输入加输出的共同预算间接限制。
     - ``provider_recommended_input_budget`` 只作为**本次规划**的输入上限，
       绝不改写用户保存值。
     """
@@ -150,8 +171,7 @@ def resolve_long_budget(
 
     declared_max_output = coerce_context_window_tokens(model_max_output_tokens)
     if declared_max_output is not None and declared_max_output < input_budget:
-        # 输出容量未知或很小时也允许规划，但必须让输入额度服从已知输出容量。
-        input_budget = max(1, min(input_budget, declared_max_output + safety))
+        # 输出能力是独立约束，不能改写 I + O 的总预算。规划器直接检查 O <= cap。
         limit_reasons.append(ContextLimitReason.MODEL_OUTPUT_CAPACITY)
 
     max_input_tokens: int | None = None
@@ -201,6 +221,7 @@ def resolve_context_budget(
     return resolve_standard_budget(
         configured_input_budget=configured_input_budget,
         model_context_tokens=model_context_tokens,
+        model_max_output_tokens=model_max_output_tokens,
         max_batch_lines=max_batch_lines,
         provider_recommended_input_budget=provider_recommended_input_budget,
     )
@@ -213,7 +234,14 @@ def output_budget_for_batch(budget: ResolvedContextBudget, batch_output_basis_to
     """
     from ..domain.translation_policy import long_context_output_reserve
 
-    return long_context_output_reserve(max(0, int(batch_output_basis_tokens)))
+    basis = max(0, int(batch_output_basis_tokens))
+    cap = budget.model_max_output_tokens
+    if cap is None:
+        return long_context_output_reserve(basis)
+    # A reserve floor is a policy preference, not a minimum model capability.
+    # Never clamp the scaled estimate: excess demand must cause a split.
+    scaled = -(-(basis * budget.output_estimate_percent) // 100)
+    return max(min(budget.min_output_reserve_tokens, cap), scaled)
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,7 +273,7 @@ def describe_budget(budget: ResolvedContextBudget, *, model_context_tokens: int)
         return BudgetNarrative(
             text=(
                 f"设置预算 {requested:,} token，按当前模型配置有效预算 {effective:,} token"
-                f"（输入额度 {budget.batch_budget_tokens:,}）"
+                f"（输入与输出共同可用额度 {budget.batch_budget_tokens:,}）"
             ),
             is_limited=False,
         )
@@ -261,7 +289,7 @@ def describe_budget(budget: ResolvedContextBudget, *, model_context_tokens: int)
     return BudgetNarrative(
         text=(
             f"设置预算 {requested:,} token，按当前模型配置有效预算 {effective:,} token"
-            f"（受限于{detail}；输入额度 {budget.batch_budget_tokens:,}）"
+            f"（受限于{detail}；输入与输出共同可用额度 {budget.batch_budget_tokens:,}）"
         ),
         is_limited=True,
     )

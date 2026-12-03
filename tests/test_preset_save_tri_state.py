@@ -72,12 +72,13 @@ class TestPresetSaveTriState:
         assert not result.failed
         assert bool(result) is True
         # 密钥已存储到 SecretStore
-        assert store.stored["preset:test-preset"] == "sk-preset-key"
         # JSON 文件已写入，只含模型名（不含密钥）
         presets_file = tmp_config_manager.config_dir / "api_presets.json"
         assert presets_file.exists()
         disk_presets = json.loads(presets_file.read_text(encoding="utf-8"))
-        assert disk_presets["test-preset"] == {"model_name": "test-model"}
+        assert store.stored[disk_presets["test-preset"]["active_secret_ref"]] == "sk-preset-key"
+        assert disk_presets["test-preset"]["model_name"] == "test-model"
+        assert disk_presets["test-preset"]["translation_runtime_migration_version"] == 1
         assert "api_key" not in disk_presets["test-preset"]
 
     def test_session_only_allows_session_with_warning(self, tmp_config_manager):
@@ -206,12 +207,13 @@ class TestPresetSaveIsolation:
         disk_presets = json.loads(presets_file.read_text(encoding="utf-8"))
         assert "preset-a" in disk_presets
         assert "preset-b" in disk_presets
-        assert disk_presets["preset-a"] == {"model_name": "model-a"}
-        assert disk_presets["preset-b"] == {"model_name": "model-b"}
+        assert disk_presets["preset-a"]["model_name"] == "model-a"
+        assert disk_presets["preset-b"]["model_name"] == "model-b"
+        assert disk_presets["preset-a"]["translation_runtime_migration_version"] == 1
 
         # 两个密钥都在 SecretStore
-        assert store.stored["preset:preset-a"] == "key-a"
-        assert store.stored["preset:preset-b"] == "key-b"
+        assert store.stored[disk_presets["preset-a"]["active_secret_ref"]] == "key-a"
+        assert store.stored[disk_presets["preset-b"]["active_secret_ref"]] == "key-b"
 
     def test_overwrite_preset_keeps_others(self, tmp_config_manager):
         """覆盖预设不修改其他预设"""
@@ -226,10 +228,11 @@ class TestPresetSaveIsolation:
         # p2 不变
         presets_file = tmp_config_manager.config_dir / "api_presets.json"
         disk_presets = json.loads(presets_file.read_text(encoding="utf-8"))
-        assert disk_presets["p1"] == {"model_name": "m1-new"}
-        assert disk_presets["p2"] == {"model_name": "m2"}
-        assert store.stored["preset:p2"] == "k2"
-        assert store.stored["preset:p1"] == "k1-new"
+        assert disk_presets["p1"]["model_name"] == "m1-new"
+        assert disk_presets["p2"]["model_name"] == "m2"
+        assert disk_presets["p1"]["translation_runtime_migration_version"] == 1
+        assert store.stored[disk_presets["p2"]["active_secret_ref"]] == "k2"
+        assert store.stored[disk_presets["p1"]["active_secret_ref"]] == "k1-new"
 
     def test_preset_save_does_not_modify_api_config(self, tmp_config_manager):
         """保存预设不修改主 API 配置文件"""
@@ -259,7 +262,7 @@ class TestPresetSaveIsolation:
         # 主密钥由当前配置的不透明版本引用定位，预设不得覆盖它。
         main_secret_ref = disk_api_config["active_secret_ref"]
         assert store.stored[main_secret_ref] == "sk-main"
-        assert store.stored["preset:p1"] == "sk-preset"
+        assert tmp_config_manager.load_api_presets()["p1"]["api_key"] == "sk-preset"
 
 
 # ── simpledialog 显式导入测试 ──────────────────────────────────────

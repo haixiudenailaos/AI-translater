@@ -112,7 +112,10 @@ class TestResolveLongBudget:
         )
         assert ContextLimitReason.MODEL_OUTPUT_CAPACITY in budget.limit_reasons
         assert budget.model_max_output_tokens == 8192
-        assert budget.batch_budget_tokens == 8192 + budget.safety_margin_tokens
+        assert (
+            budget.batch_budget_tokens
+            == budget.effective_context_tokens - budget.safety_margin_tokens
+        )
 
     def test_rejects_invalid_requested_budget(self):
         with pytest.raises(ValueError):

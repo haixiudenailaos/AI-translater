@@ -13,6 +13,10 @@
 
 from typing import List
 
+#: Stable prefix for typed capacity failures.  The main UI classifies the
+#: opaque worker message as CONTEXT_CAPACITY without parsing provider text.
+CONTEXT_CAPACITY_MARKER = "上下文容量不足："
+
 
 class TranslationRequestError(Exception):
     """翻译请求失败异常
@@ -39,6 +43,52 @@ class TranslationRequestError(Exception):
         self.failed_indices = failed_indices or []
         self.status_code = status_code
         self.retry_after_seconds = retry_after_seconds
+
+
+class TranslationResponseIncomplete(TranslationRequestError):
+    """Transport succeeded but returned no usable translation content."""
+
+
+class TranslationAdmissionError(TranslationRequestError):
+    """The configured model identity is not allowed to translate.
+
+    This is a policy rejection, not an HTTP failure: ``status_code`` stays
+    ``None`` so callers never mistake it for a provider 401/403.  It must be
+    raised before any cache lookup or HTTP request.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str = "model_policy_rejected",
+        source: str = "unknown",
+        policy_version: int = 1,
+    ):
+        super().__init__(message, failed_indices=None, status_code=None)
+        self.reason_code = reason_code
+        self.source = source
+        self.policy_version = policy_version
+
+
+class TranslationContextCapacityError(TranslationRequestError):
+    """Provider explicitly rejected a request for exceeding capacity.
+
+    ``retryable`` semantics in the error classifier stay ``False``: the exact
+    same request must not be replayed.  Engines may still split the affected
+    rows into smaller bounded recovery groups via ``capacity_recoverable``.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        capacity_evidence_code: str = "",
+        failed_indices: List[int] | None = None,
+    ):
+        super().__init__(message, failed_indices=failed_indices, status_code=status_code)
+        self.capacity_evidence_code = capacity_evidence_code
 
 
 class TranslationCancelled(Exception):

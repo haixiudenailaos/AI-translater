@@ -10,6 +10,15 @@ from tkinter import messagebox, ttk
 from .table_editor import TableCellEditor
 
 
+def _task_thinking_notice(task: object) -> str | None:
+    """Read the non-blocking notice from dict or object task views."""
+    if isinstance(task, dict):
+        value = task.get("thinking_notice")
+    else:
+        value = getattr(task, "thinking_notice", None)
+    return value if isinstance(value, str) and value else None
+
+
 class TaskDetailWindow:
     """任务详情窗口：展示原文/译文对照，实时刷新进度"""
 
@@ -185,7 +194,12 @@ class TaskDetailWindow:
         if not task:
             return
         status_text = self.STATUS_MAP.get(task.status, task.status)
-        self.status_label.config(text=f"状态: {status_text}")
+        notice = _task_thinking_notice(task)
+        if notice:
+            # Non-blocking diagnostic; the task keeps running.
+            self.status_label.config(text=f"状态: {status_text}｜{notice}")
+        else:
+            self.status_label.config(text=f"状态: {status_text}")
         self.progress_var.set(task.progress)
         self.progress_label.config(text=f"{task.progress:.0f}%")
 

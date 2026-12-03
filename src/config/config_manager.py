@@ -12,10 +12,19 @@ import os
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, cast
+from unicodedata import normalize
 
+from ..domain.glossary import (
+    GlossaryRule,
+    glossary_language_notice,
+    normalize_glossary_payload,
+    normalize_target_language,
+    select_glossary_rules,
+)
 from ..domain.secret import ConfigSaveResult, SecretSaveResult, StorageStatus
 from ..domain.translation_policy import coerce_context_window_tokens
+from ..infrastructure.config_migration_backup import create_config_migration_backup
 from ..utils.file_handler import write_json_atomic
 from ..utils.logger import get_logger
 
@@ -52,6 +61,10 @@ from .translation_profile import (
     apply_text_translation_profile,
     normalize_openai_base_url,
 )
+from .translation_runtime_migration import (
+    TRANSLATION_RUNTIME_MIGRATION_VERSION_KEY,
+    migrate_translation_runtime_config,
+)
 from .volcengine_image import (
     VOLCENGINE_IMAGE_DEFAULT_BASE_URL,
     VOLCENGINE_IMAGE_DEFAULT_MODEL,
@@ -68,6 +81,38 @@ _PROVIDER_SECRET_REFS_KEY = "provider_secret_refs"
 
 
 class ConfigManager:
+    def _write_runtime_config(self, path: Path, payload: Dict[str, Any], *, kind: str) -> None:
+        """Persist only after backing up a file whose migration advances.
+
+        Inspect disk versions: loaded in-memory snapshots already contain the
+        migration marker and cannot tell whether a file has been committed.
+        """
+        if path.exists():
+            try:
+                previous = json.loads(path.read_text(encoding="utf-8"))
+            except (ValueError, UnicodeError) as exc:
+                raise OSError("原配置无法解析，未执行迁移覆盖") from exc
+
+            def version(document: object) -> int:
+                raw = (
+                    document.get(TRANSLATION_RUNTIME_MIGRATION_VERSION_KEY)
+                    if isinstance(document, dict)
+                    else None
+                )
+                return raw if isinstance(raw, int) and not isinstance(raw, bool) else 0
+
+            if kind == "preset":
+                old = previous if isinstance(previous, dict) else {}
+                advances = any(
+                    name in old and version(candidate) > version(old[name])
+                    for name, candidate in payload.items()
+                )
+            else:
+                advances = version(payload) > version(previous)
+            if advances:
+                create_config_migration_backup(path)
+        write_json_atomic(path, payload)
+
     def __init__(self, app_paths=None, secret_store=None):
         # BUG-001：通过 AppPaths 接收统一配置目录，避免依赖当前工作目录
         if app_paths is not None:
@@ -92,6 +137,7 @@ class ConfigManager:
             "base_url": "https://api.siliconflow.cn/v1",
             "temperature": 0.3,
             "context_window_tokens": 32768,
+            "max_output_tokens": None,
             "api_max_attempts": 3,
             "http_connect_timeout": 10.0,
             "http_read_timeout": 180.0,
@@ -103,6 +149,7 @@ class ConfigManager:
         }
 
         self.default_app_config = {
+            "glossary_injection_enabled": True,
             "target_language": "中文",
             "auto_save": True,
             "translation_prompt": self._get_default_prompt(),
@@ -168,11 +215,13 @@ class ConfigManager:
         self._api_key_lock = threading.RLock()
         self._app_config_lock = threading.RLock()
         self._glossary_lock = threading.RLock()
+        # 术语库数据版本：每次成功保存/加载后递增（批次规则快照的缓存键）。
+        self._glossary_data_version = 0
         self._api_key_provider = None
         self._api_key_reference = None
         self.api_config = self.load_api_config(load_secret=False)
-        self.app_config = self.load_app_config()
-        self.glossary = self.load_glossary()
+        self.app_config: Dict[str, Any] = self.load_app_config()
+        self.glossary: Dict[str, Any] = self.load_glossary()
 
     def _get_default_prompt(self):
         """获取默认翻译提示词"""
@@ -242,12 +291,15 @@ class ConfigManager:
 
                 # BUG-009：迁移旧明文密钥到密钥环
                 config = self._migrate_plaintext_keys(config)
-                # 旧版本允许用户设置 max_tokens；当前版本交由模型/provider 决定。
+                # Legacy global max_tokens is replaced by model capability and per-batch options.
                 config.pop("max_tokens", None)
 
                 # 合并默认配置
                 merged_config = self.default_api_config.copy()
                 merged_config.update(config)
+                merged_config["max_output_tokens"] = coerce_context_window_tokens(
+                    merged_config.get("max_output_tokens")
+                )
 
                 # 从密钥环读取当前提供商的密钥，注入到运行时配置（不写回 JSON）
                 secret_reference = self._secret_reference_for_config(merged_config)
@@ -265,6 +317,9 @@ class ConfigManager:
                     except ValueError as exc:
                         logger.error("API 配置中的自定义 endpoint 无效: %s", exc)
                         merged_config["base_url"] = ""
+                # A5: single in-memory compatibility migration.  Loading never
+                # writes to disk; deprecated keys stay readable but unused.
+                merged_config = migrate_translation_runtime_config(merged_config, kind="api").config
                 return merged_config
         except (OSError, json.JSONDecodeError) as e:
             logger.error("加载API配置失败: %s", e)
@@ -276,7 +331,10 @@ class ConfigManager:
         result["api_key"] = (
             self._get_secret_store().retrieve(secret_reference) if load_secret else ""
         )
-        return apply_text_translation_profile(result)
+        result = migrate_translation_runtime_config(
+            apply_text_translation_profile(result), kind="api"
+        ).config
+        return result
 
     def _ensure_api_key_loaded(self) -> None:
         """Lazily load a key without holding the state lock during keyring I/O."""
@@ -424,6 +482,26 @@ class ConfigManager:
 
         # Build a candidate before mutating any durable state. The reference is
         # opaque metadata, never the secret value itself.
+        identity_fields = ("provider", "model_name", "base_url")
+        if (
+            any(
+                config.get(k, self.api_config.get(k)) != self.api_config.get(k)
+                for k in identity_fields
+            )
+            and "max_output_tokens" not in config
+        ):
+            config["max_output_tokens"] = None
+        if "max_output_tokens" in config:
+            raw_cap = config["max_output_tokens"]
+            cap = coerce_context_window_tokens(raw_cap)
+            if raw_cap is not None and cap is None:
+                return SecretSaveResult(
+                    secret_status=StorageStatus.FAILED,
+                    config_saved=False,
+                    error_message="模型最大输出必须是正整数或留空",
+                    provider=provider,
+                )
+            config["max_output_tokens"] = cap
         config = apply_text_translation_profile(config)
         merged_config = copy.deepcopy(self.default_api_config)
         merged_config.update(copy.deepcopy(self.api_config))
@@ -470,8 +548,9 @@ class ConfigManager:
             for key, value in merged_config.items()
             if key not in ("api_key", "provider_keys")
         }
+        safe_config = migrate_translation_runtime_config(safe_config, kind="api").config
         try:
-            write_json_atomic(self.api_config_file, safe_config)
+            self._write_runtime_config(self.api_config_file, safe_config, kind="api")
         except OSError as e:
             logger.error("保存API配置失败: %s", e)
             try:
@@ -551,6 +630,9 @@ class ConfigManager:
                         merged_config.get(LONG_CONTEXT_CONFIG_KEY)
                     )
                     self._migrate_translation_prompt(config, merged_config)
+                    merged_config = migrate_translation_runtime_config(
+                        merged_config, kind="app"
+                    ).config
                     return merged_config
         except (OSError, json.JSONDecodeError) as e:
             logger.error("加载应用配置失败: %s", e)
@@ -561,7 +643,7 @@ class ConfigManager:
         result["storage"] = normalize_storage_config(None)
         result[LONG_CONTEXT_CONFIG_KEY] = default_long_context_config()
         result["prompt_schema_version"] = DEFAULT_PROMPT_SCHEMA_VERSION
-        return result
+        return migrate_translation_runtime_config(result, kind="app").config
 
     def _migrate_translation_prompt(
         self,
@@ -689,7 +771,7 @@ class ConfigManager:
                 return True
             try:
                 # BUG-006：原子写入，失败时旧文件与内存都保持不变
-                write_json_atomic(self.app_config_file, candidate)
+                self._write_runtime_config(self.app_config_file, candidate, kind="app")
                 self.app_config = candidate
                 return True
             except OSError as exc:
@@ -785,7 +867,7 @@ class ConfigManager:
             candidate = copy.deepcopy(self.app_config)
             candidate[LONG_CONTEXT_CONFIG_KEY] = normalized
             try:
-                write_json_atomic(self.app_config_file, candidate)
+                self._write_runtime_config(self.app_config_file, candidate, kind="app")
             except OSError as e:
                 logger.error("保存超长上下文配置失败: %s", e)
                 return False
@@ -801,10 +883,14 @@ class ConfigManager:
         candidate[LONG_CONTEXT_CONFIG_KEY] = normalize_long_context_config(
             candidate.get(LONG_CONTEXT_CONFIG_KEY)
         )
+        candidate = cast(
+            Dict[str, Any],
+            migrate_translation_runtime_config(candidate, kind="app").config,
+        )
         try:
             with self._app_config_lock:
                 # BUG-006：使用原子写入，失败时旧文件保持不变
-                write_json_atomic(self.app_config_file, candidate)
+                self._write_runtime_config(self.app_config_file, candidate, kind="app")
                 self.app_config = candidate
             return True
         except OSError as e:
@@ -813,30 +899,70 @@ class ConfigManager:
 
     def load_glossary(self) -> Dict[str, Any]:
         """加载术语库"""
+        self.glossary_load_error = ""
+        self.glossary_load_warning = ""
         try:
             if self.glossary_file.exists():
-                with open(self.glossary_file, encoding="utf-8") as f:
-                    glossary = json.load(f)
-                    merged_glossary = self.default_glossary.copy()
-                    merged_glossary.update(glossary)
-                    return merged_glossary
-        except (OSError, json.JSONDecodeError) as e:
+                glossary = json.loads(self.glossary_file.read_text(encoding="utf-8"))
+                merged_glossary = self.default_glossary.copy()
+                merged_glossary.update(glossary)
+                warnings: list[str] = []
+                migrated = normalize_glossary_payload(
+                    merged_glossary,
+                    default_target_language=str(self.app_config.get("target_language", "")),
+                    deduplicate_legacy=True,
+                    migration_warnings=warnings,
+                )
+                if migrated != merged_glossary:
+                    # Bind once before a later language switch; close the source
+                    # file before replacing it (Windows sharing semantics).
+                    backup = self.glossary_file.with_name("glossary.before-language-scoping.json")
+                    if warnings and backup.exists():
+                        # A previously migrated backup may describe a different
+                        # file. Preserve the current pre-deduplication payload too.
+                        backup = backup.with_name(
+                            f"glossary.before-language-scoping.{uuid.uuid4().hex}.json"
+                        )
+                    if not backup.exists():
+                        write_json_atomic(backup, glossary)
+                    write_json_atomic(self.glossary_file, migrated)
+                self.glossary_load_warning = "\n".join(warnings)
+                if self.glossary_load_warning:
+                    logger.warning("%s", self.glossary_load_warning)
+                with self._glossary_lock:
+                    self._glossary_data_version += 1
+                return migrated
+        except (OSError, ValueError, TypeError) as e:
+            self.glossary_load_error = str(e)
             logger.error("加载术语库失败: %s", e)
 
         return self.default_glossary.copy()
 
     def save_glossary(self, glossary: Dict[str, Any]) -> bool:
         """保存术语库"""
-        candidate = copy.deepcopy(glossary)
         try:
+            candidate = normalize_glossary_payload(
+                copy.deepcopy(glossary),
+                default_target_language=str(self.get_app_config().get("target_language", "")),
+            )
             with self._glossary_lock:
                 # BUG-006：使用原子写入，失败时旧文件保持不变
                 write_json_atomic(self.glossary_file, candidate)
                 self.glossary = candidate
+                self.glossary_load_error = ""
+                # 单调版本号：批次规则快照用它做廉价缓存键，避免每批
+                # deepcopy 整个词表来探测变化（实体术语方案 §8）。
+                self._glossary_data_version += 1
             return True
-        except OSError as e:
+        except (OSError, ValueError, TypeError) as e:
             logger.error("保存术语库失败: %s", e)
             return False
+
+    @property
+    def glossary_data_version(self) -> int:
+        """Monotonic counter bumped on every successful glossary mutation."""
+        with self._glossary_lock:
+            return self._glossary_data_version
 
     def save_config(self) -> ConfigSaveResult:
         """保存所有配置（ENG-1：聚合各部分结果）
@@ -857,7 +983,9 @@ class ConfigManager:
         app_error = ""
         try:
             with self._app_config_lock:
-                write_json_atomic(self.app_config_file, copy.deepcopy(self.app_config))
+                self._write_runtime_config(
+                    self.app_config_file, copy.deepcopy(self.app_config), kind="app"
+                )
         except OSError as e:
             app_saved = False
             app_error = str(e)
@@ -868,6 +996,8 @@ class ConfigManager:
         glossary_error = ""
         try:
             with self._glossary_lock:
+                if self.glossary_load_error:
+                    raise OSError("旧术语库未载入，保留原文件：" + self.glossary_load_error)
                 write_json_atomic(self.glossary_file, copy.deepcopy(self.glossary))
         except OSError as e:
             glossary_saved = False
@@ -965,7 +1095,9 @@ class ConfigManager:
             if not persist:
                 return True
             try:
-                write_json_atomic(self.app_config_file, copy.deepcopy(candidate))
+                self._write_runtime_config(
+                    self.app_config_file, copy.deepcopy(candidate), kind="app"
+                )
                 return True
             except OSError as exc:
                 logger.error("保存窗口尺寸失败 [%s]: %s", window_name, exc)
@@ -976,20 +1108,38 @@ class ConfigManager:
         with self._glossary_lock:
             return copy.deepcopy(self.glossary)
 
-    def add_glossary_term(self, source_term: str, target_term: str, category: str = "通用") -> bool:
+    def add_glossary_term(
+        self,
+        source_term: str,
+        target_term: str,
+        category: str = "通用",
+        *,
+        target_language: str | None = None,
+        target_match_mode: str = "auto",
+        target_variants: list[str] | None = None,
+    ) -> bool:
         """添加术语"""
+        language = normalize_target_language(
+            str(self.get_app_config().get("target_language", ""))
+            if target_language is None
+            else target_language
+        )
         try:
             term = {
                 "source": source_term.strip(),
                 "target": target_term.strip(),
                 "category": category,
+                "target_language": language,
+                "target_match_mode": target_match_mode,
+                "target_variants": target_variants or [],
             }
+            key = GlossaryRule.from_mapping(term).key
 
             with self._glossary_lock:
                 glossary = copy.deepcopy(self.glossary)
                 # 检查是否已存在
                 for existing_term in glossary["terms"]:
-                    if existing_term["source"] == term["source"]:
+                    if GlossaryRule.from_mapping(existing_term).key == key:
                         existing_term.update(term)
                         return self.save_glossary(glossary)
 
@@ -997,17 +1147,25 @@ class ConfigManager:
                 glossary["terms"].append(term)
                 return self.save_glossary(glossary)
 
-        except OSError as e:
+        except (OSError, ValueError, TypeError) as e:
             logger.error("添加术语失败: %s", e)
             return False
 
-    def remove_glossary_term(self, source_term: str) -> bool:
+    def remove_glossary_term(self, source_term: str, *, target_language: str | None = None) -> bool:
         """删除术语"""
+        language = normalize_target_language(
+            str(self.get_app_config().get("target_language", ""))
+            if target_language is None
+            else target_language
+        )
         try:
             with self._glossary_lock:
                 glossary = copy.deepcopy(self.glossary)
                 glossary["terms"] = [
-                    term for term in glossary["terms"] if term["source"] != source_term
+                    term
+                    for term in glossary["terms"]
+                    if GlossaryRule.from_mapping(term).key
+                    != (normalize("NFC", source_term.strip()), language)
                 ]
                 return self.save_glossary(glossary)
         except OSError as e:
@@ -1016,14 +1174,46 @@ class ConfigManager:
 
     def get_glossary_prompt(self) -> str:
         """获取术语库提示词"""
-        with self._glossary_lock:
-            terms = copy.deepcopy(self.glossary["terms"])
+        return self.get_glossary_prompt_for_language(
+            str(self.get_app_config().get("target_language", ""))
+        )
+
+    def get_glossary_rules(self, target_language: str | None = None) -> tuple[GlossaryRule, ...]:
+        language = normalize_target_language(
+            str(self.get_app_config().get("target_language", ""))
+            if target_language is None
+            else target_language
+        )
+        snapshot = self.get_glossary()
+        rules = (
+            GlossaryRule.from_mapping(
+                term, default_target_language=str(snapshot.get("legacy_target_language", language))
+            )
+            for term in snapshot["terms"]
+        )
+        return select_glossary_rules(rules, language)
+
+    def get_glossary_language_notice(self, target_language: str | None = None) -> str:
+        language = (
+            str(self.get_app_config().get("target_language", ""))
+            if target_language is None
+            else target_language
+        )
+        return glossary_language_notice(self.get_glossary_rules(language), language)
+
+    def get_glossary_prompt_for_language(self, target_language: str) -> str:
+        terms = self.get_glossary_rules(target_language)
         if not terms:
             return ""
 
-        prompt = "\n\n【术语库】请在翻译时严格按照以下术语对照表进行翻译：\n"
+        prompt = (
+            "\n\n【术语库】请以以下译法为基准，允许目标语言语法所需的词形变化；"
+            "优先采用列出的允许译法：\n"
+        )
         for term in terms:
-            prompt += f"- {term['source']} → {term['target']}\n"
+            prompt += f"- {term.source} → {term.target}\n"
+            if term.target_variants:
+                prompt += "  允许译法：" + " / ".join(term.target_variants) + "\n"
 
         return prompt
 
@@ -1068,6 +1258,7 @@ class ConfigManager:
         model_name: str,
         *,
         context_window_tokens: int | None = None,
+        max_output_tokens: int | None = None,
         base_url: str | None = None,
     ) -> SecretSaveResult:
         """保存API和模型预设（ENG-2：返回 SecretSaveResult 区分三态）
@@ -1086,6 +1277,14 @@ class ConfigManager:
         （PERSISTED / SESSION_ONLY → True，FAILED → False）。
         """
         provider_tag = f"preset:{preset_name}"
+        output_cap = coerce_context_window_tokens(max_output_tokens)
+        if max_output_tokens is not None and output_cap is None:
+            return SecretSaveResult(
+                secret_status=StorageStatus.FAILED,
+                config_saved=False,
+                error_message="模型最大输出必须是正整数或留空",
+                provider=provider_tag,
+            )
         presets_file = self.config_dir / "api_presets.json"
 
         # 加载现有预设
@@ -1101,8 +1300,10 @@ class ConfigManager:
 
         # ENG-2：通过注入的 SecretStore 存储密钥
         secret_store = self._get_secret_store()
+        old_reference = self._preset_secret_reference(preset_name, presets.get(preset_name))
+        secret_reference = f"{provider_tag}:v{uuid.uuid4().hex}"
         try:
-            secret_status = secret_store.store(provider_tag, api_key)
+            secret_status = secret_store.store(secret_reference, api_key)
         except Exception as e:
             logger.error("存储预设密钥失败 [%s]: %s", preset_name, e)
             return SecretSaveResult(
@@ -1123,26 +1324,42 @@ class ConfigManager:
             )
 
         # JSON 中只保存非敏感信息
-        preset_payload: Dict[str, Any] = {"model_name": model_name}
+        preset_payload: Dict[str, Any] = {
+            "model_name": model_name,
+            _ACTIVE_SECRET_REF_KEY: secret_reference,
+        }
         capacity = coerce_context_window_tokens(context_window_tokens)
         if capacity is not None:
             preset_payload["context_window_tokens"] = capacity
+        if output_cap is not None:
+            preset_payload["max_output_tokens"] = output_cap
         if base_url:
             preset_payload["base_url"] = base_url
+        preset_payload = migrate_translation_runtime_config(preset_payload, kind="preset").config
         presets[preset_name] = preset_payload
 
         # BUG-006：使用原子写入
         try:
-            write_json_atomic(presets_file, presets)
+            self._write_runtime_config(presets_file, presets, kind="preset")
         except OSError as e:
             logger.error("保存API预设JSON失败: %s", e)
-            # 密钥已存储但 JSON 写入失败
+            # Keep the published model/endpoint/key pair intact on backup or
+            # JSON failure. Only the unpublished generation may be removed.
+            try:
+                secret_store.delete(secret_reference)
+            except Exception as cleanup_error:  # noqa: BLE001
+                logger.warning("清理未发布预设密钥失败 [%s]: %s", preset_name, cleanup_error)
             return SecretSaveResult(
                 secret_status=secret_status,
                 config_saved=False,
                 error_message=f"配置文件写入失败: {e}",
                 provider=provider_tag,
             )
+
+        try:
+            secret_store.delete(old_reference)
+        except Exception as cleanup_error:  # noqa: BLE001
+            logger.warning("清理旧预设密钥失败 [%s]: %s", preset_name, cleanup_error)
 
         # ENG-2：SESSION_ONLY 时仍返回成功（允许会话），但标记状态供 UI 提示
         if secret_status == StorageStatus.SESSION_ONLY:
@@ -1155,6 +1372,12 @@ class ConfigManager:
             config_saved=True,
             provider=provider_tag,
         )
+
+    @staticmethod
+    def _preset_secret_reference(preset_name: str, payload: object) -> str:
+        """Read a published preset generation; retain legacy key compatibility."""
+        reference = payload.get(_ACTIVE_SECRET_REF_KEY) if isinstance(payload, dict) else None
+        return reference if isinstance(reference, str) and reference else f"preset:{preset_name}"
 
     def load_api_presets(self) -> Dict[str, Dict[str, Any]]:
         """加载API预设（BUG-009：从密钥环注入密钥；R2-BUG-003：不写回明文）
@@ -1181,15 +1404,17 @@ class ConfigManager:
             # 需要写回磁盘的干净预设（不含 api_key）
             clean_presets: Dict[str, Dict[str, Any]] = {}
             needs_rewrite = False
+            all_legacy_keys_persisted = True
 
             for name, data in disk_presets.items():
                 data_copy = dict(data) if isinstance(data, dict) else {}
                 legacy_key = data_copy.pop("api_key", None)
+                secret_reference = self._preset_secret_reference(name, data_copy)
 
                 if legacy_key and legacy_key.strip():
                     # R2-BUG-003：迁移旧明文密钥
                     # P1-4：通过注入的 SecretStore 存储
-                    status = self._get_secret_store().store(f"preset:{name}", legacy_key.strip())
+                    status = self._get_secret_store().store(secret_reference, legacy_key.strip())
                     if status == StorageStatus.PERSISTED:
                         needs_rewrite = True
                         logger.info(
@@ -1197,19 +1422,19 @@ class ConfigManager:
                             name,
                         )
                     else:
-                        # 迁移失败：保留旧明文以便下次启动再次尝试
-                        # 但不写入 runtime_presets 的 api_key（避免泄漏到 UI 日志）
-                        # 也不写回 clean_presets（保持磁盘原样）
+                        # 任一密钥未持久化时，禁止整体清理原文件。其他
+                        # 预设的迁移成功不能删掉这一项唯一的持久化副本。
+                        all_legacy_keys_persisted = False
                         logger.warning(
                             "预设 %s 密钥迁移未持久化成功，磁盘保留明文",
                             name,
                         )
-                        # 注意：此处不设置 needs_rewrite，磁盘保持原样
-                        # 但 legacy_key 仍可用于运行时（注入到 runtime_presets）
-                        pass
 
                 # 构造运行时对象（包含 api_key 供 UI 临时使用）
                 runtime_data = {k: v for k, v in data_copy.items()}
+                runtime_data["max_output_tokens"] = coerce_context_window_tokens(
+                    data_copy.get("max_output_tokens")
+                )
                 # 模型容量规范化：旧预设缺字段或值损坏时回退默认值，
                 # 而不是丢弃整个预设或让 UI 拿到不可解释的类型。
                 capacity = coerce_context_window_tokens(data_copy.get("context_window_tokens"))
@@ -1219,19 +1444,23 @@ class ConfigManager:
                     # 迁移失败时仍使用 legacy_key，迁移成功时从密钥环读取
                     # P1-4：通过注入的 SecretStore 读取
                     runtime_data["api_key"] = (
-                        self._get_secret_store().retrieve(f"preset:{name}") or legacy_key.strip()
+                        self._get_secret_store().retrieve(secret_reference) or legacy_key.strip()
                     )
                 else:
-                    runtime_data["api_key"] = self._get_secret_store().retrieve(f"preset:{name}")
-                runtime_presets[name] = runtime_data
+                    runtime_data["api_key"] = self._get_secret_store().retrieve(secret_reference)
+                runtime_presets[name] = migrate_translation_runtime_config(
+                    runtime_data, kind="preset"
+                ).config
 
                 # 构造持久化对象（不含 api_key）
-                clean_presets[name] = data_copy
+                clean_presets[name] = migrate_translation_runtime_config(
+                    data_copy, kind="preset"
+                ).config
 
             # R2-BUG-003：只有所有迁移都持久化成功后才写回干净预设
-            if needs_rewrite:
+            if needs_rewrite and all_legacy_keys_persisted:
                 try:
-                    write_json_atomic(presets_file, clean_presets)
+                    self._write_runtime_config(presets_file, clean_presets, kind="preset")
                     logger.info("旧预设明文密钥已从 JSON 中删除")
                 except OSError as e:
                     logger.warning(
@@ -1256,16 +1485,17 @@ class ConfigManager:
                 presets = json.load(f)
 
             if preset_name in presets:
+                secret_reference = self._preset_secret_reference(preset_name, presets[preset_name])
                 del presets[preset_name]
 
+                # Publish removal before deleting the secret. A failed write
+                # must leave the old preset usable.
+                write_json_atomic(presets_file, presets)
                 # BUG-009：删除密钥环中的密钥
                 # P1-4：通过注入的 SecretStore 删除
-                if not self._get_secret_store().delete(f"preset:{preset_name}"):
+                if not self._get_secret_store().delete(secret_reference):
                     logger.error("删除 API 预设密钥失败: %s", preset_name)
                     return False
-
-                # BUG-006：使用原子写入，失败时旧文件保持不变
-                write_json_atomic(presets_file, presets)
 
                 return True
 

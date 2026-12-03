@@ -19,6 +19,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import List, Tuple
 
+from ..domain.glossary import normalize_target_language
+
 
 @dataclass(slots=True)
 class TranslationRow:
@@ -32,6 +34,10 @@ class TranslationRow:
     source: str
     target: str = ""
     manually_edited: bool = False
+    # Empty for imported translations; never infer their language from settings.
+    target_language: str = ""
+    # Source/manual edit generation, including edit → undo (ABA) changes.
+    edit_revision: int = 0
 
 
 class TranslationDocument:
@@ -105,6 +111,7 @@ class TranslationDocument:
         value: str,
         *,
         manually_edited: bool = False,
+        target_language: str | None = None,
     ) -> bool:
         """更新指定行的译文。
 
@@ -118,10 +125,19 @@ class TranslationDocument:
         - 返回是否实际发生了修改。
         """
         row = self._rows[index]
+        if manually_edited:
+            row.edit_revision += 1
         # P0-4：保护人工编辑过的行不被任何非人工来源的结果覆盖
         if row.manually_edited and not manually_edited:
             return False
+        language = normalize_target_language(target_language) if target_language else ""
         if row.target == value:
+            if target_language is not None and row.target_language != language:
+                row.target_language = language
+                row.manually_edited = row.manually_edited or manually_edited
+                self._dirty_indices.add(index)
+                self._version += 1
+                return True
             # 值未变化，但仍可能需要提升人工编辑标记
             if manually_edited and not row.manually_edited:
                 row.manually_edited = True
@@ -130,6 +146,7 @@ class TranslationDocument:
                 return True
             return False
         row.target = value
+        row.target_language = language
         row.manually_edited = row.manually_edited or manually_edited
         self._dirty_indices.add(index)
         self._version += 1
@@ -145,6 +162,8 @@ class TranslationDocument:
         if row.source == value:
             return False
         row.source = value
+        row.edit_revision += 1
+        row.target_language = ""
         self._dirty_indices.add(index)
         self._version += 1
         return True

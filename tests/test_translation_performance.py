@@ -510,13 +510,29 @@ def sse(content):
     return f"data: {payload}"
 
 
-def test_deepseek_v4_translation_disables_default_thinking():
+def test_official_deepseek_flash_always_disables_thinking():
+    """Legacy disable_thinking=false must not bypass the mandatory switch."""
+    api, client = make_api(
+        [FakeResponse(chunks=[sse("译文"), "data: [DONE]"])],
+        model_name="deepseek-flash",
+        base_url="https://api.deepseek.com",
+        provider="deepseek",
+        disable_thinking=False,
+    )
+    try:
+        api.translate_stream("原文")
+        assert client.requests[0]["thinking"] == {"type": "disabled"}
+    finally:
+        api.close()
+
+
+def test_third_party_endpoint_does_not_inherit_thinking_disable():
     api, client = make_api(
         [FakeResponse(chunks=[sse("译文"), "data: [DONE]"])], model_name="deepseek-flash"
     )
     try:
         api.translate_stream("原文")
-        assert client.requests[0]["thinking"] == {"type": "disabled"}
+        assert "thinking" not in client.requests[0]
     finally:
         api.close()
 

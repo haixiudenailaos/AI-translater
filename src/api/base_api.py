@@ -14,22 +14,77 @@ import json
 import random
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Generator, List
+from urllib.parse import urlsplit
 
 import httpx
 
+from ..application.translation_admission import (
+    ADMISSION_DENIAL_MARKER,
+    require_translation_admission,
+    resolve_translation_admission,
+    supports_thinking_disable,
+)
 from ..config.translation_profile import normalize_openai_base_url
 from ..core.smart_cache import SmartCache
-from ..domain.errors import TranslationRequestError
+from ..domain.errors import (
+    CONTEXT_CAPACITY_MARKER,
+    TranslationAdmissionError,
+    TranslationContextCapacityError,
+    TranslationRequestError,
+    TranslationResponseIncomplete,
+)
+from ..domain.translation_policy import coerce_context_window_tokens
+from ..domain.translation_runtime import (
+    AdmissionDecision,
+    ThinkingEvidence,
+    ThinkingState,
+)
 from ..utils.log_sanitizer import sanitize_for_log
 from ..utils.logger import get_logger
 from ..utils.token_estimator import estimate_tokens
+from .capacity import classify_context_capacity_failure
 
 logger = get_logger(__name__)
 
 # P1-5：响应正文日志的最大长度（截断后附加 ...truncated 标记）
 _RESPONSE_LOG_MAX_LENGTH = 500
+
+
+#: Negative markers shared with the thinking-parameter downgrade check.
+_CAPACITY_NEGATIVE_MARKERS = (
+    "invalid_api_key",
+    "unauthorized",
+    "api key",
+    "content_filter",
+    "insufficient_quota",
+    "insufficient balance",
+)
+
+
+_THINKING_PARAMETER_REJECTION_MARKERS = (
+    "unknown parameter",
+    "unrecognized parameter",
+    "unsupported parameter",
+    "invalid parameter",
+    "not supported",
+    "unknown field",
+    "extra fields not permitted",
+)
+
+
+def _is_thinking_parameter_rejection(status_code: int, body: str, *, sent: bool) -> bool:
+    """Only an explicit 400 saying the thinking parameter is unsupported qualifies."""
+    if status_code != 400 or not sent or not body:
+        return False
+    lowered = body.lower()
+    if "thinking" not in lowered:
+        return False
+    if any(marker in lowered for marker in _CAPACITY_NEGATIVE_MARKERS):
+        return False
+    return any(marker in lowered for marker in _THINKING_PARAMETER_REJECTION_MARKERS)
 
 
 def _summarize_response_body(body: str) -> str:
@@ -68,6 +123,14 @@ class BaseAPI:
         self.api_key = config.get("api_key", "").strip()
         self.model_name = config.get("model_name", self.DEFAULT_MODEL)
         self.temperature = config.get("temperature", 0.3)
+        # Transport-level admission fallback: every public document entry has
+        # the same decision even when no run snapshot was supplied.  The
+        # effective (defaulted/normalized) endpoint and model are used so a
+        # subclass default endpoint cannot bypass the official-host rule.
+        self._admission: AdmissionDecision = resolve_translation_admission(self._identity_config())
+        # Optional per-run sink; installed by the engine/queue runtime and
+        # cleared at run end.  It receives safe metadata, never reasoning text.
+        self._observation_sink: Callable[[ThinkingEvidence], None] | None = None
         self._cancel_event = threading.Event()
         self._current_client: httpx.Client | None = None
         # 退役实例（``retire()``）不再重建，而是拒绝后续请求。
@@ -143,7 +206,8 @@ class BaseAPI:
         if self.api_key:
             self.headers["Authorization"] = f"Bearer {self.api_key}"
 
-        # 缓存（BUG-008：主翻译路径调用 translate_stream() 绕过缓存，默认不创建）
+        # 默认关闭。主路径经 translate_document_stream / enhanced 读取缓存，
+        # 翻译器完成结构、截断和取消校验后显式提交；裸 translate_stream 不缓存。
         self.enable_cache = config.get("enable_cache", False)
         if self.enable_cache:
             cc = config.get("cache_config", {})
@@ -346,7 +410,7 @@ class BaseAPI:
                 # especially during a packaged application's cold start.
                 with client.stream(
                     "POST",
-                    f"{self.base_url}/chat/completions",
+                    f"{normalize_openai_base_url(self.base_url)}/chat/completions",
                     headers=self.headers,
                     json={
                         "model": self.model_name,
@@ -414,40 +478,110 @@ class BaseAPI:
             return None
         return self._direct_translate(text)
 
-    def _direct_translate(self, text: str, context: Dict[str, Any] | None = None) -> str | None:
+    def create_auxiliary_client(self) -> "BaseAPI":
+        """Independent cancellation and connection lifecycle for analysis tasks."""
+        return type(self)(dict(self.config))
+
+    def complete_auxiliary(
+        self,
+        prompt: str,
+        *,
+        system_prompt: str | None = None,
+        temperature: float | None = None,
+    ) -> str | None:
+        client = self.create_auxiliary_client()
+        try:
+            return client.complete(prompt, system_prompt=system_prompt, temperature=temperature)
+        finally:
+            client.close()
+
+    def complete(
+        self,
+        prompt: str,
+        *,
+        system_prompt: str | None = None,
+        temperature: float | None = None,
+    ) -> str | None:
+        """One plain (non-stream) chat completion for auxiliary tasks.
+
+        实体术语方案 §7：候选分析等辅助任务复用同一传输栈（重试、取消、
+        身份校验、用量记录），但不是翻译：不写缓存、不带行号协议。
+        """
+        if not self.api_key:
+            logger.warning("API密钥为空")
+            return None
+        context: Dict[str, Any] = {"temperature": temperature if temperature is not None else 0.2}
+        if system_prompt:
+            context["system_prompt"] = system_prompt
+        return self._direct_translate(prompt, context)
+
+    def _direct_translate(
+        self,
+        text: str,
+        context: Dict[str, Any] | None = None,
+        *,
+        raise_errors: bool = False,
+    ) -> str | None:
         if not self.api_key:
             logger.warning("API密钥为空")
             return None
         if self._cancel_event.is_set():
             return None
+        self._require_request_identity(context)
 
+        # Bind once for this logical request, including all transport retries.
+        # A cancelled request may outlive its run and the API's next sink.
+        self._request_local.observation_sink = self._observation_sink
+        self._reset_response_metadata()
+        self._request_local.thinking_downgraded = False
         context = context or {}
         messages = []
         if context.get("system_prompt"):
             messages.append({"role": "system", "content": context["system_prompt"]})
         messages.append({"role": "user", "content": text})
-        request_data = {
+        base_request_data = {
             "model": context.get("model", self.model_name),
             "messages": messages,
             "temperature": context.get("temperature", self.temperature),
             "stream": False,
         }
+        input_tokens = estimate_tokens((context.get("system_prompt") or "") + "\n" + text)
 
-        for attempt in range(2):
+        for attempt in range(self._max_attempts + 1):
             if self._cancel_event.is_set():
                 return None
+            # The extra iteration exists only for the one-time thinking
+            # parameter downgrade; ordinary retries obey max_attempts.
+            if attempt >= self._max_attempts and not getattr(
+                self._request_local, "thinking_downgraded", False
+            ):
+                break
+            self._reset_response_metadata()
+            self._record_attempt(input_tokens)
+            thinking_fields = (
+                {}
+                if getattr(self._request_local, "thinking_downgraded", False)
+                else self._thinking_request_fields()
+            )
+            self._notify_request_started(thinking_fields)
+            request_data = {**base_request_data, **self._output_request_fields(), **thinking_fields}
             try:
+                self._require_request_identity(context)
                 # R2-BUG-023：跟踪活动请求
                 with self._using_client() as client:
                     resp = client.post(
-                        f"{self.base_url}/chat/completions",
+                        f"{normalize_openai_base_url(self.base_url)}/chat/completions",
                         headers=self.headers,
                         json=request_data,
                     )
                     if resp.status_code == 200:
                         result = resp.json()
+                        self._capture_response_metadata(result)
+                        self._request_local.metadata["stream_complete"] = True
                         if result.get("choices"):
-                            return result["choices"][0]["message"]["content"]
+                            message = result["choices"][0].get("message") or {}
+                            self._record_reasoning_presence(message.get("reasoning_content"))
+                            return message.get("content")
                     else:
                         # P1-5：响应正文走有界摘要，避免超长 JSON 占满日志
                         logger.error(
@@ -455,16 +589,72 @@ class BaseAPI:
                             resp.status_code,
                             _summarize_response_body(resp.text),
                         )
-                if attempt == 0:
+                        capacity = classify_context_capacity_failure(
+                            resp.status_code, resp.text, request_profile=self._identity_config()
+                        )
+                        if capacity is not None:
+                            raise TranslationContextCapacityError(
+                                f"{CONTEXT_CAPACITY_MARKER}API 请求超出模型上下文容量 "
+                                f"(HTTP {resp.status_code})",
+                                status_code=resp.status_code,
+                                capacity_evidence_code=capacity.code,
+                            )
+                        if not getattr(
+                            self._request_local, "thinking_downgraded", False
+                        ) and _is_thinking_parameter_rejection(
+                            resp.status_code,
+                            resp.text,
+                            sent=bool(thinking_fields),
+                        ):
+                            self._request_local.thinking_downgraded = True
+                            request_id = str(self._request_local.metadata.get("request_id") or "")
+                            self._notify_thinking_evidence(
+                                ThinkingEvidence(
+                                    state=ThinkingState.UNSUPPORTED,
+                                    evidence_code="thinking_parameter_rejected",
+                                    request_id=request_id,
+                                )
+                            )
+                            self._refresh_output_after_thinking_rejection()
+                            logger.warning("服务不支持关闭思考参数，移除该参数后兼容重试一次")
+                            continue
+                        retryable = self._is_retryable_status(resp.status_code)
+                        retry_after = self._response_retry_after(resp)
+                        if retryable and attempt < self._max_attempts - 1:
+                            self._record_retry(rate_limited=resp.status_code == 429)
+                            self._notify_retryable_response(resp.status_code, retry_after)
+                            self._cancel_event.wait(self._retry_delay(attempt, resp))
+                            continue
+                        if resp.status_code == 429:
+                            self._record_rate_limit()
+                        if raise_errors:
+                            raise TranslationRequestError(
+                                f"API 请求失败：HTTP {resp.status_code}",
+                                status_code=resp.status_code,
+                                retry_after_seconds=(
+                                    retry_after if resp.status_code == 429 else None
+                                ),
+                            )
+                        return None
+            except TranslationRequestError:
+                raise
+            except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as exc:
+                if self._cancel_event.is_set():
+                    return None
+                if attempt < self._max_attempts - 1:
+                    self._record_retry()
+                    self._notify_retryable_response(0, None)
                     self._recreate_client_if_safe()
-            except httpx.ConnectError:
-                if attempt == 0:
-                    self._recreate_client_if_safe()
+                    self._cancel_event.wait(self._retry_delay(attempt))
                     continue
+                if raise_errors:
+                    raise TranslationRequestError("API 连接失败") from exc
                 return None
             except Exception as e:
                 if not self._cancel_event.is_set():
                     logger.error("翻译请求失败: %s", e)
+                    if raise_errors:
+                        raise TranslationRequestError(f"API 请求失败：{e}") from e
                 return None
         return None
 
@@ -473,6 +663,24 @@ class BaseAPI:
     @staticmethod
     def _is_retryable_status(status_code: int) -> bool:
         return status_code in (408, 425, 429) or 500 <= status_code <= 599
+
+    @staticmethod
+    def _response_retry_after(response) -> float | None:
+        raw = response.headers.get("retry-after")
+        if raw:
+            try:
+                return max(0.0, min(60.0, float(raw)))
+            except ValueError:
+                pass
+        return None
+
+    def _notify_retryable_response(self, status_code: int, retry_after: float | None) -> None:
+        hook = self._on_retryable_response
+        if hook is not None:
+            try:
+                hook(status_code, retry_after)
+            except Exception:  # noqa: BLE001 - limiter diagnostics cannot break requests
+                pass
 
     def _retry_delay(self, attempt: int, response=None) -> float:
         if response is not None:
@@ -532,14 +740,215 @@ class BaseAPI:
         return max(512, int(configured * 0.75)) if pressure >= 0.5 else configured
 
     def set_on_retryable_response(self, hook: Callable[[int, float | None], None] | None) -> None:
-        """Batch-D: Set a hook called on every retryable HTTP response.
+        """Batch-D: Set a hook called before every internal transport retry.
 
         Called BEFORE the internal retry delay with
         ``(status_code: int, retry_after_seconds: float | None)``.
         ``status_code == 0`` means a network/timeout exception (no HTTP status).
+        Final failures are raised with status/Retry-After for the caller to
+        report separately; they do not increment the internal retry count.
         Pass ``None`` to clear.
         """
         self._on_retryable_response = hook
+
+    def last_request_metadata(self) -> Dict[str, Any]:
+        """Return a copy of this thread's request metadata (never another stream's)."""
+        return dict(getattr(self._request_local, "metadata", {}))
+
+    def _reset_response_metadata(self) -> None:
+        self._request_local.last_finish_reason = None
+        self._request_local.metadata = {
+            "usage": None,
+            "from_cache": False,
+            "stream_complete": False,
+            "max_tokens": getattr(self._request_local, "output_token_limit", None),
+            "request_id": uuid.uuid4().hex[:12],
+            "reasoning_observed": False,
+            "reasoning_tokens": None,
+            "thinking_disable_sent": False,
+        }
+
+    def _capture_response_metadata(self, data: Dict[str, Any]) -> None:
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            self._request_local.metadata["usage"] = usage
+            details = usage.get("completion_tokens_details")
+            if isinstance(details, dict):
+                raw_tokens = details.get("reasoning_tokens")
+                if (
+                    isinstance(raw_tokens, int)
+                    and not isinstance(raw_tokens, bool)
+                    and raw_tokens >= 0
+                ):
+                    self._request_local.metadata["reasoning_tokens"] = raw_tokens
+                    if raw_tokens > 0:
+                        self._notify_thinking_evidence(
+                            ThinkingEvidence(
+                                state=(
+                                    ThinkingState.INEFFECTIVE
+                                    if supports_thinking_disable(self._identity_config())
+                                    else ThinkingState.UNKNOWN
+                                ),
+                                evidence_code="reasoning_tokens_positive",
+                                request_id=str(self._request_local.metadata["request_id"]),
+                            )
+                        )
+        choices = data.get("choices") or []
+        if choices:
+            reason = choices[0].get("finish_reason")
+            if isinstance(reason, str) and reason:
+                self._request_local.last_finish_reason = reason
+                self._request_local.metadata["finish_reason"] = reason
+                self._request_local.metadata["stream_complete"] = True
+
+    def set_translation_observation_sink(
+        self, sink: Callable[[ThinkingEvidence], None] | None
+    ) -> None:
+        """Install/clear the per-run thinking observation sink.
+
+        Each request captures this sink before sending and retains its owner
+        through retries. Replacing it cannot redirect late response evidence.
+        """
+        self._observation_sink = sink
+
+    def _notify_thinking_evidence(self, evidence: ThinkingEvidence) -> None:
+        sink = getattr(self._request_local, "observation_sink", None)
+        if sink is None:
+            return
+        try:
+            sink(evidence)
+        except Exception as exc:  # noqa: BLE001 - diagnostics must not break translation
+            logger.debug("思考状态观测回调失败: %s", exc)
+
+    def _identity_config(self) -> Dict[str, Any]:
+        """Effective identity fields for admission/capability decisions."""
+        identity = dict(self.config)
+        identity["base_url"] = self.base_url
+        identity["model_name"] = self.model_name
+        return identity
+
+    def _require_request_identity(
+        self, context: Dict[str, Any] | None = None, *, expected_digest: str | None = None
+    ) -> AdmissionDecision:
+        """Guard the effective request identity before cache and every send.
+
+        Model overrides require a new transport/run, so request formatting,
+        thinking capabilities and cache identity cannot disagree. Pro itself
+        is allowed; only a changed run identity is rejected.
+        """
+        identity = self._identity_config()
+        if not self.enable_stream and context is not None and "model" in context:
+            identity["model_name"] = context["model"]
+        actual = resolve_translation_admission(identity)
+        require_translation_admission(actual)
+        if actual.identity_digest != self._admission.identity_digest or (
+            expected_digest is not None and actual.identity_digest != expected_digest
+        ):
+            raise TranslationAdmissionError(
+                f"{ADMISSION_DENIAL_MARKER}端点或模型身份在运行期间发生变化，请重新开始翻译任务。",
+                reason_code="identity_changed",
+                source=actual.source.value,
+                policy_version=actual.version,
+            )
+        return actual
+
+    def _notify_request_started(self, thinking_fields: Dict[str, Any]) -> None:
+        """Announce a real HTTP request (never a cache replay) to the sink.
+
+        Review §1.1 requires a non-blocking "may be slow" reminder whenever a
+        service cannot confirm that thinking is disabled, even if the model
+        may not reason at all.  The reminder is emitted once per run/attempt,
+        never blocks, and is not emitted for cache replays.
+        """
+        sent = thinking_fields.get("thinking") == {"type": "disabled"}
+        self._request_local.metadata["thinking_disable_sent"] = sent
+        state = ThinkingState.OFF_REQUESTED if sent else ThinkingState.UNSUPPORTED
+        self._notify_thinking_evidence(
+            ThinkingEvidence(
+                state=state,
+                evidence_code="request_started",
+                request_id=str(self._request_local.metadata.get("request_id") or ""),
+                warning_message=self._admission.warning_message,
+            )
+        )
+
+    def _refresh_output_after_thinking_rejection(self) -> None:
+        """Rebuild the next request quota after recording negative evidence."""
+        refresh = getattr(self._request_local, "refresh_output_token_limit", None)
+        if refresh is not None:
+            self._request_local.output_token_limit = coerce_context_window_tokens(refresh())
+
+    def _record_reasoning_presence(self, reasoning_content: object) -> None:
+        """Detect reasoning presence without storing or logging any text."""
+        if not isinstance(reasoning_content, str) or not reasoning_content.strip():
+            return
+        self._request_local.metadata["reasoning_observed"] = True
+        request_id = str(self._request_local.metadata.get("request_id") or "")
+        state = (
+            ThinkingState.INEFFECTIVE
+            if supports_thinking_disable(self._identity_config())
+            else ThinkingState.UNKNOWN
+        )
+        self._notify_thinking_evidence(
+            ThinkingEvidence(
+                state=state,
+                evidence_code="reasoning_content_nonempty",
+                request_id=request_id,
+            )
+        )
+
+    def _thinking_request_fields(self) -> Dict[str, Any]:
+        """Send the verified disable switch; legacy config cannot bypass it."""
+        if supports_thinking_disable(self._identity_config()):
+            return {"thinking": {"type": "disabled"}}
+        return {}
+
+    def _output_request_fields(self) -> Dict[str, Any]:
+        limit = getattr(self._request_local, "output_token_limit", None)
+        if limit is None:
+            return {}
+        field = self.config.get("output_token_parameter", "max_tokens")
+        if field not in {"max_tokens", "max_completion_tokens"}:
+            raise ValueError("不支持的输出额度参数")
+        return {field: limit}
+
+    def translate_document_stream(
+        self,
+        text: str,
+        callback: Callable[[str], None] | None,
+        context: Dict[str, Any],
+        *,
+        system_prompt: str | None = None,
+        output_token_limit: int | None = None,
+        expected_identity_digest: str | None = None,
+        refresh_output_token_limit: Callable[[], int | None] | None = None,
+    ) -> str | None:
+        """Document transport; only the translator may approve cache writes.
+
+        Admission is checked before *any* cache query.  When a run snapshot is
+        supplied, a different endpoint/model digest terminates the stale run
+        instead of reusing an old ``allow`` for a new identity.
+        """
+        self._require_request_identity(context, expected_digest=expected_identity_digest)
+        self._request_local.output_token_limit = coerce_context_window_tokens(output_token_limit)
+        self._request_local.refresh_output_token_limit = refresh_output_token_limit
+        self._request_local.document_request = True
+        try:
+            return self.translate_stream_enhanced(
+                text, callback, context, system_prompt=system_prompt
+            )
+        finally:
+            self._request_local.output_token_limit = None
+            self._request_local.refresh_output_token_limit = None
+            self._request_local.document_request = False
+
+    def commit_translation_cache(self, text: str, result: str, context: Dict[str, Any]) -> None:
+        if self.cache and result and not self._cancel_event.is_set():
+            self.cache.set(text, result, context)
+
+    def invalidate_translation_cache(self, text: str, context: Dict[str, Any]) -> None:
+        if self.cache:
+            self.cache.delete(text, context)
 
     def last_finish_reason(self) -> str | None:
         """返回**本线程上次**流式请求的 ``finish_reason``。
@@ -560,19 +969,29 @@ class BaseAPI:
     ) -> str | None:
         if self._cancel_event.is_set():
             return None
+        self._require_request_identity()
 
+        self._request_local.observation_sink = self._observation_sink
         # 每次请求开始清空本线程的截断标记，避免上一次请求的状态泄漏到本次。
-        self._request_local.last_finish_reason = None
+        self._reset_response_metadata()
+        self._request_local.thinking_downgraded = False
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": text})
         input_tokens = estimate_tokens((system_prompt or "") + "\n" + text)
 
-        for attempt in range(self._max_attempts):
+        for attempt in range(self._max_attempts + 1):
+            # The extra iteration exists only for the one-time thinking
+            # parameter downgrade; ordinary retries still obey max_attempts.
+            if attempt >= self._max_attempts and not getattr(
+                self._request_local, "thinking_downgraded", False
+            ):
+                break
             started_at = time.perf_counter()
             first_token_at = None
             content_parts: List[str] = []
+            self._reset_response_metadata()
             self._record_attempt(input_tokens)
             try:
                 # R2-BUG-023：使用 _using_client 跟踪活动请求，
@@ -581,51 +1000,79 @@ class BaseAPI:
                     if self._cancel_event.is_set():
                         return None
 
+                    thinking_fields = (
+                        {}
+                        if getattr(self._request_local, "thinking_downgraded", False)
+                        else self._thinking_request_fields()
+                    )
+                    self._require_request_identity()
+                    self._notify_request_started(thinking_fields)
                     with client.stream(
                         "POST",
-                        f"{self.base_url}/chat/completions",
+                        f"{normalize_openai_base_url(self.base_url)}/chat/completions",
                         headers=self.headers,
                         json={
                             "model": self.model_name,
                             "messages": messages,
                             "temperature": self.temperature,
                             "stream": True,
-                            # DeepSeek V4 enables high-effort reasoning by default.
-                            # Translation only needs the final text; allowing the
-                            # hidden reasoning stream can make a large batch appear
-                            # stuck for a minute before its first translated token.
+                            **self._output_request_fields(),
                             **(
-                                {"thinking": {"type": "disabled"}}
-                                if self.model_name.lower()
-                                in {"deepseek-flash", "deepseek-v4-flash"}
-                                and self.config.get("disable_thinking", True)
+                                {"stream_options": {"include_usage": True}}
+                                if self.config.get(
+                                    "stream_include_usage",
+                                    urlsplit(self.base_url).hostname == "api.deepseek.com",
+                                )
                                 else {}
                             ),
+                            **thinking_fields,
                         },
                     ) as response:
                         if response.status_code != 200:
                             response.read()
                             status_code = response.status_code
+                            capacity = classify_context_capacity_failure(
+                                status_code, response.text, request_profile=self._identity_config()
+                            )
+                            if capacity is not None:
+                                raise TranslationContextCapacityError(
+                                    f"{CONTEXT_CAPACITY_MARKER}API 请求超出模型上下文容量 "
+                                    f"(HTTP {status_code})",
+                                    status_code=status_code,
+                                    capacity_evidence_code=capacity.code,
+                                )
+                            if not getattr(
+                                self._request_local, "thinking_downgraded", False
+                            ) and _is_thinking_parameter_rejection(
+                                status_code,
+                                response.text,
+                                sent=bool(thinking_fields),
+                            ):
+                                # Bounded compatibility downgrade: only an
+                                # explicit "thinking parameter unsupported"
+                                # rejection, never a generic 400/auth/quota.
+                                self._request_local.thinking_downgraded = True
+                                request_id = str(
+                                    self._request_local.metadata.get("request_id") or ""
+                                )
+                                self._notify_thinking_evidence(
+                                    ThinkingEvidence(
+                                        state=ThinkingState.UNSUPPORTED,
+                                        evidence_code="thinking_parameter_rejected",
+                                        request_id=request_id,
+                                    )
+                                )
+                                self._refresh_output_after_thinking_rejection()
+                                logger.warning("服务不支持关闭思考参数，移除该参数后兼容重试一次")
+                                continue
                             rate_limited = status_code == 429
+                            retry_after_seconds = self._response_retry_after(response)
                             if (
                                 self._is_retryable_status(status_code)
                                 and attempt < self._max_attempts - 1
                             ):
                                 self._record_retry(rate_limited=rate_limited)
-                                # Batch-D: notify shared limiter before sleep
-                                _hook = self._on_retryable_response
-                                if _hook is not None:
-                                    _ra_raw = response.headers.get("retry-after")
-                                    _ra: float | None = None
-                                    if _ra_raw:
-                                        try:
-                                            _ra = max(0.0, min(60.0, float(_ra_raw)))
-                                        except ValueError:
-                                            pass
-                                    try:
-                                        _hook(status_code, _ra)
-                                    except Exception:
-                                        pass
+                                self._notify_retryable_response(status_code, retry_after_seconds)
                                 delay = self._retry_delay(attempt, response)
                                 logger.warning(
                                     "流式请求失败 (HTTP %s)，%.1f 秒后重试 (%s/%s)",
@@ -642,18 +1089,10 @@ class BaseAPI:
                             body = _summarize_response_body(response.text)
                             # 队列并发优化（§8.2）：把 Retry-After 透传给上层
                             # 共享 ProviderLimiter，使其在 Provider 范围统一 cooldown。
-                            retry_after_seconds: float | None = None
-                            if rate_limited:
-                                raw_retry = response.headers.get("retry-after")
-                                if raw_retry:
-                                    try:
-                                        retry_after_seconds = max(0.0, min(60.0, float(raw_retry)))
-                                    except ValueError:
-                                        retry_after_seconds = None
                             raise TranslationRequestError(
                                 f"API 请求失败 (HTTP {status_code}): {body}",
                                 status_code=status_code,
-                                retry_after_seconds=retry_after_seconds,
+                                retry_after_seconds=(retry_after_seconds if rate_limited else None),
                             )
 
                         # PERF-001：用列表累积避免字符串拼接 O(n²)
@@ -663,9 +1102,11 @@ class BaseAPI:
                             if line.startswith("data: "):
                                 data_str = line[6:]
                                 if data_str.strip() == "[DONE]":
+                                    self._request_local.metadata["stream_complete"] = True
                                     break
                                 try:
                                     data = json.loads(data_str)
+                                    self._capture_response_metadata(data)
                                     choices = data.get("choices", [])
                                     if choices:
                                         choice = choices[0]
@@ -675,6 +1116,9 @@ class BaseAPI:
                                         if isinstance(finish_reason, str) and finish_reason:
                                             self._request_local.last_finish_reason = finish_reason
                                         delta = choice.get("delta", {})
+                                        self._record_reasoning_presence(
+                                            delta.get("reasoning_content")
+                                        )
                                         content = delta.get("content", "")
                                         if content:
                                             if first_token_at is None:
@@ -685,12 +1129,16 @@ class BaseAPI:
                                 except json.JSONDecodeError:
                                     continue
                         result = "".join(content_parts)
+                        if self.last_finish_reason() == "content_filter":
+                            raise TranslationRequestError(
+                                "服务商拒绝输出译文（content_filter），请检查内容或更换模型"
+                            )
                         if not result:
                             if attempt < self._max_attempts - 1:
                                 self._record_retry()
                                 self._cancel_event.wait(self._retry_delay(attempt))
                                 continue
-                            raise TranslationRequestError("API 未返回任何翻译内容")
+                            raise TranslationResponseIncomplete("API 未返回任何翻译内容")
                         self._record_success(
                             started_at=started_at,
                             first_token_at=first_token_at or time.perf_counter(),
@@ -785,7 +1233,7 @@ class BaseAPI:
                     "stream": False,
                 }
                 resp = client.post(
-                    f"{self.base_url}/chat/completions",
+                    f"{normalize_openai_base_url(self.base_url)}/chat/completions",
                     headers=self.headers,
                     json=request_data,
                 )
@@ -808,6 +1256,7 @@ class BaseAPI:
     # ── 缓存辅助 ──────────────────────────────────────
 
     def translate_with_cache(self, text: str, context: Dict[str, Any] | None = None) -> str | None:
+        self._require_request_identity(context)
         if self.cache:
             cached = self.cache.get(text, context)
             if cached:
@@ -825,28 +1274,37 @@ class BaseAPI:
         stream_id: str | None = None,
         system_prompt: str | None = None,
     ) -> str | None:
-        if not self.enable_stream:
-            direct_context = dict(context or {})
-            direct_context["system_prompt"] = system_prompt
-            result = self._direct_translate(text, direct_context)
-            if callback and result:
-                callback(result)
-            return result
+        # Admission precedes every cache lookup/replay, including hit paths.
+        self._require_request_identity(context)
+        self._reset_response_metadata()
         if self.cache:
             cached = self.cache.get(text, context)
             if cached:
+                self._request_local.metadata.update(
+                    from_cache=True, stream_complete=True, finish_reason="stop"
+                )
+                self._request_local.last_finish_reason = "stop"
                 if callback:
                     # 缓存命中应在返回前同步回放，避免后台回调在任务已经
                     # 完成后继续修改 UI。
                     callback(cached)
                 return cached
+        if not self.enable_stream:
+            direct_context = dict(context or {})
+            direct_context["system_prompt"] = system_prompt
+            result = self._direct_translate(
+                text,
+                direct_context,
+                raise_errors=getattr(self._request_local, "document_request", False),
+            )
+            if callback and result:
+                callback(result)
+            return result
         if stream_id and callback:
             self.stream_callbacks[stream_id] = callback
         try:
             result = self.translate_stream(text, callback, system_prompt=system_prompt)
-            # PERF-009：不缓存取消、空响应的翻译结果
-            if result and self.cache and not self._cancel_event.is_set():
-                self.cache.set(text, result, context)
+            # The caller validates alignment and truncation before committing.
             return result
         finally:
             if stream_id:
