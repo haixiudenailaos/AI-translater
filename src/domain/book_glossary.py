@@ -25,9 +25,21 @@ from dataclasses import dataclass, field, replace
 from typing import cast
 from unicodedata import normalize
 
+from .book_consistency import ConsistencyState
 from .glossary import GlossaryRule, TargetMatchMode, normalize_target_language
 
-BOOK_GLOSSARY_SCHEMA_VERSION = 1
+#: 读 1/2，写 2（总体方案 §4.5）。
+BOOK_GLOSSARY_SCHEMA_VERSION = 2
+_SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2})
+
+
+class UnsupportedBookGlossaryVersion(ValueError):
+    """文件版本比本程序更新：只读/拒绝写入，不套用损坏恢复流程。"""
+
+    def __init__(self, version: object) -> None:
+        self.version = version
+        super().__init__(f"本书术语表 schema_version 高于本程序支持范围：{version!r}")
+
 
 #: Rule lifecycle.  Only ``confirmed`` rules are injected into prompts; the
 #: matching side keeps the closed loop traceable to human confirmation.
@@ -56,6 +68,14 @@ def _raw_list(value: object) -> list[object] | None:
     return cast("list[object]", value)
 
 
+def _optional_str(value: object) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("字段必须是字符串")
+    return value
+
+
 def _as_mapping(item: object) -> Mapping[str, object]:
     """Each list element is validated by the target ``from_mapping``."""
     return cast("Mapping[str, object]", item)
@@ -71,6 +91,15 @@ class BookAliasRule:
     target_match_mode: TargetMatchMode = TargetMatchMode.AUTO
     target_variants: tuple[str, ...] = ()
     status: str = RULE_STATUS_CONFIRMED
+    #: 规则来源/人工修订标记（不进入执行摘要，也不参与注入）。
+    origin: str = "legacy"
+    candidate_id: str = ""
+    operation_id: str = ""
+    value_digest: str = ""
+    #: 本次明确被替换的旧主译法/旧变体，用于定位旧正文。
+    retired_targets: tuple[str, ...] = ()
+    #: Independent write receipt; provenance operation_id is intentionally retained.
+    write_id: str = ""
 
     @property
     def key(self) -> tuple[str, str]:
@@ -98,6 +127,12 @@ class BookAliasRule:
             "target_match_mode": self.target_match_mode.value,
             "target_variants": list(self.target_variants),
             "status": self.status,
+            "origin": self.origin,
+            "candidate_id": self.candidate_id,
+            "operation_id": self.operation_id,
+            "value_digest": self.value_digest,
+            "retired_targets": list(self.retired_targets),
+            "write_id": self.write_id,
         }
 
     @classmethod
@@ -114,6 +149,12 @@ class BookAliasRule:
         status = data.get("status", RULE_STATUS_CONFIRMED)
         if status not in _VALID_RULE_STATUSES:
             raise ValueError(f"术语规则状态无效：{status!r}")
+        origin = data.get("origin", "legacy")
+        if not isinstance(origin, str):
+            raise ValueError("规则来源无效")
+        retired = _strings(data.get("retired_targets", []))
+        if retired is None:
+            raise ValueError("弃用译法必须是字符串列表")
         return cls(
             source=base.source,
             target=base.target,
@@ -121,6 +162,12 @@ class BookAliasRule:
             target_match_mode=base.target_match_mode,
             target_variants=base.target_variants,
             status=str(status),
+            origin=origin,
+            candidate_id=_optional_str(data.get("candidate_id")),
+            operation_id=_optional_str(data.get("operation_id")),
+            value_digest=_optional_str(data.get("value_digest")),
+            retired_targets=tuple(retired),
+            write_id=_optional_str(data.get("write_id")),
         )
 
 
@@ -209,6 +256,8 @@ class BookGlossaryDocument:
     revision: int = 0
     entities: tuple[BookEntity, ...] = ()
     schema_version: int = BOOK_GLOSSARY_SCHEMA_VERSION
+    #: 唯一模式/权限/待办来源（§4.3）；不是可编辑规则的一部分。
+    consistency: ConsistencyState = field(default_factory=ConsistencyState)
     #: Diagnostics only; never part of the execution digest.
     migration_warnings: tuple[str, ...] = field(default=())
 
@@ -218,12 +267,20 @@ class BookGlossaryDocument:
             "book_id": self.book_id,
             "revision": self.revision,
             "entities": [entity.to_dict() for entity in self.entities],
+            "consistency": self.consistency.to_dict(),
+            # 诊断信息：副本/升级提示跨保存与状态提交保留，直到用户看到为止。
+            "migration_warnings": list(self.migration_warnings),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> BookGlossaryDocument:
-        version = data.get("schema_version", BOOK_GLOSSARY_SCHEMA_VERSION)
-        if version != BOOK_GLOSSARY_SCHEMA_VERSION:
+        raw_version = data.get("schema_version", BOOK_GLOSSARY_SCHEMA_VERSION)
+        if isinstance(raw_version, bool) or not isinstance(raw_version, int | float):
+            raise ValueError(f"本书术语表 schema_version 无效：{raw_version!r}")
+        version = int(raw_version)
+        if version not in _SUPPORTED_SCHEMA_VERSIONS:
+            if version > BOOK_GLOSSARY_SCHEMA_VERSION:
+                raise UnsupportedBookGlossaryVersion(version)
             raise ValueError(f"本书术语表 schema_version 不受支持：{version!r}")
         book_id = data.get("book_id", "")
         if not isinstance(book_id, str):
@@ -235,10 +292,28 @@ class BookGlossaryDocument:
         if raw_entities is None:
             raise ValueError("实体列表无效")
         entities = tuple(BookEntity.from_mapping(_as_mapping(item)) for item in raw_entities)
+        consistency_data = data.get("consistency")
+        if consistency_data is not None and not isinstance(consistency_data, Mapping):
+            raise ValueError("consistency 必须是对象")
+        consistency = ConsistencyState.from_dict(
+            cast("Mapping[str, object] | None", consistency_data)
+        )
+        warnings: tuple[str, ...] = ()
+        if version == 1:
+            warnings = ("本书术语表已从 schema 1 升级为 schema 2；增强模式默认关闭。",)
+        raw_warnings = data.get("migration_warnings")
+        if isinstance(raw_warnings, list):
+            warnings = (
+                *warnings,
+                *dict.fromkeys(str(item) for item in cast(list[object], raw_warnings) if str(item)),
+            )
         document = cls(
             book_id=book_id,
             revision=int(revision),
             entities=entities,
+            schema_version=BOOK_GLOSSARY_SCHEMA_VERSION,
+            consistency=consistency,
+            migration_warnings=warnings,
         )
         document.validate_unique_bindings()
         return document
@@ -280,15 +355,33 @@ class BookGlossaryDocument:
         return None
 
     def with_entities(self, entities: Sequence[BookEntity]) -> BookGlossaryDocument:
-        """Replace entities, bump the document revision and revalidate."""
+        """Replace entities, bump revisions and revalidate.
+
+        ``consistency``（模式/待办/例外引用）始终保留；只有执行规则实际变化
+        才提升 ``execution_revision``，纯备注/模式变化不使规则缓存失效（§4.3）。
+        """
         updated = replace(
             self,
             entities=tuple(entities),
             revision=self.revision + 1,
-            migration_warnings=(),
         )
         updated.validate_unique_bindings()
-        return updated
+        consistency = replace(self.consistency, state_revision=self.consistency.state_revision + 1)
+        if updated.execution_digest() != self.execution_digest():
+            consistency = replace(
+                consistency, execution_revision=self.consistency.execution_revision + 1
+            )
+        return replace(updated, consistency=consistency)
+
+    def with_consistency(self, consistency: ConsistencyState) -> BookGlossaryDocument:
+        """发布新的模式/待办状态；实体与执行摘要保持不变。"""
+        if consistency.to_dict() == self.consistency.to_dict():
+            return self
+        return replace(
+            self,
+            revision=self.revision + 1,
+            consistency=replace(consistency, state_revision=self.consistency.state_revision + 1),
+        )
 
     def execution_digest(self) -> str:
         """Execution summary digest (§9): effective rules only, notes excluded.
@@ -306,10 +399,10 @@ class BookGlossaryDocument:
                     rule.target_language,
                     rule.target_match_mode.value,
                     sorted(rule.target_variants),
-                    rule.status,
                 )
                 for entity in self.entities
                 for rule in entity.rules
+                if rule.confirmed
             ),
         ]
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -349,5 +442,6 @@ __all__ = [
     "BookAliasRule",
     "BookEntity",
     "BookGlossaryDocument",
+    "UnsupportedBookGlossaryVersion",
     "merge_effective_rules",
 ]

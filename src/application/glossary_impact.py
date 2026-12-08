@@ -14,11 +14,14 @@ the selected sparse lines through the existing line-number protocol.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 
 from ..domain.glossary import GlossaryRule, normalize_target_language, select_glossary_rules
 from ..domain.project import TranslationProject
+from ..infrastructure.book_runtime_store import UsageRecord
 from .glossary_activity import decode_rules, encode_rules
 from .glossary_matching import GlossaryMatcher, PreparedTargetText, match_target
 
@@ -56,7 +59,9 @@ def analyze_book_rule_impact(
     *,
     target_language: str | None = None,
     max_details: int = MAX_DETAIL_ROWS,
-    usage_rows: Sequence[Mapping[str, object]] = (),
+    usage_rows: Iterable[Mapping[str, object]] = (),
+    usage_refs: Iterable[UsageRecord] = (),
+    resolve_snapshot: Callable[[str], tuple[GlossaryRule, ...]] | None = None,
     current_execution_rules: Sequence[GlossaryRule] | None = None,
 ) -> GlossaryImpactReport:
     """Local recheck: which lines violate the given rules right now (§10)."""
@@ -82,7 +87,34 @@ def analyze_book_rule_impact(
     old_changed: dict[str, GlossaryRule] = {}
     historical: set[int] = set()
     batch_ids: set[str] = set()
-    for row in usage_rows:
+
+    def reference_rows():
+        cache: OrderedDict[str, tuple[tuple[GlossaryRule, ...], int]] = OrderedDict()
+        cache_bytes = 0
+        for record in usage_refs:
+            if resolve_snapshot is None:
+                raise ValueError("消费引用需要快照解析器")
+            cached = cache.get(record.rules_digest)
+            if cached is None:
+                resolved = resolve_snapshot(record.rules_digest)
+                size = sum(len(encode_rules((rule,)).encode("utf-8")) for rule in resolved)
+                cache[record.rules_digest] = (resolved, size)
+                cache_bytes += size
+                while len(cache) > 8 or cache_bytes > 8 * 1024 * 1024:
+                    _, (_, evicted_size) = cache.popitem(last=False)
+                    cache_bytes -= evicted_size
+            else:
+                resolved = cached[0]
+                cache.move_to_end(record.rules_digest)
+            hit_keys = set(record.hits)
+            yield {
+                "index": record.row_index,
+                "language": record.language,
+                "batch_id": record.batch_id,
+                "rules": encode_rules(tuple(rule for rule in resolved if rule.source in hit_keys)),
+            }
+
+    for row in chain(usage_rows, reference_rows()):
         if normalize_target_language(str(row.get("language", ""))) != language:
             continue
         try:

@@ -132,12 +132,14 @@ class StorageSettingsService:
         app_paths: StoragePathDefaults,
         *,
         is_task_active: Callable[[], bool] | None = None,
+        active_paths: ResolvedStoragePaths | None = None,
     ) -> None:
         self._config_manager = config_manager
         self._app_paths = app_paths
         self._resolver = StoragePathResolver(app_paths)
         self._migrator: StorageMigrationPort = StorageMigrator()
         self._is_task_active = is_task_active
+        self._active_paths = active_paths
 
     # ── 查询 ────────────────────────────────────────
 
@@ -151,7 +153,7 @@ class StorageSettingsService:
 
     def current_paths(self) -> ResolvedStoragePaths:
         """当前生效配置对应的解析路径。"""
-        return self._resolver.resolve(self.current_storage())
+        return self._active_paths or self._resolver.resolve(self.current_storage())
 
     def default_storage(self) -> StorageConfig:
         """平台默认配置（全部为空 = 跟随平台默认目录）。"""
@@ -287,8 +289,7 @@ class StorageSettingsService:
             return StorageApplyResult(
                 status=STATUS_ERROR,
                 message=(
-                    "配置保存失败。数据已复制到新目录，但配置仍指向旧目录；"
-                    "请检查磁盘后重新保存。"
+                    "配置保存失败。数据已复制到新目录，但配置仍指向旧目录；请检查磁盘后重新保存。"
                 ),
                 issues=issues,
                 migration=migration_result,
@@ -324,6 +325,7 @@ def _paths_signature(paths: ResolvedStoragePaths) -> tuple[str, ...]:
             paths.translation_backups_dir,
             paths.projects_dir,
             paths.mappings_dir,
+            paths.books_dir,
             paths.logs_dir or Path(""),
         )
     )

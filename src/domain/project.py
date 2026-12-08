@@ -22,6 +22,10 @@ from .translation import OperationStatus
 from .translation_policy import coerce_context_window_tokens
 
 
+class UnsupportedProjectVersion(ValueError):
+    """A future project format must remain untouched and read-only."""
+
+
 class TaskStatus(str, Enum):
     """翻译任务生命周期状态（UXF-005）
 
@@ -219,6 +223,9 @@ class TranslationProject:
     # EPUB document boundaries aligned with original_lines; optional for legacy/TXT.
     line_chapter_ids: list[str] = field(default_factory=_new_string_list)
 
+    #: 稳定书籍身份引用（schema 3）；空字符串表示尚未关联 registry。
+    book_id: str = ""
+
     # ── 查询方法 ──────────────────────────────────
 
     @property
@@ -413,10 +420,11 @@ class TranslationProject:
     # ── 序列化 ──────────────────────────────────
 
     def to_dict(self) -> dict[str, object]:
-        """序列化为可 JSON 持久化的字典"""
+        """序列化为可 JSON 持久化的字典（schema 3 带书籍引用）。"""
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "project_id": self.project_id,
+            "book_id": self.book_id,
             "source_path": self.source_path,
             "source_fingerprint": self.source_fingerprint,
             "file_type": self.file_type,
@@ -443,7 +451,12 @@ class TranslationProject:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> "TranslationProject":
-        """从字典反序列化（兼容缺失字段）"""
+        """从字典反序列化（兼容缺失字段；读 2/3，未来版本拒绝）。"""
+        raw_schema = data.get("schema_version", 2)
+        if isinstance(raw_schema, bool) or not isinstance(raw_schema, int | float):
+            raise ValueError(f"项目 schema_version 无效：{raw_schema!r}")
+        if int(raw_schema) > 3:
+            raise UnsupportedProjectVersion(f"项目 schema_version 高于本程序支持：{raw_schema!r}")
         status_val = str(data.get("status", "pending"))
         try:
             status = TaskStatus(status_val)
@@ -477,6 +490,7 @@ class TranslationProject:
             )
         return cls(
             project_id=str(data.get("project_id", "")),
+            book_id=str(data.get("book_id", "")),
             source_path=str(data.get("source_path", "")),
             source_fingerprint=str(data.get("source_fingerprint", "")),
             file_type=str(data.get("file_type", "txt")),

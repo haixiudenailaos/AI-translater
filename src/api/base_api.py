@@ -112,6 +112,23 @@ class BaseAPI:
     DEFAULT_CONNECTION_TEST_TIMEOUT: float = 30.0
     # 只有明确验证过 HTTP/2 的 provider 才开启（见 SiliconFlowAPI）。
     SUPPORTS_HTTP2: bool = False
+    #: 实际请求格式能力；子类显式声明，未声明时保守为 unknown。
+    TRANSLATION_CAPABILITIES: Any = None
+
+    @property
+    def translation_capabilities(self):
+        """返回实际请求格式的不可变能力值（§5.2）。"""
+        from src.application.translation_protocol_capabilities import (
+            UNKNOWN_CAPABILITIES,
+            capabilities_for_protocol,
+        )
+
+        declared = type(self).TRANSLATION_CAPABILITIES
+        if declared is None:
+            return UNKNOWN_CAPABILITIES
+        if isinstance(declared, str):
+            return capabilities_for_protocol(declared)
+        return declared
 
     def __init__(self, config: Dict[str, Any]):
         self.config = config

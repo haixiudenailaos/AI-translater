@@ -245,11 +245,12 @@ def apply_evidence_suggestions(
     to (对齐证据来自该语言的译文)；留空时保持文档原有戳记。
     """
     from ..domain.glossary import normalize_target_language
+    from ..domain.term_candidate import SuggestionState
     from ..domain.term_candidate import replace as _replace
 
     language = normalize_target_language(target_language) if target_language else ""
-    if language and not document.suggestions_match_language(language):
-        document = document.without_suggestions()
+    language = language or document.suggestion_language
+    document = document.project_suggestions_for(language)
     updated: list[TermCandidate] = []
     for candidate in document.candidates:
         suggestion = summary.suggestions.get(candidate.id)
@@ -259,18 +260,41 @@ def apply_evidence_suggestions(
         if candidate.effective_status(language) != "pending" and not overwrite_existing:
             updated.append(candidate)
             continue
-        if candidate.suggested_target and not overwrite_existing:
+        if candidate.state_for(language).local_suggestion and not overwrite_existing:
+            updated.append(candidate)
+            continue
+        if not candidate.language_states and candidate.suggested_target and not overwrite_existing:
             updated.append(candidate)
             continue
         target, evidence = suggestion
+        ai = candidate.state_for(language).ai_original
         updated.append(
-            _replace(candidate, suggested_target=target, suggestion_evidence_count=evidence)
+            _replace(
+                candidate.with_local_suggestion(
+                    language,
+                    SuggestionState(
+                        target=target,
+                        evidence_count=evidence,
+                        source="local",
+                        revision=document.document_revision + 1,
+                    ),
+                ),
+                suggested_target=(ai.target if ai else target),
+                suggestion_evidence_count=evidence,
+            )
         )
     from ..domain.term_candidate import replace as _doc_replace
 
     if language:
-        return _doc_replace(document, candidates=tuple(updated), suggestion_language=language)
-    return _doc_replace(document, candidates=tuple(updated))
+        return _doc_replace(
+            document,
+            candidates=tuple(updated),
+            suggestion_language=language,
+            document_revision=document.document_revision + 1,
+        )
+    return _doc_replace(
+        document, candidates=tuple(updated), document_revision=document.document_revision + 1
+    )
 
 
 def suggestion_from_rules(

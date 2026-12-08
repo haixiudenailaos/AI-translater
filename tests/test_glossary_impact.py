@@ -104,43 +104,12 @@ def test_details_bounded():
     assert len(report.nonconforming_indices) == 80
 
 
-def test_main_window_recheck_passes_explicit_target_language(monkeypatch):
-    """运行时项目无 model_snapshot：复检必须显式传语言（审核发现 1）。"""
+def test_main_window_recheck_uses_shared_background_planner():
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    import src.ui.main_window as main_window_module
-    from src.application.glossary_impact import GlossaryImpactReport
+    from src.ui.main_window import MainWindow
 
-    captured: dict = {}
-
-    def fake_analyze(project, rules, *, target_language=None, max_details=50):
-        captured["language"] = target_language
-        captured["rule_count"] = len(rules)
-        return GlossaryImpactReport(
-            checked_rules=len(rules),
-            target_language=target_language or "",
-            affected_indices=(),
-            nonconforming_indices=(),
-            manually_edited_indices=(),
-            details=(),
-        )
-
-    monkeypatch.setattr("src.application.glossary_impact.analyze_book_rule_impact", fake_analyze)
-    monkeypatch.setattr("src.ui.main_window.messagebox.showinfo", Mock())
-    store = SimpleNamespace(
-        load=lambda: SimpleNamespace(
-            confirmed_rules=lambda: (GlossaryRule("Alice", "艾丽斯", "zh"),)
-        ),
-        corrupt_error="",
-    )
-    window = SimpleNamespace(
-        _current_book_glossary_store=lambda: store,
-        config_manager=SimpleNamespace(get_app_config=lambda: {"target_language": "俄语"}),
-        _build_runtime_project=lambda: SimpleNamespace(),
-        update_status=Mock(),
-        root=object(),
-    )
-    main_window_module.MainWindow.run_book_term_recheck(window)
-    assert captured["language"] == "俄语"
-    assert captured["rule_count"] == 1
+    start = Mock()
+    MainWindow.run_book_term_recheck(SimpleNamespace(_start_term_consistency_repair=start))
+    start.assert_called_once_with(auto=False, legacy=True)

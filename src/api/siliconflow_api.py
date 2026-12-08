@@ -10,6 +10,7 @@ from typing import Any, Dict
 
 import httpx
 
+from ..application.translation_protocol_capabilities import SILICONFLOW_CAPABILITIES
 from ..utils.logger import get_logger
 from .base_api import BaseAPI, _summarize_response_body
 
@@ -23,6 +24,7 @@ class SiliconFlowAPI(BaseAPI):
     DEFAULT_MAX_CONNECTIONS = 50
     DEFAULT_TIMEOUT = 90.0
     SUPPORTS_HTTP2 = True
+    TRANSLATION_CAPABILITIES = SILICONFLOW_CAPABILITIES
 
     def __init__(self, config: Dict[str, Any]):
         # SiliconFlow 特有：keepalive_expiry

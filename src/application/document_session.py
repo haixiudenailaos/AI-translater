@@ -19,6 +19,7 @@ from enum import Enum
 from pathlib import Path
 from typing import List
 
+from .book_output_revision import OutputRevision, read_output_revision
 from .translation_document import TranslationDocument
 
 
@@ -46,6 +47,10 @@ class DocumentSession:
     document: TranslationDocument = field(default_factory=TranslationDocument)
     dirty: bool = False
     line_chapter_ids: tuple[str, ...] = ()
+    #: 稳定书籍身份（BookRegistry）；无登记的项目保持空字符串。
+    book_id: str = ""
+    #: Captured with the imported output; checked before a view becomes writable.
+    output_revision: OutputRevision | None = None
 
     @classmethod
     def create(
@@ -58,6 +63,7 @@ class DocumentSession:
         source_lines: List[str] | None = None,
         target_lines: List[str] | None = None,
         line_chapter_ids: List[str] | None = None,
+        book_id: str = "",
     ) -> DocumentSession:
         """创建新会话，同时构建文档模型。"""
         doc = TranslationDocument()
@@ -74,6 +80,8 @@ class DocumentSession:
             line_chapter_ids=tuple(line_chapter_ids or ())
             if line_chapter_ids is not None and len(line_chapter_ids) == doc.row_count
             else (),
+            book_id=book_id,
+            output_revision=read_output_revision(target_path, mapping_dir),
         )
 
     @classmethod

@@ -11,7 +11,7 @@ import uuid
 from collections import deque
 from collections.abc import Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, List
 
@@ -30,7 +30,6 @@ from ..application.context_budget import (
     resolve_model_max_output_tokens,
 )
 from ..application.error_handling import classify_error
-from ..application.glossary_activity import encode_rules
 from ..application.glossary_runtime import (
     GlossaryRuleSnapshot,
     GlossaryRuntime,
@@ -44,6 +43,13 @@ from ..application.translation_admission import (
     require_translation_admission,
     resolve_translation_admission,
     supports_thinking_disable,
+)
+from ..application.translation_events import BatchConsumptionIdentity
+from ..application.translation_protocol_capabilities import (
+    HUNYUAN_MT_CAPABILITIES,
+    UNKNOWN_CAPABILITIES,
+    TranslationProtocolCapabilities,
+    capabilities_from_api,
 )
 from ..application.translation_recovery import RecoveryGroup, plan_recovery
 from ..config.translation_profile import (
@@ -67,6 +73,7 @@ from ..domain.errors import (
     TranslationContextCapacityError,
     TranslationResponseIncomplete,
 )
+from ..domain.glossary import GlossaryRule
 from ..domain.translation_policy import (
     ContextMode,
     ResolvedContextBudget,
@@ -209,8 +216,11 @@ class BatchGlossaryInjection:
     #: Injection digest of the rules actually sent — the cache key component.
     cache_version: str
 
+    def rule_objects(self, lines: List[str]) -> tuple[GlossaryRule, ...]:
+        return tuple(self.snapshot._injected_rules(lines, include_core=self.include_core))
+
     def rules_json(self, lines: List[str]) -> str:
-        return encode_rules(self.snapshot._injected_rules(lines, include_core=self.include_core))
+        return self.snapshot.batch_payload(lines, include_core=self.include_core).rules_json
 
 
 def resolve_batch_glossary(
@@ -225,13 +235,21 @@ def resolve_batch_glossary(
     object instead of calling this again.
     """
     runtime = getattr(run_context, "glossary_runtime", None)
-    if runtime is None or run_context.is_hunyuan:
+    capabilities = getattr(run_context, "protocol_capabilities", None)
+    if runtime is None or not getattr(capabilities, "allows_glossary", False):
         return None
     try:
         snapshot = runtime.snapshot(run_context.target_language)
     except Exception as exc:  # noqa: BLE001 - 术语运行时故障不得阻断翻译（§4）
+        if getattr(run_context, "term_consistency_enabled", False):
+            raise RuntimeError(f"术语快照不可用，增强请求未发送：{exc}") from exc
         logger.warning("术语快照获取失败，本批不注入动态术语: %s", exc)
         return None
+    if getattr(run_context, "term_consistency_enabled", False) and (
+        getattr(runtime, "book_corrupt_error", "")
+        or getattr(getattr(runtime, "_config_manager", None), "glossary_load_error", "")
+    ):
+        raise RuntimeError("术语状态不可读，增强请求未发送")
     if snapshot.empty:
         return None
     prompt = snapshot.render_batch_prompt(batch_lines, include_core=True)
@@ -251,6 +269,11 @@ def _over_output_capacity(decision: RequestBudgetDecision | None) -> bool:
         BudgetDisposition.SPLIT_REQUIRED,
         BudgetDisposition.UNSATISFIABLE,
     )
+
+
+def _unknown_capabilities() -> TranslationProtocolCapabilities:
+    """保守默认：未知协议不假定支持 system prompt 或术语注入。"""
+    return UNKNOWN_CAPABILITIES
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,6 +317,11 @@ class TranslationRunContext:
     #: ``glossary_prompt``；非 ``None`` 时 ``system_prompt`` 只含基础协议，
     #: 术语段由每个批次派发时的不可变快照派生。
     glossary_runtime: GlossaryRuntime | None = None
+    #: 实际请求格式能力值（§5.2）；预检/提示/预算/缓存/发送共用同一份。
+    protocol_capabilities: object = field(default_factory=lambda: _unknown_capabilities())
+    term_consistency_enabled: bool = False
+    book_id: str = ""
+    allow_manual_term_patches: bool = False
 
     @property
     def context_mode(self) -> ContextMode:
@@ -359,6 +387,8 @@ class TranslatorEngine:
         # 实体术语方案 §8：批次动态规则的来源。调用方（主界面/队列）在知道
         # 当前书籍项目后注入；``None`` 保持任务级冻结的全局术语提示词。
         self.glossary_runtime: GlossaryRuntime | None = None
+        #: 本次运行是否按术语一致性模式注入规则（任务级覆盖，见 §5.2）。
+        self.force_glossary_injection = False
         # 仅主编辑器注入。队列引擎由 Coordinator 在派发前直接取得同一 Limiter，
         # 因而不会在这里重复取槽。
         self._limiter_registry = limiter_registry
@@ -442,10 +472,16 @@ class TranslatorEngine:
         """
         app_config = self.config_manager.get_app_config()
         api_config = self.config_manager.get_api_config()
-        target_language = app_config.get("target_language", "中文")
+        target_language = getattr(self, "target_language_override", None) or app_config.get(
+            "target_language", "中文"
+        )
         base_prompt = app_config.get("translation_prompt", "")
         runtime = glossary_runtime if glossary_runtime is not None else self.glossary_runtime
-        if not app_config.get("glossary_injection_enabled", True):
+        # §5.2：勾选术语一致性是本次任务的明确注入意图，不能被旧
+        # ``glossary_injection_enabled=False`` 悄悄抵消。该覆盖由主窗口在
+        # 启动本次运行前按本书状态设置，队列引擎不设置也不继承。
+        force_injection = bool(getattr(self, "force_glossary_injection", False))
+        if not force_injection and not app_config.get("glossary_injection_enabled", True):
             glossary_prompt = ""
             run_glossary_version = ""
             runtime = None
@@ -462,11 +498,16 @@ class TranslatorEngine:
             glossary_prompt = self._glossary_prompt_for_language(target_language)
             run_glossary_version = hashlib.sha256(glossary_prompt.encode("utf-8")).hexdigest()[:16]
         model_name = api_config.get("model_name", "")
-        is_hunyuan = "Hunyuan-MT" in model_name or "hunyuan-mt" in model_name.lower()
+        capabilities = capabilities_from_api(getattr(self, "api", None), api_config)
+        is_hunyuan = capabilities.protocol_id == HUNYUAN_MT_CAPABILITIES.protocol_id
         system_prompt: str | None = None
         if not is_hunyuan:
+            # 未知协议仍使用通用聊天请求格式（行号标记），但不注入术语段；
+            # 术语注入只服从 allows_glossary，不能悄悄发送。
             system_prompt = self._translation_system_prompt(
-                target_language, base_prompt, glossary_prompt
+                target_language,
+                base_prompt,
+                glossary_prompt if capabilities.allows_glossary else "",
             )
         run_temperature = float(api_config.get("temperature", 0.3))
         prompt_schema_version = int(app_config.get("prompt_schema_version", 1))
@@ -499,6 +540,10 @@ class TranslatorEngine:
             admission=run_admission,
             thinking_disable_supported=supports_thinking_disable(api_config),
             glossary_runtime=runtime,
+            protocol_capabilities=capabilities,
+            term_consistency_enabled=force_injection,
+            book_id=str(getattr(self, "term_book_id", "")),
+            allow_manual_term_patches=bool(getattr(self, "term_allow_manual_patches", False)),
         )
 
     def _provider_input_budget_hint(self, configured: int) -> int | None:
@@ -993,8 +1038,12 @@ class TranslatorEngine:
 
         # PERF §9.5：一次构造不可变运行上下文。
         # 后续所有批次复用同一份配置/提示词，避免逐批重复读取和构造。
-        target_language = app_config.get("target_language", "中文")
+        target_language = getattr(self, "target_language_override", None) or app_config.get(
+            "target_language", "中文"
+        )
         run_context = self.build_run_context(budget=resolved_budget, admission=admission)
+        consumption_run_id = getattr(self, "consumption_run_id", "") or uuid.uuid4().hex
+        revision_provider = getattr(self, "dispatch_revision_provider", lambda: 0)
         if target_language != run_context.target_language:
             logger.debug(
                 "translation settings changed while starting a run; using the latest snapshot"
@@ -1191,9 +1240,26 @@ class TranslatorEngine:
 
         def submit_batch(executor, plan: TranslationBatchPlan):
             batch_source_lines = lines[plan.start : plan.end]
+            dispatch_revision = int(revision_provider())
             # §8：每个批次派发前取一次不可变规则快照；恢复重试沿用同一份，
             # 规则修改只影响随后派发的批次。
             batch_glossary = resolve_batch_glossary(run_context, batch_source_lines)
+            normal_translation = bool(getattr(self, "normal_translation", False))
+
+            def consumption_identity():
+                return BatchConsumptionIdentity(
+                    run_id=consumption_run_id,
+                    dispatch_seq=plan.batch_id,
+                    dispatch_revision=dispatch_revision,
+                    protocol_id=str(getattr(run_context.protocol_capabilities, "protocol_id", "")),
+                    execution_digest=(
+                        batch_glossary.cache_version
+                        if batch_glossary
+                        else hashlib.sha256(b"[]").hexdigest()
+                    ),
+                    book_revision=batch_glossary.snapshot.revision if batch_glossary else -1,
+                    normal_translation=normal_translation,
+                )
 
             def _execute_batch(batch_source, recovery_depth):
                 nonlocal batch_glossary
@@ -1306,9 +1372,15 @@ class TranslatorEngine:
                         result = _execute_batch(batch_source_lines, 0)
                         return replace(
                             result,
+                            batch_identity=consumption_identity(),
+                            glossary_rule_objects=tuple(
+                                batch_glossary.rule_objects(batch_source_lines)
+                            )
+                            if batch_glossary
+                            else (),
                             glossary_rules_json=batch_glossary.rules_json(batch_source_lines)
                             if batch_glossary
-                            else "",
+                            else "[]",
                         )
                     result = self._recover_batch(
                         batch_source_lines,
@@ -1319,17 +1391,27 @@ class TranslatorEngine:
                                 "batch_start": plan.start,
                                 "translated_lines": accepted,
                                 "streaming": False,
+                                "batch_identity": consumption_identity(),
+                                "glossary_rule_objects": tuple(
+                                    batch_glossary.rule_objects(batch_source_lines)
+                                )
+                                if batch_glossary
+                                else (),
                                 "glossary_rules_json": batch_glossary.rules_json(batch_source_lines)
                                 if batch_glossary
-                                else "",
+                                else "[]",
                             },
                         ),
                     )
                     return replace(
                         result,
+                        batch_identity=consumption_identity(),
+                        glossary_rule_objects=tuple(batch_glossary.rule_objects(batch_source_lines))
+                        if batch_glossary
+                        else (),
                         glossary_rules_json=batch_glossary.rules_json(batch_source_lines)
                         if batch_glossary
-                        else "",
+                        else "[]",
                     )
                 finally:
                     mark_limiter_request_sent()
@@ -1442,6 +1524,8 @@ class TranslatorEngine:
                             "batch_start": batch_start,
                             "translated_lines": batch_result.lines,
                             "glossary_rules_json": batch_result.glossary_rules_json,
+                            "glossary_rule_objects": batch_result.glossary_rule_objects,
+                            "batch_identity": batch_result.batch_identity,
                             "streaming": False,
                             "display_batch_start": display_start,
                         },
@@ -1507,21 +1591,23 @@ class TranslatorEngine:
         complete_callback(result)
 
     def _resolve_protocol_text(self, run_context: TranslationRunContext | None) -> str:
-        """返回该运行每批都要发送的固定协议文本。
-
-        Hunyuan-MT 分支不使用 system 提示词，协议只有 ``将以下文本翻译为X：``
-        这一行；其余模型使用 system prompt。
-        """
+        """返回该运行每批都要发送的固定协议文本（只服从协议能力）。"""
         if run_context is not None:
-            if run_context.is_hunyuan:
+            capabilities = run_context.protocol_capabilities
+            if getattr(capabilities, "protocol_id", "") == HUNYUAN_MT_CAPABILITIES.protocol_id:
                 return ""
             return run_context.system_prompt or ""
         app_config = self.config_manager.get_app_config()
         target_language = app_config.get("target_language", "中文")
-        if self._is_hunyuan_mt():
+        capabilities = self._translation_capabilities()
+        if capabilities.protocol_id == HUNYUAN_MT_CAPABILITIES.protocol_id:
             return ""
         base_prompt = app_config.get("translation_prompt", "")
-        glossary_prompt = self._glossary_prompt_for_language(target_language)
+        glossary_prompt = (
+            self._glossary_prompt_for_language(target_language)
+            if capabilities.allows_glossary
+            else ""
+        )
         return self._translation_system_prompt(target_language, base_prompt, glossary_prompt)
 
     def _build_batch_ranges(
@@ -1673,11 +1759,17 @@ class TranslatorEngine:
             attempt_id=execution_runtime.attempt_id,
         )
 
+    def _translation_capabilities(self) -> TranslationProtocolCapabilities:
+        """实际请求格式能力；不再由模型名独立决定翻译协议。"""
+        try:
+            api_config = self.config_manager.get_api_config()
+        except Exception:  # noqa: BLE001 - 配置不可读时保守未知
+            api_config = {}
+        return capabilities_from_api(getattr(self, "api", None), api_config)
+
     def _is_hunyuan_mt(self) -> bool:
-        """判断当前模型是否为混元翻译模型"""
-        api_config = self.config_manager.get_api_config()
-        model_name = api_config.get("model_name", "")
-        return "Hunyuan-MT" in model_name or "hunyuan-mt" in model_name.lower()
+        """兼容派生值：仅当协议能力确为 Hunyuan-MT 时成立。"""
+        return self._translation_capabilities().protocol_id == HUNYUAN_MT_CAPABILITIES.protocol_id
 
     def _clean_hunyuan_response(self, response: str, expected_lines: int) -> List[str]:
         """清理 Hunyuan-MT 的翻译响应，确保行数对齐"""
@@ -1865,24 +1957,35 @@ class TranslatorEngine:
         # PERF §9.5：优先复用运行上下文，避免逐批重复读取配置。
         if run_context is not None:
             target_language = run_context.target_language
-            is_hunyuan = run_context.is_hunyuan
+            capabilities = run_context.protocol_capabilities
+            simple_protocol = (
+                getattr(capabilities, "protocol_id", "") == HUNYUAN_MT_CAPABILITIES.protocol_id
+            )
+            inject_glossary = getattr(capabilities, "allows_glossary", False)
             system_prompt = run_context.system_prompt
-            if batch_glossary is not None and not is_hunyuan:
+            if batch_glossary is not None and inject_glossary:
                 # §8：本批实际注入的术语段由派发时快照渲染，附加在基础协议之后；
                 # 固定顺序保证 provider 前缀缓存的稳定前缀尽量长。
                 system_prompt = (run_context.system_prompt or "") + batch_glossary.system_prompt
         else:
             app_config = self.config_manager.get_app_config()
             target_language = app_config.get("target_language", "中文")
-            is_hunyuan = self._is_hunyuan_mt()
-            if not is_hunyuan:
+            capabilities = self._translation_capabilities()
+            simple_protocol = capabilities.protocol_id == HUNYUAN_MT_CAPABILITIES.protocol_id
+            if not simple_protocol:
                 base_prompt = app_config.get("translation_prompt", "")
-                glossary_prompt = self._glossary_prompt_for_language(target_language)
+                glossary_prompt = (
+                    self._glossary_prompt_for_language(target_language)
+                    if capabilities.allows_glossary
+                    else ""
+                )
                 system_prompt = self._translation_system_prompt(
                     target_language, base_prompt, glossary_prompt
                 )
             else:
                 system_prompt = None
+
+        is_hunyuan = simple_protocol
 
         if is_hunyuan:
             # Hunyuan-MT 专用：不加行号标记，不加复杂提示词

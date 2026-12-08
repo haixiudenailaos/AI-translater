@@ -18,7 +18,12 @@ from src.application.glossary_activity import BookActivity
 from src.application.glossary_runtime import GlossaryRuntime
 from src.application.translation_document import TranslationDocument
 from src.domain.glossary import GlossaryRule
-from src.domain.term_candidate import CandidateDocument, TermCandidate
+from src.domain.term_candidate import (
+    CandidateDocument,
+    CandidateLanguageState,
+    SuggestionState,
+    TermCandidate,
+)
 from src.ui.glossary_window import GlossaryWindow
 from src.ui.main_window import MainWindow
 from src.ui.table_editor import TableCellEditor
@@ -95,7 +100,18 @@ def test_ui_merges_ai_into_newer_persisted_local_evidence(tmp_path):
         window._candidate_document,
         candidates=(
             TermCandidate(
-                "c", "Alice", suggested_target="LocalName", suggestion_evidence_count=2, frequency=8
+                "c",
+                "Alice",
+                suggested_target="LocalName",
+                suggestion_evidence_count=2,
+                frequency=8,
+                language_states={
+                    "en": CandidateLanguageState(
+                        local_suggestion=SuggestionState(
+                            target="LocalName", evidence_count=2, source="local"
+                        )
+                    )
+                },
             ),
         ),
     )

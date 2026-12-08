@@ -22,6 +22,7 @@ from src.application.candidate_ai_analysis import (
     run_candidate_analysis,
 )
 from src.application.candidate_store import CandidateStore
+from src.application.feature_availability import FeatureAvailability, FeatureLevel
 from src.application.glossary_impact import analyze_book_rule_impact
 from src.application.request_budget import estimate_rendered_request_tokens
 from src.domain.book_glossary import BookGlossaryDocument
@@ -268,17 +269,27 @@ def test_cancelled_analysis_never_sends_even_an_oversized_candidate():
     assert result.cancelled
 
 
+@pytest.fixture(autouse=True)
+def _close_candidate_runtime_handles(monkeypatch):
+    monkeypatch._term_test_runtimes = []
+    yield
+    for runtime in monkeypatch._term_test_runtimes:
+        runtime.close()
+
+
 def candidate_window(tmp_path, monkeypatch, *, selected=("a", "b"), second_target="鲍勃"):
     window = GlossaryWindow.__new__(GlossaryWindow)
+    window.feature_availability = FeatureAvailability(FeatureLevel.FULL)
     window.window = object()
     window.book_store = BookGlossaryStore.for_directory(tmp_path / "book")
     window._book_document = BookGlossaryDocument(book_id="book")
     window._book_loaded = True
     window._candidate_document = CandidateDocument(
+        suggestion_language="zh",
         candidates=(
             TermCandidate(id="a", source="Alice", frequency=2, suggested_target="艾丽斯"),
             TermCandidate(id="b", source="Bob", frequency=2, suggested_target=second_target),
-        )
+        ),
     )
     window._candidate_store = CandidateStore(tmp_path / "book")
     window._selected_candidate_ids = lambda: list(selected)
@@ -286,8 +297,41 @@ def candidate_window(tmp_path, monkeypatch, *, selected=("a", "b"), second_targe
     window._default_language = "zh"
     window._scope = SimpleNamespace(get=lambda: "global")
     window._render_candidates = Mock()
+    window.load_candidates = Mock()
     for name in ("showwarning", "showerror", "showinfo"):
         monkeypatch.setattr(f"src.ui.glossary_window.messagebox.{name}", Mock())
+    from dataclasses import replace
+
+    from src.domain.term_candidate import SuggestionState
+    from src.infrastructure.book_runtime_store import BookRuntimeStore
+
+    window._candidate_document = replace(
+        window._candidate_document,
+        candidates=tuple(
+            item.with_ai_suggestion(
+                "zh",
+                SuggestionState(
+                    target=item.suggested_target,
+                    category=item.category_hint,
+                    entity_id=item.suggested_entity_id,
+                    reading=item.suggested_reading,
+                ),
+            )
+            for item in window._candidate_document.candidates
+        ),
+    )
+    window._candidate_store.save(window._candidate_document)
+    window._candidate_document = window._candidate_store.load()
+    runtime = BookRuntimeStore(tmp_path / "book" / "book_runtime.sqlite3")
+    monkeypatch._term_test_runtimes.append(runtime)
+
+    def runtime_provider():
+        if not window.book_store.exists():
+            window.book_store.save(window._book_document)
+        return runtime
+
+    window.book_runtime_provider = runtime_provider
+    window._all_global_rules = lambda: ()
     return window
 
 

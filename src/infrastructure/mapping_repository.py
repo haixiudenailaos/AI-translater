@@ -18,7 +18,7 @@ import json
 import shutil
 from pathlib import Path
 from time import perf_counter
-from typing import Dict, List, Mapping, Tuple
+from typing import Any, Dict, List, Mapping, Tuple
 from uuid import uuid4
 
 from ..utils.file_handler import write_json_atomic
@@ -169,7 +169,7 @@ def read_content_mapping_snapshot(
     mapping_dir: str | Path,
     *,
     max_attempts: int = _MAX_SNAPSHOT_ATTEMPTS,
-) -> dict:
+) -> dict[str, Any]:
     """Load one published content mapping without holding a generation path.
 
     The manifest is read first, the generation member is read immediately into

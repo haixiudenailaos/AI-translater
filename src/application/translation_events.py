@@ -18,6 +18,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+from ..domain.glossary import GlossaryRule
+
 
 class TranslationEventKind(str, Enum):
     """事件类型。
@@ -45,6 +47,19 @@ class TranslationEventKind(str, Enum):
 
 
 @dataclass(frozen=True, slots=True)
+class BatchConsumptionIdentity:
+    """Identity frozen at dispatch, retained across recovery and mailbox delays."""
+
+    run_id: str
+    dispatch_seq: int
+    dispatch_revision: int
+    protocol_id: str
+    execution_digest: str
+    book_revision: int = -1
+    normal_translation: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class TranslationProgressEvent:
     """不可变翻译进度事件。
 
@@ -64,3 +79,5 @@ class TranslationProgressEvent:
     display_batch_start: int | None = None
     message: str | None = None
     glossary_rules_json: str = ""
+    glossary_rule_objects: tuple[GlossaryRule, ...] = ()
+    batch_identity: BatchConsumptionIdentity | None = None

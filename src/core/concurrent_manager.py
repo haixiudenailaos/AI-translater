@@ -143,9 +143,17 @@ class ConcurrentTranslationManager:
             projects_dir = Path(app_paths.data_dir) / "projects"
         if projects_dir is not None:
             try:
+                from ..application.book_registry import BookRegistry
                 from ..infrastructure.project_repository import ProjectRepository
 
-                self._project_repository = ProjectRepository(projects_dir)
+                books_dir = (
+                    storage_paths.books_dir
+                    if storage_paths is not None
+                    else projects_dir.parent / "books"
+                )
+                self._project_repository = ProjectRepository(
+                    projects_dir, book_registry=BookRegistry(books_dir, projects_dir=projects_dir)
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("初始化 ProjectRepository 失败，TXT 续传降级: %s", exc)
                 self._project_repository = None
@@ -281,6 +289,9 @@ class ConcurrentTranslationManager:
             target_lines=target_lines,
         )
         if not ok:
+            conflict = str(getattr(self._coordinator, "_last_write_conflict", "") or "").strip()
+            if conflict:
+                raise RuntimeError(f"无法加入队列：{conflict}")
             raise RuntimeError(f"文件已在队列中或路径冲突: {path.name}")
 
         with self._meta_lock:

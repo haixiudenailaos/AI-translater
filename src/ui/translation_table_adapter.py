@@ -24,6 +24,7 @@ class TranslationTableAdapter:
     def __init__(self, treeview) -> None:
         self._treeview = treeview
         self._item_ids: List[str] = []
+        self._item_indices: dict[str, int] = {}
         # P2-4：可选的行值缓存引用（由 MainWindow 注入）。
         # 翻译热路径更新译文时同步写入缓存，避免 apply_review_filter
         # 对 5000+ 行逐行调用 ``Treeview.item()``。
@@ -47,14 +48,18 @@ class TranslationTableAdapter:
     def reset(self) -> None:
         """清空所有 item ID（重载文档前调用）。"""
         self._item_ids.clear()
+        self._item_indices.clear()
 
     def append_item(self, item_id: str) -> None:
         """追加一个 item ID（分块加载时逐行调用）。"""
+        self._item_indices.setdefault(item_id, len(self._item_ids))
         self._item_ids.append(item_id)
 
     def set_items(self, item_ids: List[str]) -> None:
         """整体替换 item ID 列表。"""
-        self._item_ids = list(item_ids)
+        self.reset()
+        for item_id in item_ids:
+            self.append_item(item_id)
 
     def item_id(self, row_index: int) -> str | None:
         """根据行号获取 item ID。越界返回 None。"""
@@ -63,15 +68,8 @@ class TranslationTableAdapter:
         return None
 
     def find_row_index(self, item_id: str) -> int:
-        """根据 item ID 查找行号（线性查找）。
-
-        仅用于低频的用户操作（选中行翻译、单元格编辑定位等），
-        不在流式渲染热路径中调用。未找到返回 -1。
-        """
-        try:
-            return self._item_ids.index(item_id)
-        except ValueError:
-            return -1
+        """根据 item ID 查找文档行号，未找到时返回 -1。"""
+        return self._item_indices.get(item_id, -1)
 
     def apply_target_updates(
         self,

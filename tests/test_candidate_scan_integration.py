@@ -12,6 +12,7 @@ from src.api.base_api import BaseAPI
 from src.application.candidate_scan_context import CandidateScanContext
 from src.application.candidate_store import CandidateStore
 from src.application.document_session import DocumentSession, SessionKind
+from src.application.feature_availability import FeatureAvailability, FeatureLevel
 from src.application.translation_document import TranslationDocument
 from src.domain.term_candidate import CandidateDocument
 from src.ui.glossary_window import GlossaryWindow
@@ -29,6 +30,7 @@ class InlineThread:
 
 def scan(monkeypatch, context, language="ru"):
     window = GlossaryWindow.__new__(GlossaryWindow)
+    window.feature_availability = FeatureAvailability(FeatureLevel.FULL)
     window.book_context_provider = lambda: context
     window._candidate_scan_thread = None
     window._candidate_generation = 0
@@ -99,7 +101,8 @@ def test_main_window_captures_language_provenance_and_chapters():
     assert context.chapter_ids == ("one", "two")
     assert context.evidence_lines("ru") == ("", "Алиса ушла")
     session.document.update_target(1, "人工新译文", manually_edited=True)
-    assert MainWindow._book_scan_context(window).evidence_lines("ru") == ("", "")
+    # 人工修改保留该行已知语言（§4.4）；证据仍按语言筛选，未知才被排除。
+    assert MainWindow._book_scan_context(window).evidence_lines("ru") == ("", "人工新译文")
     assert context.evidence_lines("ru") == ("", "Алиса ушла")
 
 
@@ -108,6 +111,7 @@ def test_committed_results_keep_run_language_after_settings_change():
     document.replace(["Alice"], [""])
     config = {"target_language": "中文"}
     controller = TranslationController.__new__(TranslationController)
+    controller.feature_availability = FeatureAvailability(FeatureLevel.FULL)
     controller._current_run_id = None
     controller.config_manager = SimpleNamespace(get_app_config=lambda: config)
     controller._document = document
@@ -171,7 +175,15 @@ def test_corrupt_candidate_rebuild_preserves_each_original(tmp_path):
     store = CandidateStore(tmp_path)
     for original in (b'{"ignored":', b'{"confirmed":'):
         store.candidates_path.write_bytes(original)
-        store.load_preserving_human_state(CandidateDocument(source_fingerprint="fp"))
+        import hashlib
+
+        with pytest.raises(ValueError):
+            store.load_preserving_human_state(CandidateDocument(source_fingerprint="fp"))
+        assert store.candidates_path.read_bytes() == original
+        store.rebuild_corrupt(
+            CandidateDocument(source_fingerprint="fp"),
+            expected_digest=hashlib.sha256(original).hexdigest(),
+        )
     assert (tmp_path / "term_candidates.corrupt.json").read_bytes() == b'{"ignored":'
     assert (tmp_path / "term_candidates.corrupt.1.json").read_bytes() == b'{"confirmed":'
     assert store.load().source_fingerprint == "fp"
@@ -185,5 +197,9 @@ def test_backup_failure_blocks_candidate_publication(tmp_path, monkeypatch):
         "src.application.candidate_store.shutil.copyfile", Mock(side_effect=OSError("full"))
     )
     with pytest.raises(OSError, match="full"):
-        store.load_preserving_human_state(CandidateDocument())
+        import hashlib
+
+        store.rebuild_corrupt(
+            CandidateDocument(), expected_digest=hashlib.sha256(original).hexdigest()
+        )
     assert store.candidates_path.read_bytes() == original

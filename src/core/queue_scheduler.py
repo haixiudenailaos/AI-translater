@@ -358,6 +358,8 @@ class QueueTaskSnapshot:
     budget_limited: bool = False
     #: 非阻塞“思考可能较慢”提醒；同一 attempt 不重复。
     thinking_notice: str | None = None
+    #: S1-6：排队等待原因（如“等待空闲任务槽（上限 4）”），UI 直接显示。
+    wait_reason: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -796,6 +798,16 @@ def execute_batch_job(
         # ── 内部任务槽（Coordinator 私有，受 _lock 保护） ──────
 
 
+def _release_lease(lease: object) -> None:
+    """释放跨进程写占用（BookWriteLease）；未知对象静默忽略。"""
+    release = getattr(lease, "release", None)
+    if callable(release):
+        try:
+            release()
+        except Exception as exc:  # noqa: BLE001 - 释放失败不阻断任务收尾
+            logger.debug("释放输出写占用失败: %s", exc)
+
+
 @dataclass
 class _TaskSlot:
     """单个任务在 Coordinator 内部的可变状态。"""
@@ -843,6 +855,13 @@ class _TaskSlot:
     # P1-UX-2：显式完成行索引（译文非空 OR 手工标记完成 OR 翻译成功）
     # 用集合而不是"译文非空"推断，因为空字符串也可能是有效的译文结果。
     completed_indices: set = field(default_factory=set)
+    # S1-6：实际输出文件的跨进程写占用（BookWriteLease，可为 None）。
+    write_lease: object | None = None
+    #: S1-6：当前排队等待原因；开始时清空，UI 直接展示。
+    wait_reason: str = ""
+    lease_retry_at: float = 0.0
+    lease_retry_delay: float = 0.5
+    refresh_after_lease: bool = False
     # P1-UX-3：分类后的用户可读错误（含 correlation_id）。
     # 每次 BatchOutcome 带回分类信息后刷新；任务恢复时清空。
     actionable_error: ActionableError | None = None
@@ -967,6 +986,8 @@ class QueueTranslationCoordinator:
 
         # 独占写锁注册表（§10.2）
         self._write_locks = ExclusiveWriteLockRegistry()
+        #: 最近一次注册被跨进程输出占用阻止的原因（供 UI 显示准确提示）。
+        self._last_write_conflict = ""
 
         # 最新快照（UI 轮询读取）
         self._latest_snapshot: QueueSnapshot | None = None
@@ -1183,8 +1204,20 @@ class QueueTranslationCoordinator:
         通过 ``fingerprint_mismatch_callback`` 询问用户。
         """
         write_key = self._write_key_for(file_path, file_type, mapping_dir)
+        self._last_write_conflict = ""
         if not self._write_locks.try_acquire(write_key):
+            self._last_write_conflict = "同一输出已有队列任务占用，请等待现有任务完成。"
             return False
+        # S1-6：实际输出文件的跨进程写占用。进程内 write_key 是强制互斥；文件锁
+        # 补充“另一个程序实例正在写同一输出”的阻止。只有持锁方身份可读时才拒绝，
+        # 残留/不可读的旧锁文件不制造新的启动失败。
+        lock_error = None
+        try:
+            output_lease, blocked_reason = self._acquire_output_lease(write_key, task_id)
+        except OSError as exc:
+            output_lease, blocked_reason = None, ""
+            lock_error = exc
+        self._last_write_conflict = blocked_reason
 
         # P1-UX-2：TXT 跨重启恢复。在持锁前完成 IO，避免与 Coordinator 主循环耦合。
         source_fingerprint = ""
@@ -1208,6 +1241,8 @@ class QueueTranslationCoordinator:
                 except ProjectCorruptError as exc:
                     logger.error("拒绝覆盖损坏项目 %s: %s", project_id, exc)
                     self._write_locks.release(write_key)
+                    if output_lease is not None:
+                        _release_lease(output_lease)
                     return False
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("加载项目 %s 失败: %s", project_id, exc)
@@ -1267,9 +1302,23 @@ class QueueTranslationCoordinator:
                     completed_indices=restored_completed_indices,
                 )
 
+        if (
+            file_type == "txt"
+            and self._project_repository is not None
+            and getattr(self._project_repository, "_book_registry", None) is not None
+            and project is None
+        ):
+            logger.error("项目书籍身份未能完成登记，拒绝启动写入：%s", file_path)
+            self._write_locks.release(write_key)
+            if output_lease is not None:
+                _release_lease(output_lease)
+            return False
+
         with self._lock:
             if task_id in self._tasks:
                 self._write_locks.release(write_key)
+                if output_lease is not None:
+                    _release_lease(output_lease)
                 return False
             slot = _TaskSlot(
                 task_id=task_id,
@@ -1289,6 +1338,11 @@ class QueueTranslationCoordinator:
                 context_policy=_restored_context_policy(project),
             )
             slot.failed_indices = list(restored_failed_indices)
+            slot.write_lease = output_lease
+            slot.wait_reason = f"等待书籍写入权限：{blocked_reason}" if blocked_reason else ""
+            slot.refresh_after_lease = bool(blocked_reason)
+            if lock_error is not None:
+                self._mark_output_error_locked(slot, lock_error)
             self._tasks[task_id] = slot
             self._task_order.append(task_id)
         self._wake_event.set()
@@ -1317,7 +1371,7 @@ class QueueTranslationCoordinator:
 
         所有修改直接写回传入的可变集合/列表，调用方据此创建新项目。
         """
-        repository = self._project_repository
+        repository = getattr(self, "_project_repository", None)
         if repository is None:
             return
 
@@ -1539,6 +1593,7 @@ class QueueTranslationCoordinator:
             ):
                 return
             slot.start_requested = True
+            slot.lease_retry_at = 0.0
             self._activate_pending_tasks_locked()
 
     def _cmd_start_all(self) -> None:
@@ -1607,8 +1662,6 @@ class QueueTranslationCoordinator:
         """
         max_active = max(1, self._policy.max_active_tasks)
         for task_id in self._task_order:
-            if self._active_task_count_locked() >= max_active:
-                return
             slot = self._tasks.get(task_id)
             if slot is None or not slot.start_requested:
                 continue
@@ -1620,11 +1673,100 @@ class QueueTranslationCoordinator:
                 QueueTaskState.PARTIAL,
             ):
                 continue
+            if self._active_task_count_locked() >= max_active:
+                # S1-6：把不可见的上限等待变成用户可读的排队原因。
+                slot.wait_reason = f"等待空闲任务槽（上限 {max_active} 个并行任务）"
+                continue
+            if slot.write_lease is None:
+                now = time.monotonic()
+                if now < slot.lease_retry_at:
+                    continue
+                write_key = self._write_key_for(slot.file_path, slot.file_type, slot.mapping_dir)
+                try:
+                    lease, reason = self._acquire_output_lease(write_key, slot.task_id)
+                except OSError as exc:
+                    self._mark_output_error_locked(slot, exc)
+                    continue
+                if reason:
+                    slot.wait_reason = f"等待书籍写入权限：{reason}"
+                    slot.refresh_after_lease = True
+                    slot.lease_retry_at = now + slot.lease_retry_delay
+                    slot.lease_retry_delay = min(5.0, slot.lease_retry_delay * 2)
+                    continue
+                if slot.refresh_after_lease:
+                    try:
+                        self._reload_waiting_output_locked(slot)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        if lease is not None:
+                            _release_lease(lease)
+                        self._mark_output_error_locked(slot, exc)
+                        continue
+                    slot.refresh_after_lease = False
+                slot.write_lease = lease
+                slot.lease_retry_at = 0.0
+                slot.lease_retry_delay = 0.5
+            slot.wait_reason = ""
             self._prepare_attempt_locked(slot)
             # A failed preparation is terminal and should not be retried until
             # the user explicitly starts the task again.
             if slot.state == QueueTaskState.ERROR:
                 slot.start_requested = False
+
+    def _mark_output_error_locked(self, slot: _TaskSlot, error: Exception) -> None:
+        slot.state = QueueTaskState.ERROR
+        slot.start_requested = False
+        slot.wait_reason = ""
+        slot.error_message = f"无法打开或校验输出，请检查路径和权限后重试：{error}"
+        slot.actionable_error = classify_error(error)
+
+    def _reload_waiting_output_locked(self, slot: _TaskSlot) -> None:
+        """A writer may have saved newer text while this task waited for its output."""
+        project = None
+        repository = self._project_repository
+        if slot.file_type == "txt" and slot.project is not None and repository is not None:
+            project = repository.load(slot.project.project_id)
+            if (
+                project is None
+                or project.source_fingerprint != slot.source_fingerprint
+                or project.original_lines != slot.source_lines
+                or len(project.translated_lines) != len(slot.source_lines)
+                or compute_file_fingerprint(Path(slot.file_path)) != slot.source_fingerprint
+            ):
+                raise ValueError("等待期间项目或原文已变化，请取消任务后重新导入")
+        if slot.file_type == "epub" and slot.mapping_dir:
+            sources, targets = self._epub_processor.load_content_mapping(slot.mapping_dir)
+            if list(sources) != slot.source_lines:
+                raise ValueError("等待期间原文已变化，请取消任务后重新导入")
+            targets = list(targets)
+        else:
+            output = Path(
+                self._write_key_for(slot.file_path, slot.file_type, slot.mapping_dir).split(":", 1)[
+                    1
+                ]
+            )
+            if not output.exists():
+                if project is None:
+                    return
+                targets = list(project.translated_lines)
+            else:
+                content = self._file_handler.read_file(str(output))
+                if not isinstance(content, str):
+                    raise ValueError("无法读取最新输出")
+                targets = content.splitlines()
+        if len(targets) > len(slot.source_lines):
+            raise ValueError("输出行数已变化，请先核对书籍")
+        targets = targets + [""] * (len(slot.source_lines) - len(targets))
+        if project is not None:
+            if targets != project.translated_lines:
+                raise ValueError("最新输出与项目记录不一致，请先核对书籍，未恢复自动翻译")
+            slot.project = project
+            slot.manually_edited_indices = set(project.manually_edited_indices)
+            slot.completed_indices = set(project.completed_indices)
+            slot.failed_indices = sorted(project.failed_indices)
+        else:
+            slot.completed_indices = {i for i, target in enumerate(targets) if target.strip()}
+        slot.target_lines = targets
+        slot.failed_indices = [i for i in slot.failed_indices if i not in slot.completed_indices]
 
     def _deliver_thinking_notice(self, task_id: str, attempt_id: str, message: str) -> None:
         """Publish worker diagnostics immediately; never call Tk from a worker."""
@@ -1661,6 +1803,7 @@ class QueueTranslationCoordinator:
                     self._config_manager,
                     self._project_repository.projects_dir,
                     project.project_id,
+                    books_dir=getattr(self._project_repository, "books_dir", None),
                     source_lines=slot.source_lines,
                     chapter_ids=getattr(project, "line_chapter_ids", ()) or (),
                 )
@@ -1694,6 +1837,7 @@ class QueueTranslationCoordinator:
         slot.finalization_complete = False
         slot.final_state_hint = None
         slot.thinking_notice = None
+        slot.wait_reason = ""
         # Boundary 2: admission is resolved before planning and before any
         # cache/HTTP work.  A denied model becomes a terminal ERROR; other
         # tasks continue to be scheduled.
@@ -1941,7 +2085,10 @@ class QueueTranslationCoordinator:
             slot = self._tasks.get(task_id)
             if slot is None:
                 return
-            if slot.state == QueueTaskState.READY and not slot.in_flight_batches:
+            if slot.state == QueueTaskState.PENDING:
+                slot.start_requested = False
+                slot.state = QueueTaskState.PAUSED
+            elif slot.state == QueueTaskState.READY and not slot.in_flight_batches:
                 slot.state = QueueTaskState.PAUSED
                 self._unregister_limiter_consumer_locked(slot)
             elif slot.state in (QueueTaskState.RUNNING, QueueTaskState.READY):
@@ -1971,6 +2118,7 @@ class QueueTranslationCoordinator:
                 # Resume participates in the active window just like a new
                 # start.  Paused tasks retain their existing batches.
                 slot.start_requested = True
+                slot.lease_retry_at = 0.0
                 self._activate_pending_tasks_locked()
 
     def _cmd_cancel_task(self, task_id: str | None) -> None:
@@ -2031,7 +2179,7 @@ class QueueTranslationCoordinator:
             checkpoint = slot.checkpoint
             # Removing a paused/terminal task needs one final consistent copy,
             # but the subsequent flush and close must happen outside this lock.
-            if checkpoint is not None:
+            if checkpoint is not None and slot.write_lease is not None:
                 slot.checkpoint_generation += 1
                 snapshot_data = {
                     "target_lines": list(slot.target_lines),
@@ -2509,6 +2657,7 @@ class QueueTranslationCoordinator:
         with self._lock:
             if self._closed:
                 return
+            self._activate_pending_tasks_locked()
             # 收集可派发任务（READY/RUNNING 且未暂停/取消）
             dispatchable: List[_TaskSlot] = []
             for task_id in self._task_order:
@@ -2724,7 +2873,7 @@ class QueueTranslationCoordinator:
         The checkpoint coordinator debounces generations and calls
         ``_build_checkpoint_snapshot`` only once when it is ready to save.
         """
-        if slot.checkpoint is None:
+        if slot.checkpoint is None or (slot.write_lease is None and slot.refresh_after_lease):
             return
         slot.checkpoint_generation += 1
         gen = slot.checkpoint_generation
@@ -2940,6 +3089,7 @@ class QueueTranslationCoordinator:
             ),
             budget_limited=bool(slot.resolved_budget and slot.resolved_budget.is_limited),
             thinking_notice=slot.thinking_notice,
+            wait_reason=slot.wait_reason,
         )
 
     # ── Limiter / 引擎 / 写锁 辅助 ──────────────────────
@@ -3007,9 +3157,23 @@ class QueueTranslationCoordinator:
             return f"epub:{mapping_dir}"
         return f"txt:{Path(file_path).with_name(f'{Path(file_path).stem}_译文.txt')}"
 
+    def _acquire_output_lease(self, write_key: str, task_id: str) -> tuple[object | None, str]:
+        """Return a wait reason only for another writer holding the lock."""
+        from ..application.book_write_lease import BookWriteLeaseService, WriteLeaseConflict
+
+        resource = write_key.split(":", 1)[-1]
+        try:
+            return BookWriteLeaseService().acquire(resource, f"队列任务 {task_id}"), ""
+        except WriteLeaseConflict as exc:
+            return None, f"输出文件正在由{exc.holder}写入：{resource}"
+
     def _release_write_lock(self, slot: _TaskSlot) -> None:
         key = self._write_key_for(slot.file_path, slot.file_type, slot.mapping_dir)
         self._write_locks.release(key)
+        lease = getattr(slot, "write_lease", None)
+        if lease is not None:
+            _release_lease(lease)
+            slot.write_lease = None
 
     # ── 公开查询（供 Manager 兼容层） ───────────────────
 
@@ -3052,13 +3216,18 @@ class QueueTranslationCoordinator:
             "correlation_id": actionable_error.correlation_id if actionable_error else None,
             "failed_count": len(slot.failed_indices),
             "thinking_notice": slot.thinking_notice,
+            "wait_reason": slot.wait_reason,
         }
 
     def save_task_now(self, task_id: str) -> bool:
         """同步保存任务（详情页编辑后落盘）。"""
         with self._lock:
             slot = self._tasks.get(task_id)
-            if slot is None or slot.checkpoint is None:
+            if (
+                slot is None
+                or slot.checkpoint is None
+                or (slot.write_lease is None and slot.refresh_after_lease)
+            ):
                 return False
             self._schedule_checkpoint_save_locked(slot)
         # 在锁外等待 flush
@@ -3082,7 +3251,7 @@ class QueueTranslationCoordinator:
         """
         with self._lock:
             slot = self._tasks.get(task_id)
-            if slot is None:
+            if slot is None or (slot.write_lease is None and slot.refresh_after_lease):
                 return False
             if row_idx < 0 or row_idx >= len(slot.target_lines):
                 return False

@@ -11,6 +11,7 @@ from functools import cached_property
 from math import ceil
 
 from ..domain.glossary import TargetMatchMode, normalize_target_language
+from .term_cancellation import Cancelled, check_cancelled
 
 _HONORIFICS_BY_SCRIPT = {
     "ja": ("さん", "くん", "ちゃん", "様", "先輩", "殿", "君", "先生"),
@@ -134,19 +135,32 @@ class GlossaryMatcher:
         for term in sorted({term for term in terms if term}):
             self._terms.setdefault(unicodedata.normalize("NFC", term), []).append(term)
         ordered = sorted(self._terms, key=lambda term: (-len(term), term))
+        self._max_term_length = max(map(len, ordered), default=0)
         self._pattern = (
             re.compile("(?=(" + "|".join(re.escape(term) for term in ordered) + "))")
             if ordered
             else None
         )
 
-    def find(self, text: str, *, unique: bool = True) -> Iterator[str]:
+    def find(self, text: str, *, unique: bool = True, cancelled: Cancelled = None) -> Iterator[str]:
         if self._pattern is None:
             return
+        pattern = self._pattern
         text = unicodedata.normalize("NFC", text)
         seen: set[str] = set()
         accepted_end = 0
-        for match in self._pattern.finditer(text):
+
+        def matches():
+            for offset in range(0, len(text), 4096):
+                check_cancelled(cancelled)
+                end = min(len(text), offset + 4096)
+                for match in pattern.finditer(text, offset, end + self._max_term_length):
+                    if match.start(1) >= end:
+                        break
+                    yield match
+
+        for match in matches():
+            check_cancelled(cancelled)
             term = match.group(1)
             start, end = match.span(1)
             if start < accepted_end or not _valid_occurrence(text, term, start, end):
@@ -190,11 +204,14 @@ def resolve_target_match_mode(
     return TargetMatchMode.WORD
 
 
-def _literal_target(text: str, term: str, *, strict_edges: bool = False) -> bool:
+def _literal_target(
+    text: str, term: str, *, strict_edges: bool = False, cancelled: Cancelled = None
+) -> bool:
     if not term:
         return False
     start = text.find(term)
     while start >= 0:
+        check_cancelled(cancelled)
         end = start + len(term)
         before = text[start - 1] if start else ""
         after = text[end] if end < len(text) else ""
@@ -212,9 +229,11 @@ def _fold(text: str) -> str:
     return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
 
 
-def _word_spans(text: str) -> Iterator[str]:
+def _word_spans(text: str, cancelled: Cancelled = None) -> Iterator[str]:
     start: int | None = None
     for index, character in enumerate(text):
+        if index % 4096 == 0:
+            check_cancelled(cancelled)
         if _word_character(character):
             if start is None:
                 start = index
@@ -233,13 +252,16 @@ class PreparedTargetText:
     while avoiding a scan of every word for every terminology rule.
     """
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, *, cancelled: Cancelled = None) -> None:
+        self.cancelled = cancelled
+        check_cancelled(cancelled)
         self.text = _fold(text)
+        check_cancelled(cancelled)
 
     @cached_property
     def words_by_prefix(self) -> dict[str, tuple[str, ...]]:
         buckets: dict[str, set[str]] = {}
-        for word in _word_spans(self.text):
+        for word in _word_spans(self.text, self.cancelled):
             if len(word) >= 3:
                 buckets.setdefault(word[:3], set()).add(word)
         return {prefix: tuple(words) for prefix, words in buckets.items()}
@@ -252,10 +274,16 @@ def match_target(
     target_language: str = "",
     mode: TargetMatchMode | str = TargetMatchMode.AUTO,
     variants: Iterable[str] = (),
+    cancelled: Cancelled = None,
 ) -> TargetMatchResult:
     """Distinguish confirmed spellings from unvalidated morphological evidence."""
     selected = resolve_target_match_mode(target_language, mode)
-    prepared = text if isinstance(text, PreparedTargetText) else PreparedTargetText(text)
+    check_cancelled(cancelled)
+    prepared = (
+        text
+        if isinstance(text, PreparedTargetText)
+        else PreparedTargetText(text, cancelled=cancelled)
+    )
     text, term = prepared.text, _fold(term)
     segmented = requires_segmentation(term)
     for index, spelling in enumerate((term, *(_fold(v) for v in variants))):
@@ -264,7 +292,8 @@ def match_target(
             or selected is TargetMatchMode.INFLECTED
             or TargetMatchMode(mode) is TargetMatchMode.WORD
         )
-        if _literal_target(text, spelling, strict_edges=strict):
+        check_cancelled(cancelled)
+        if _literal_target(text, spelling, strict_edges=strict, cancelled=cancelled):
             return TargetMatchResult(
                 TargetMatchState.EXACT if index == 0 else TargetMatchState.VARIANT, selected
             )
@@ -286,6 +315,7 @@ def match_target(
     ):
         prefix = term[: max(3, ceil(0.6 * len(term)))]
         for word in prepared.words_by_prefix.get(term[:3], ()):
+            check_cancelled(cancelled)
             if word.startswith(prefix) and len(word) <= 2 * len(term):
                 return TargetMatchResult(TargetMatchState.POSSIBLE, selected, True)
     return TargetMatchResult(TargetMatchState.MISSING, selected, uncertain)

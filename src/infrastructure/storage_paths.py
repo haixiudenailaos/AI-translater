@@ -42,6 +42,8 @@ DEFAULT_RECORDS_SUBDIR = "translation_records"
 DEFAULT_BACKUPS_SUBDIR = "translation_backups"
 PROJECTS_SUBDIR = "projects"
 MAPPINGS_SUBDIR = "mappings"
+#: 稳定书籍身份目录（总体方案 §4.1）；TXT/剪贴板书籍状态与运行库在此。
+BOOKS_SUBDIR = "books"
 
 #: 磁盘剩余空间低于该值时给出 warning（不阻断）。
 LOW_DISK_SPACE_BYTES = 512 * 1024 * 1024
@@ -94,6 +96,8 @@ class ResolvedStoragePaths:
     translation_backups_dir: Path
     projects_dir: Path
     mappings_dir: Path
+    #: 书籍身份/状态/运行数据库目录（``data_root/books``）。
+    books_dir: Path
     #: None 表示日志继续使用 AppPaths.log_dir（本版本日志不跟随 data_root）。
     logs_dir: Path | None
     #: True 表示全部使用平台默认目录（storage 配置未做任何自定义）。
@@ -110,6 +114,7 @@ class ResolvedStoragePaths:
             ("translation_backups_dir", self.translation_backups_dir),
             ("projects_dir", self.projects_dir),
             ("mappings_dir", self.mappings_dir),
+            ("books_dir", self.books_dir),
         ]
         if self.logs_dir is not None:
             dirs.append(("logs_dir", self.logs_dir))
@@ -124,6 +129,7 @@ class ResolvedStoragePaths:
             ("译文备份目录", str(self.translation_backups_dir)),
             ("TXT 项目目录", str(self.projects_dir)),
             ("EPUB 映射目录", str(self.mappings_dir)),
+            ("书籍数据目录", str(self.books_dir)),
         ]
         if self.logs_dir is not None:
             items.append(("日志目录", str(self.logs_dir)))
@@ -218,6 +224,7 @@ class StoragePathResolver:
             translation_backups_dir=backups_dir.resolve(),
             projects_dir=projects_dir,
             mappings_dir=mappings_dir,
+            books_dir=(data_root / BOOKS_SUBDIR).resolve(),
             logs_dir=logs_dir,
             is_default=is_default,
         )

@@ -524,6 +524,37 @@ def test_commit_session_replaces_old_session_atomically(tmp_path):
     assert loaded[0] == (["X", "Y"], ["译X", ""])
 
 
+@pytest.mark.parametrize("fork", [False, True])
+def test_duplicate_epub_cancel_or_failed_fork_preserves_active_session(tmp_path, monkeypatch, fork):
+    from src.application.book_registry import BookIdentityConflict
+
+    loaded = []
+    importer = _make_file_importer(_FakeFileHandler(), _FakeEpubProcessor(), loaded=loaded)
+    old_session = importer.session
+    calls = []
+    original = tmp_path / "original"
+    original.mkdir()
+
+    def resolve(*args, **kwargs):
+        calls.append(kwargs)
+        if kwargs.get("conflict_policy") == "fork":
+            raise OSError("disk full")
+        raise BookIdentityConflict("book", str(original), str(tmp_path / "copy"), "epub")
+
+    importer.book_registry = SimpleNamespace(resolve_or_create=resolve)
+    monkeypatch.setattr("src.ui.file_importer.messagebox.askyesno", lambda *a, **k: fork)
+    duplicate = DocumentSession.create(
+        SessionKind.EPUB,
+        mapping_dir=tmp_path / "copy",
+        source_lines=["copy source"],
+        target_lines=["copy target"],
+    )
+    assert importer._commit_session(duplicate) is False
+    assert importer.session is old_session
+    assert not loaded
+    assert len(calls) == (2 if fork else 1)
+
+
 def test_commit_session_reuses_shared_document_model(tmp_path):
     """生产组合根传入的文档模型应成为 session 的唯一实例。"""
     shared = TranslationDocument()

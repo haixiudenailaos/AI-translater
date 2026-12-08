@@ -92,6 +92,8 @@ def test_equal_retranslation_still_clears_manual_marker():
 
     accepted = controller._apply_to_document({0: "same"})
 
-    assert accepted == {}
+    # 相同文本的成功提交仍需更新语言/消费元数据，因此计为已接受的元数据变更；
+    # 人工标记清除后重译结果可正常写回。
+    assert accepted == {0: "same"}
     assert controller._document.is_manually_edited(0) is False
     assert retranslated == [{0}]

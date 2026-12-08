@@ -24,9 +24,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sys
 import threading
 import unicodedata
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -81,6 +82,88 @@ def _rules_digest(rules: Sequence[GlossaryRule], *, version: str) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class BatchGlossaryPayload:
+    prompt: str
+    rules_json: str
+    digest: str
+
+
+class _BatchPayloadCache:
+    """One runtime's checked injection payloads; bounded across snapshot revisions."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.entries: OrderedDict[tuple[object, ...], tuple[BatchGlossaryPayload, int]] = (
+            OrderedDict()
+        )
+        self.size_bytes = 0
+
+    def resolve(
+        self,
+        language: str,
+        core: tuple[GlossaryRule, ...],
+        extra: tuple[GlossaryRule, ...],
+        include_core: bool,
+    ) -> BatchGlossaryPayload:
+        from .glossary_activity import encode_rules
+
+        def identity(rule: GlossaryRule) -> tuple[object, ...]:
+            # Keep wire order too: semantic-equivalent variant reordering must
+            # not return bytes belonging to a different actual injection.
+            return (*_rule_identity(rule)[:4], rule.target_variants)
+
+        key = (
+            "injection-payload-v1",
+            language,
+            include_core,
+            tuple(identity(rule) for rule in core),
+            tuple(identity(rule) for rule in extra),
+        )
+        with self.lock:
+            cached = self.entries.get(key)
+            if cached is not None:
+                self.entries.move_to_end(key)
+                return cached[0]
+            rules = (*core, *extra)
+            payload = BatchGlossaryPayload(
+                (render_rules_section(core, header=_CORE_SECTION_HEADER) if core else "")
+                + (render_rules_section(extra) if extra else ""),
+                encode_rules(rules),
+                _rules_digest(rules, version="glossary-injection-v1") if rules else "",
+            )
+            # Conservatively account for retained key/rule strings as well as
+            # both complete byte representations. Oversize entries are not cached.
+            size = (
+                sum(
+                    len(value.encode("utf-8"))
+                    for value in (payload.prompt, payload.rules_json, payload.digest)
+                )
+                * 4
+            )
+            size += sys.getsizeof(key)
+            for group in key[3:]:
+                size += sys.getsizeof(group)
+            for rule in rules:
+                size += sys.getsizeof(rule) + sum(
+                    sys.getsizeof(value)
+                    for value in (
+                        rule.source,
+                        rule.target,
+                        rule.target_language,
+                        *rule.target_variants,
+                    )
+                )
+                size += sys.getsizeof(rule.target_variants) + 256
+            if size <= 8 * 1024 * 1024:
+                self.entries[key] = (payload, size)
+                self.size_bytes += size
+                while len(self.entries) > 8 or self.size_bytes > 8 * 1024 * 1024:
+                    _, (_, removed) = self.entries.popitem(last=False)
+                    self.size_bytes -= removed
+            return payload
+
+
+@dataclass(frozen=True, slots=True)
 class GlossaryRuleSnapshot:
     """Immutable rules for one batch dispatch (§8).
 
@@ -101,6 +184,9 @@ class GlossaryRuleSnapshot:
         repr=False,
         compare=False,
     )
+    _payload_cache: _BatchPayloadCache = field(
+        default_factory=_BatchPayloadCache, repr=False, compare=False
+    )
 
     @property
     def empty(self) -> bool:
@@ -119,7 +205,12 @@ class GlossaryRuleSnapshot:
         hit_sources: set[str] = set()
         for line in lines:
             if line:
-                hit_sources.update(self._matcher.find(line))
+                hits_in_line = tuple(self._matcher.find(line))
+                from ..domain.book_consistency import MAX_ROW_ALIAS_REFERENCES
+
+                if len(hits_in_line) > MAX_ROW_ALIAS_REFERENCES:
+                    raise ValueError("单行相关别名超过256项，请缩小术语范围")
+                hit_sources.update(hits_in_line)
         hits: list[GlossaryRule] = []
         for source in sorted(hit_sources):
             hits.extend(self._by_source.get(source, ()))
@@ -140,24 +231,19 @@ class GlossaryRuleSnapshot:
         ``include_core=False`` implements the budget fallback "先删除不命中的
         核心规则": hit rules are mandatory and never dropped here.
         """
+        return self.batch_payload(lines, include_core=include_core).prompt
+
+    def batch_payload(
+        self, lines: Sequence[str], *, include_core: bool = True
+    ) -> BatchGlossaryPayload:
         core = self.core_rules if include_core else ()
         core_ids = {id(rule) for rule in core}
         extra = tuple(rule for rule in self.rules_for_lines(lines) if id(rule) not in core_ids)
-        if not core and not extra:
-            return ""
-        parts: list[str] = []
-        if core:
-            parts.append(render_rules_section(core, header=_CORE_SECTION_HEADER))
-        if extra:
-            parts.append(render_rules_section(extra))
-        return "".join(parts)
+        return self._payload_cache.resolve(self.target_language, core, extra, include_core)
 
     def injection_digest(self, lines: Sequence[str], *, include_core: bool = True) -> str:
         """Digest of the rules injected for these lines — the cache dependency."""
-        injected = self._injected_rules(lines, include_core=include_core)
-        if not injected:
-            return ""
-        return _rules_digest(injected, version="glossary-injection-v1")
+        return self.batch_payload(lines, include_core=include_core).digest
 
     def execution_digest(self) -> str:
         """Run-level digest of every effective rule for this language."""
@@ -232,6 +318,7 @@ class GlossaryRuntime:
         core_limit: int = DEFAULT_CORE_RULE_LIMIT,
         source_lines: Sequence[str] = (),
         chapter_ids: Sequence[str] = (),
+        usage_sink: object | None = None,
     ) -> None:
         self._config_manager = config_manager
         # ``book_provider`` is a BookGlossaryStore; typed loosely so unit tests
@@ -239,6 +326,7 @@ class GlossaryRuntime:
         self._book_provider = book_provider
         self._core_limit = max(0, int(core_limit))
         self._lock = threading.Lock()
+        self._payload_cache = _BatchPayloadCache()
         self._cache_key: tuple[int, int, str] | None = None
         self._cached: GlossaryRuleSnapshot | None = None
         self._book_stat: tuple[int, int] | None = None
@@ -250,7 +338,9 @@ class GlossaryRuntime:
         if path is not None and self._source_lines:
             from .glossary_activity import BookActivity
 
-            self._activity = BookActivity(Path(path), self._source_lines, chapter_ids)
+            self._activity = BookActivity(
+                Path(path), self._source_lines, chapter_ids, usage_sink=usage_sink
+            )
 
     # ── 快照获取 ──────────────────────────────────
 
@@ -283,6 +373,9 @@ class GlossaryRuntime:
             core_limit=self._core_limit,
             source_frequency=frequency,
         )
+        # Metadata/progress/notes may rebuild a snapshot without changing its
+        # execution values; retain the same bounded content cache across them.
+        object.__setattr__(snapshot, "_payload_cache", self._payload_cache)
         with self._lock:
             self._cache_key = cache_key
             self._book_stat = stat_key
@@ -290,10 +383,24 @@ class GlossaryRuntime:
         return snapshot
 
     def record_committed(
-        self, updates: Mapping[int, str], language: str, rules_json: str = "", batch_id: str = ""
+        self,
+        updates: Mapping[int, str],
+        language: str,
+        rules_json: str = "",
+        batch_id: str = "",
+        *,
+        rule_objects: tuple[GlossaryRule, ...] = (),
+        bindings: Mapping[int, Mapping[str, object]] | None = None,
     ) -> None:
         if self._activity is not None:
-            self._activity.submit(updates, language, rules_json, batch_id)
+            self._activity.submit(
+                updates,
+                language,
+                rules_json,
+                batch_id,
+                rule_objects=rule_objects,
+                bindings=bindings,
+            )
 
     def flush_activity(self) -> None:
         if self._activity is not None:
@@ -386,22 +493,25 @@ def runtime_for_project(
     projects_dir: Path | str | None,
     project_id: str | None,
     *,
+    books_dir: Path | None = None,
     core_limit: int = DEFAULT_CORE_RULE_LIMIT,
     source_lines: Sequence[str] = (),
     chapter_ids: Sequence[str] = (),
+    usage_sink: object | None = None,
 ) -> GlossaryRuntime | None:
     """Build a runtime bound to one book project; ``None`` uses global-only."""
     if not project_id or projects_dir is None:
         return None
     from .book_glossary_store import BookGlossaryStore
 
-    store = BookGlossaryStore.for_project(Path(projects_dir), str(project_id))
+    store = BookGlossaryStore.for_project(Path(projects_dir), str(project_id), books_dir=books_dir)
     return GlossaryRuntime(
         config_manager,
         store,
         core_limit=core_limit,
         source_lines=source_lines,
         chapter_ids=chapter_ids,
+        usage_sink=usage_sink,
     )
 
 
@@ -412,6 +522,7 @@ def runtime_for_mapping_dir(
     core_limit: int = DEFAULT_CORE_RULE_LIMIT,
     source_lines: Sequence[str] = (),
     chapter_ids: Sequence[str] = (),
+    usage_sink: object | None = None,
 ) -> GlossaryRuntime | None:
     """Runtime bound to an EPUB book identity (its mapping directory)."""
     if not mapping_dir:
@@ -425,6 +536,7 @@ def runtime_for_mapping_dir(
         core_limit=core_limit,
         source_lines=source_lines,
         chapter_ids=chapter_ids,
+        usage_sink=usage_sink,
     )
 
 

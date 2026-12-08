@@ -486,11 +486,12 @@ def apply_analysis_suggestions(
     Entity attribution and reading suggestions are persisted alongside the
     translation suggestion (§7 输出字段).
     """
+    from ..domain.term_candidate import SuggestionState
     from ..domain.term_candidate import replace as _replace
 
     language = normalize_target_language(target_language) if target_language else ""
-    if language and document.suggestion_language and document.suggestion_language != language:
-        document = document.without_suggestions()
+    language = language or document.suggestion_language
+    document = document.project_suggestions_for(language)
 
     by_id = {suggestion.candidate_id: suggestion for suggestion in suggestions}
     updated: list[TermCandidate] = []
@@ -502,12 +503,15 @@ def apply_analysis_suggestions(
         target = suggestion.suggested_target
         if suggestion_targets is not None and candidate.id in suggestion_targets:
             target = suggestion_targets[candidate.id]
-        has_ai_suggestion = bool(
-            candidate.ai_confidence
-            or candidate.category_hint
-            or candidate.suggested_entity_id
-            or candidate.suggested_reading
-            or candidate.suggested_evidence_ids
+        has_ai_suggestion = bool(candidate.state_for(language).ai_original) or (
+            not candidate.language_states
+            and bool(
+                candidate.ai_confidence
+                or candidate.category_hint
+                or candidate.suggested_entity_id
+                or candidate.suggested_reading
+                or candidate.suggested_evidence_ids
+            )
         )
         if not target or has_ai_suggestion:
             updated.append(candidate)
@@ -519,7 +523,19 @@ def apply_analysis_suggestions(
         replace_target = not candidate.suggested_target or candidate.suggestion_evidence_count > 0
         updated.append(
             _replace(
-                candidate,
+                candidate.with_ai_suggestion(
+                    language,
+                    SuggestionState(
+                        target=target,
+                        evidence_ids=suggestion.evidence_ids,
+                        revision=document.document_revision + 1,
+                        source="ai",
+                        category=suggestion.category,
+                        confidence=suggestion.confidence,
+                        entity_id=suggestion.entity_id,
+                        reading=suggestion.reading,
+                    ),
+                ),
                 category_hint=suggestion.category,
                 suggested_target=target if replace_target else candidate.suggested_target,
                 suggestion_evidence_count=0
@@ -534,8 +550,15 @@ def apply_analysis_suggestions(
     from ..domain.term_candidate import replace as _doc_replace
 
     if language:
-        return _doc_replace(document, candidates=tuple(updated), suggestion_language=language)
-    return _doc_replace(document, candidates=tuple(updated))
+        return _doc_replace(
+            document,
+            candidates=tuple(updated),
+            suggestion_language=language,
+            document_revision=document.document_revision + 1,
+        )
+    return _doc_replace(
+        document, candidates=tuple(updated), document_revision=document.document_revision + 1
+    )
 
 
 __all__ = [

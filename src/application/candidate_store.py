@@ -12,6 +12,7 @@ translation continues without it (§4).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import shutil
@@ -19,7 +20,7 @@ import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
@@ -27,6 +28,7 @@ from ..domain.term_candidate import (
     CANDIDATE_EXTRACTOR_VERSION,
     CandidateDocument,
     TermOccurrence,
+    UnsupportedCandidateVersion,
 )
 from ..infrastructure.atomic_file import write_json_atomic
 
@@ -34,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 CANDIDATES_FILENAME = "term_candidates.json"
 OCCURRENCES_FILENAME = "term_occurrences.jsonl"
+BACKUPS_DIRNAME = "format_backups"
 _OCCURRENCE_CACHE_LIMIT = 8
 _OCCURRENCE_CACHE_MAX_KEYS = 200_000
 _OCCURRENCE_CACHE_MAX_BYTES = 32 * 1024 * 1024
@@ -100,18 +103,41 @@ class CandidateStore:
         self.candidates_path = self.directory / CANDIDATES_FILENAME
         self.occurrences_path = self.directory / OCCURRENCES_FILENAME
         self.corrupt_error: str = ""
+        #: 未来版本只读原因；与 ``corrupt_error`` 互斥。
+        self.unsupported_error: str = ""
 
     # ── 候选文档 ──────────────────────────────────
 
     def load(self) -> CandidateDocument | None:
+        from .glossary_activity import book_lock
+
+        with book_lock(self.candidates_path):
+            return self._load()
+
+    def _load(self) -> CandidateDocument | None:
         self.corrupt_error = ""
-        if not self.candidates_path.exists():
-            return None
+        self.unsupported_error = ""
         try:
+            from .format_receipts import read_publication, resume_publication, validate_publication
+
+            resume_publication(self.directory, path=self.candidates_path)
+            if not self.candidates_path.exists():
+                if read_publication(self.directory, artifact=self.candidates_path.name):
+                    raise ValueError("已发布的候选文件缺失，请恢复新版备份。")
+                return None
             data: object = json.loads(self.candidates_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("候选文件顶层结构无效")
-            return CandidateDocument.from_dict(cast("dict[str, object]", data))
+            document = CandidateDocument.from_dict(cast("dict[str, object]", data))
+            validate_publication(
+                self.directory, self.candidates_path, cast("dict[str, object]", data)
+            )
+            return document
+        except UnsupportedCandidateVersion as exc:
+            # 未来版本只读：禁止沿“损坏→重扫覆盖”路径清空未知字段。
+            self.unsupported_error = str(exc)
+            logger.error("候选文件版本过新，保持只读: %s", exc)
+            return None
         except Exception as exc:  # noqa: BLE001 - 解析/结构错误都按损坏处理
             self.corrupt_error = str(exc)
             logger.error("候选文件 %s 损坏，已保留原文件: %s", self.candidates_path.name, exc)
@@ -128,11 +154,98 @@ class CandidateStore:
         self.load()
         self._publish_loaded(document)
 
+    def publish_locked(self, document: CandidateDocument) -> None:
+        """在调用方已持有本书锁时发布候选文档（不重新加锁）。"""
+        self._publish_loaded(document)
+
     def _publish_loaded(self, document: CandidateDocument) -> None:
         """Publish after a load under the same book lock, without reparsing."""
-        if self.candidates_path.exists() and self.corrupt_error:
-            self._preserve_corrupt_file()
+        if self.unsupported_error:
+            raise ValueError("候选文件由更新版本创建，本程序只能只读，不能重扫覆盖。")
+        if self.corrupt_error:
+            raise ValueError("候选文件损坏，已保留原文件；请先显式恢复备份或确认重建。")
+        from .format_receipts import prepare_publication, record_publication, resume_publication
+
+        resume_publication(self.directory, path=self.candidates_path)
+        upgrade_id = self._backup_before_schema_upgrade(document)
+        prepare_publication(
+            self.directory, self.candidates_path, document.to_dict(), upgrade_id=upgrade_id or ""
+        )
         write_json_atomic(self.candidates_path, document.to_dict())
+        record_publication(
+            self.directory, upgrade_id or "", self.candidates_path, document.schema_version
+        )
+
+    def _backup_before_schema_upgrade(self, document: CandidateDocument) -> str | None:
+        """首次写 schema 2 前备份旧候选文件与摘要（§7.3）。"""
+        if document.schema_version < 2 or not self.candidates_path.exists():
+            return
+        try:
+            current: object = json.loads(self.candidates_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(current, dict):
+            return
+        version = cast(dict[str, object], current).get("schema_version", 1)
+        if isinstance(version, int) and version >= 2:
+            return
+        backup_dir = self.directory / BACKUPS_DIRNAME
+        try:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup = backup_dir / "term_candidates.schema1.json"
+            if not backup.exists():
+                shutil.copyfile(self.candidates_path, backup)
+                logger.warning("候选文件升级前已备份到 %s", backup)
+            manifest = backup_dir / "term_candidates.schema1.manifest.json"
+            digest = hashlib.sha256(backup.read_bytes()).hexdigest()
+            if manifest.exists():
+                recorded = json.loads(manifest.read_text(encoding="utf-8"))
+                if (
+                    not isinstance(recorded, dict)
+                    or cast(dict[str, object], recorded).get("sha256") != digest
+                ):
+                    raise ValueError("候选升级备份摘要不符，已阻止覆盖")
+            else:
+                write_json_atomic(
+                    manifest,
+                    {
+                        "schema_version": 1,
+                        "source_path": str(self.candidates_path),
+                        "backup_path": str(backup),
+                        "sha256": digest,
+                        "size_bytes": backup.stat().st_size,
+                    },
+                )
+            from .book_glossary_store import BookGlossaryStore
+            from .format_receipts import prepare_upgrade
+
+            glossary = BookGlossaryStore.for_directory(self.directory).load()
+            return prepare_upgrade(
+                self.directory,
+                {self.candidates_path.name: self.candidates_path},
+                book_id=glossary.book_id if glossary else "",
+                label="candidate_schema1",
+            )
+        except OSError as exc:
+            raise ValueError(f"候选文件升级备份失败，已阻止覆盖：{exc}") from exc
+
+    def rebuild_corrupt(self, document: CandidateDocument, *, expected_digest: str) -> None:
+        """Explicit recovery after confirmation; reject a changed or future primary."""
+        from .glossary_activity import book_lock
+
+        with book_lock(self.candidates_path):
+            self.load()
+            if self.unsupported_error or not self.corrupt_error:
+                raise ValueError("候选文件状态已变化，请重新加载")
+            if hashlib.sha256(self.candidates_path.read_bytes()).hexdigest() != expected_digest:
+                raise ValueError("候选文件在确认后已变化，请重新确认")
+            self._preserve_corrupt_file()
+            from .format_receipts import restore_publication
+
+            payload = json.dumps(document.to_dict(), ensure_ascii=False, indent=2).encode("utf-8")
+            restore_publication(self.directory, self.candidates_path, payload)
+            if self.load() is None:
+                raise ValueError(self.unsupported_error or self.corrupt_error or "候选重建校验失败")
 
     def _preserve_corrupt_file(self) -> None:
         backup = self.candidates_path.with_name("term_candidates.corrupt.json")
@@ -152,8 +265,8 @@ class CandidateStore:
     ) -> CandidateDocument:
         """Merge a fresh rebuild with stored human decisions, then persist.
 
-        A corrupt stored file is copied to a unique recovery file before the
-        fresh document is published. Backup failure prevents publication.
+        A corrupt stored file blocks ordinary publication. Explicit confirmed
+        recovery uses rebuild_corrupt with a digest captured before confirmation.
         """
         return self.rebuild_with_staleness(fresh, refresh_local=refresh_local)[0]
 
@@ -167,22 +280,7 @@ class CandidateStore:
             stored = self.load()
             stale = self.staleness(stored, fresh.source_fingerprint)
             if refresh_local and stored is not None:
-                stored = replace(
-                    stored,
-                    candidates=tuple(
-                        replace(c, suggested_target="", suggestion_evidence_count=0)
-                        if c.effective_status(fresh.suggestion_language) == "pending"
-                        and not (
-                            c.ai_confidence
-                            or c.category_hint
-                            or c.suggested_entity_id
-                            or c.suggested_reading
-                            or c.suggested_evidence_ids
-                        )
-                        else c
-                        for c in stored.candidates
-                    ),
-                )
+                stored = stored.refresh_machine_channels(fresh.suggestion_language)
             merged = stored.merge_rebuild(fresh) if stored is not None else fresh
             self._publish_loaded(merged)
             return merged, stale
@@ -205,6 +303,8 @@ class CandidateStore:
         """Read and validate under the caller's candidates-file lock."""
         latest = self.load()
         if latest is None:
+            if self.unsupported_error:
+                raise ValueError("候选文件版本过新，当前程序只能只读")
             if self.corrupt_error:
                 raise ValueError("候选文件损坏，请重新扫描后重试")
             latest = expected
@@ -246,6 +346,56 @@ class CandidateStore:
     def has_occurrences(self) -> bool:
         signature = _occurrence_signature(self.occurrences_path)
         return signature is not None and signature[1] > 0
+
+    def write_scan_occurrences(
+        self,
+        scanned: CandidateDocument,
+        preserved: CandidateDocument,
+        occurrences: list[TermOccurrence],
+        *,
+        previous: CandidateDocument | None = None,
+    ) -> None:
+        """Use preserved human IDs and retain translated evidence for this source."""
+        from dataclasses import replace
+
+        from .glossary_activity import book_lock
+
+        ids = {candidate.nfc_key: candidate.id for candidate in preserved.candidates}
+        remap = {
+            candidate.id: ids[candidate.nfc_key]
+            for candidate in scanned.candidates
+            if candidate.nfc_key in ids
+        }
+        valid = set(ids.values())
+        if previous is not None:
+            remap.update(
+                {
+                    candidate.id: ids[candidate.nfc_key]
+                    for candidate in previous.candidates
+                    if candidate.nfc_key in ids
+                }
+            )
+        with book_lock(self.occurrences_path):
+            translated = (
+                [
+                    replace(row, candidate_id=remap.get(row.candidate_id, row.candidate_id))
+                    for row in self.read_occurrences()
+                    if row.origin == "translated"
+                    and remap.get(row.candidate_id, row.candidate_id) in valid
+                ]
+                if previous is not None
+                and previous.source_fingerprint == preserved.source_fingerprint
+                else []
+            )
+            self.write_occurrences(
+                [
+                    *(
+                        replace(row, candidate_id=remap.get(row.candidate_id, row.candidate_id))
+                        for row in occurrences
+                    ),
+                    *translated,
+                ]
+            )
 
     def read_occurrences(self) -> list[TermOccurrence]:
         if not self.occurrences_path.exists():

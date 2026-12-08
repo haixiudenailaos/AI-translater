@@ -20,7 +20,9 @@
 from dataclasses import dataclass, field
 from typing import List
 
+from ..application.translation_events import BatchConsumptionIdentity
 from ..domain.errors import TranslationCancelled, TranslationRequestError
+from ..domain.glossary import GlossaryRule
 
 # 领域层 re-export
 from ..domain.translation import OperationStatus
@@ -60,6 +62,8 @@ class BatchTranslationResult:
     error_status_code: int | None = None
     # Exact dispatched rules, carried to commit reducers for consumption tracking.
     glossary_rules_json: str = ""
+    glossary_rule_objects: tuple[GlossaryRule, ...] = ()
+    batch_identity: BatchConsumptionIdentity | None = None
 
     @property
     def is_success(self) -> bool:

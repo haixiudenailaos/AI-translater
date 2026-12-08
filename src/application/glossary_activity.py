@@ -17,6 +17,7 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import cast
 
@@ -24,6 +25,7 @@ from ..domain.glossary import GlossaryRule, normalize_target_language
 from ..domain.term_candidate import CandidateDocument, TermOccurrence
 from ..infrastructure.atomic_file import write_json_atomic, write_text_atomic
 from ..infrastructure.project_repository import compute_text_fingerprint
+from .glossary_matching import GlossaryMatcher
 from .translation_evidence import EvidenceSourceIndex, TranslationEvidenceAligner
 
 logger = logging.getLogger(__name__)
@@ -75,25 +77,39 @@ def book_lock(path: Path) -> threading.RLock:
         return _locks.setdefault(key, threading.RLock())
 
 
-def encode_rules(rules: Sequence[GlossaryRule]) -> str:
+@lru_cache(maxsize=2048)
+def _execution_fragment(
+    source: str, target: str, language: str, mode: str, variants: tuple[str, ...]
+) -> str:
     return json.dumps(
-        [
-            {
-                "source": r.source,
-                "target": r.target,
-                "target_language": r.target_language,
-                "target_match_mode": r.target_match_mode.value,
-                "target_variants": list(r.target_variants),
-            }
-            for r in rules
-        ],
+        {
+            "source": source,
+            "target": target,
+            "target_language": language,
+            "target_match_mode": mode,
+            "target_variants": list(variants),
+        },
         ensure_ascii=False,
         separators=(",", ":"),
     )
 
 
+def encode_rules(rules: Sequence[GlossaryRule]) -> str:
+    """Preserve the existing wire JSON, serialising unchanged rule values only once."""
+    return (
+        "["
+        + ",".join(
+            _execution_fragment(
+                r.source, r.target, r.target_language, r.target_match_mode.value, r.target_variants
+            )
+            for r in rules
+        )
+        + "]"
+    )
+
+
 def decode_rules(payload: str) -> tuple[GlossaryRule, ...]:
-    raw: object = json.loads(payload or "[]")
+    raw: object = json.loads(payload)
     if not isinstance(raw, list):
         raise ValueError("规则消费记录无效")
     items = cast(list[object], raw)
@@ -102,62 +118,13 @@ def decode_rules(payload: str) -> tuple[GlossaryRule, ...]:
     return tuple(GlossaryRule.from_mapping(cast(dict[str, object], item)) for item in items)
 
 
-class GlossaryUsageStore:
-    """Latest successful rule usage per row; not an unbounded audit history."""
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-
-    def load(self, fingerprint: str) -> list[dict[str, object]]:
-        if not self.path.exists():
-            return []
-        raw: object = json.loads(self.path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError("规则消费索引损坏")
-        data = cast(dict[str, object], raw)
-        if data.get("source_fingerprint") != fingerprint:
-            return []
-        rows = data.get("rows", [])
-        if not isinstance(rows, list):
-            raise ValueError("规则消费索引损坏")
-        items = cast(list[object], rows)
-        if not all(isinstance(row, dict) for row in items):
-            raise ValueError("规则消费索引损坏")
-        result = cast(list[dict[str, object]], items)
-        for row in result:
-            index = row.get("index")
-            if (
-                isinstance(index, bool)
-                or not isinstance(index, int)
-                or index < 0
-                or any(
-                    not isinstance(row.get(key), str) for key in ("language", "rules", "batch_id")
-                )
-            ):
-                raise ValueError("规则消费条目无效")
-        return result
-
-    def record(self, fingerprint: str, rows: Sequence[dict[str, object]]) -> None:
-        with book_lock(self.path):
-            try:
-                existing = self.load(fingerprint)
-            except ValueError:
-                shutil.copyfile(
-                    self.path,
-                    self.path.with_name(self.path.stem + f".corrupt.{uuid.uuid4().hex}.json"),
-                )
-                existing = []
-            indexed = {(row.get("index"), row.get("language")): row for row in existing}
-            for row in rows:
-                indexed[(row.get("index"), row.get("language"))] = row
-            write_json_atomic(
-                self.path, {"source_fingerprint": fingerprint, "rows": list(indexed.values())}
-            )
-
-
 class BookActivity:
     def __init__(
-        self, glossary_path: Path, source_lines: Sequence[str], chapter_ids: Sequence[str] = ()
+        self,
+        glossary_path: Path,
+        source_lines: Sequence[str],
+        chapter_ids: Sequence[str] = (),
+        usage_sink: object | None = None,
     ) -> None:
         # Flat TXT project files must never share an index with another project.
         self.directory = (
@@ -169,9 +136,13 @@ class BookActivity:
         self.source_lines = tuple(source_lines)
         self.chapter_ids = tuple(chapter_ids) if len(chapter_ids) == len(source_lines) else ()
         self.fingerprint = compute_text_fingerprint("\n".join(self.source_lines))
-        self.usage = GlossaryUsageStore(self.directory / "term_rule_usage.json")
+        self.source_lines = tuple(source_lines)
+        # 生产保存链注入 SQLite 消费 sink；未注入时不写任何旧 JSON 旁路（S1-5）。
+        self._usage_sink = usage_sink
         self._lock = threading.Lock()
-        self._pending: dict[tuple[int, str], tuple[str, str, str]] = {}
+        self._pending: dict[
+            tuple[int, str], tuple[str, str, str, tuple[GlossaryRule, ...], Mapping[str, object]]
+        ] = {}
         self._future: Future[None] | None = None
         self._running = False
         self._targets: dict[str, dict[int, str]] = {}
@@ -186,7 +157,14 @@ class BookActivity:
         self._target_payload_bytes = 0
 
     def submit(
-        self, updates: Mapping[int, str], language: str, rules_json: str = "", batch_id: str = ""
+        self,
+        updates: Mapping[int, str],
+        language: str,
+        rules_json: str = "",
+        batch_id: str = "",
+        *,
+        rule_objects: tuple[GlossaryRule, ...] = (),
+        bindings: Mapping[int, Mapping[str, object]] | None = None,
     ) -> None:
         language = normalize_target_language(language)
         if not language:
@@ -194,7 +172,13 @@ class BookActivity:
         with self._lock:
             for index, target in updates.items():
                 if 0 <= index < len(self.source_lines) and target.strip():
-                    self._pending[(index, language)] = (target, rules_json, batch_id)
+                    self._pending[(index, language)] = (
+                        target,
+                        rules_json,
+                        batch_id,
+                        rule_objects,
+                        dict((bindings or {}).get(index, {})),
+                    )
             if self._pending and not self._running:
                 self._running = True
                 self._future = _executor.submit(self._drain)
@@ -250,7 +234,14 @@ class BookActivity:
             path, path.with_name(path.stem + f".corrupt.{uuid.uuid4().hex}" + path.suffix)
         )
 
-    def _commit_evidence(self, pending: Mapping[tuple[int, str], tuple[str, str, str]]) -> None:
+    def _commit_evidence(
+        self,
+        pending: Mapping[
+            tuple[int, str],
+            tuple[str, str, str]
+            | tuple[str, str, str, tuple[GlossaryRule, ...], Mapping[str, object]],
+        ],
+    ) -> None:
         """Append durable row deltas; periodically compact into the legacy snapshot."""
         path = self.directory / "term_translation_evidence.json"
         journal = self.directory / "term_translation_evidence.jsonl"
@@ -328,7 +319,8 @@ class BookActivity:
                 or self._journal_batches >= EVIDENCE_COMPACT_BATCHES
                 or ((journal_stat or (0, 0))[1] >= EVIDENCE_COMPACT_BYTES)
             )
-            for (index, language), (target, _payload, _batch_id) in pending.items():
+            for (index, language), update in pending.items():
+                target = update[0]
                 if restored.get(language, {}).get(index) != target:
                     changed.setdefault(language, {})[index] = target
             payload_bytes = self._target_payload_bytes
@@ -427,7 +419,14 @@ class BookActivity:
                 ),
             )
 
-    def _commit(self, pending: Mapping[tuple[int, str], tuple[str, str, str]]) -> None:
+    def _commit(
+        self,
+        pending: Mapping[
+            tuple[int, str],
+            tuple[str, str, str]
+            | tuple[str, str, str, tuple[GlossaryRule, ...], Mapping[str, object]],
+        ],
+    ) -> None:
         from .candidate_recall import recall_candidates
         from .candidate_store import CandidateStore
         from .translation_evidence import apply_evidence_suggestions
@@ -435,17 +434,44 @@ class BookActivity:
         self._commit_evidence(pending)
         usage_rows: list[dict[str, object]] = []
         languages: set[str] = set()
-        for (index, language), (_target, payload, batch_id) in pending.items():
+        matcher_cache: dict[object, GlossaryMatcher | None] = {}
+        for (index, language), update in pending.items():
+            _target, payload, batch_id = update[:3]
+            rule_objects = update[3] if len(update) >= 4 else ()
             languages.add(language)
+            hits: tuple[str, ...] = ()
+            source_line = self.source_lines[index] if 0 <= index < len(self.source_lines) else ""
+            if (payload or rule_objects) and source_line:
+                cache_key = rule_objects or payload
+                matcher = matcher_cache.get(cache_key)
+                if matcher is None:
+                    try:
+                        rules = rule_objects or decode_rules(payload)
+                    except (ValueError, TypeError):
+                        rules = ()
+                    matcher = GlossaryMatcher(rule.source for rule in rules) if rules else None
+                    matcher_cache[cache_key] = matcher
+                if matcher is not None:
+                    hits = tuple(sorted(set(matcher.find(source_line))))
             usage_rows.append(
                 {
                     "index": index,
                     "language": language,
                     "batch_id": batch_id,
-                    "rules": payload or "[]",
+                    "rule_objects": rule_objects,
+                    "committed_target": _target,
+                    "committed_source": source_line,
+                    "rules": payload,
+                    "hits": hits,
+                    **(update[4] if len(update) == 5 else {}),
                 }
             )
-        self.usage.record(self.fingerprint, usage_rows)
+        if self._usage_sink is not None:
+            submit = getattr(self._usage_sink, "submit_usage", None)
+            if callable(submit):
+                submit(self.fingerprint, usage_rows)
+        # S1-5：不再写旧 ``term_rule_usage.json``。有 sink 时由保存 worker 在同代
+        # 事务写 SQLite；无 sink（无本书作用域）只保留证据/候选工作，不建旁路。
         if self._recall is None:
             document, occurrences = recall_candidates(
                 self.source_lines, chapter_ids=self.chapter_ids or None

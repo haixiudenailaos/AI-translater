@@ -30,6 +30,7 @@ from src.application.candidate_ai_analysis import (
     run_candidate_analysis,
 )
 from src.application.candidate_store import CandidateStore
+from src.application.feature_availability import FeatureAvailability, FeatureLevel
 from src.application.translation_evidence import EvidenceSummary, apply_evidence_suggestions
 from src.domain.book_glossary import BookGlossaryDocument
 from src.domain.term_candidate import (
@@ -105,6 +106,7 @@ class TestCorruptionProtection:
         store = self._prepared_store(tmp_path)
         store.path.write_text("{broken", encoding="utf-8")
         window = GlossaryWindow.__new__(GlossaryWindow)
+        window.feature_availability = FeatureAvailability(FeatureLevel.FULL)
         window.window = object()
         window.book_store = store
         window._book_document = None
@@ -130,6 +132,7 @@ class TestCorruptionProtection:
         store = self._prepared_store(tmp_path)
         store.path.write_text("{broken", encoding="utf-8")
         window = GlossaryWindow.__new__(GlossaryWindow)
+        window.feature_availability = FeatureAvailability(FeatureLevel.FULL)
         window.window = object()
         window.book_store = store
         window._book_document = None
@@ -300,6 +303,7 @@ class TestSuggestionLanguageScoping:
         store = CandidateStore(tmp_path)
         store.save(stamped_document(language="zh"))
         window = GlossaryWindow.__new__(GlossaryWindow)
+        window.feature_availability = FeatureAvailability(FeatureLevel.FULL)
         window.window = object()
         window.book_store = None
         window._candidate_store = store
@@ -316,19 +320,21 @@ class TestSuggestionLanguageScoping:
 
         window.load_candidates()
         document = window._candidate_document
-        # 建议被剥离：不再显示，也不会被确认成 ru 规则
-        assert document.suggestion_language == ""
+        # 当前投影属于 ru；zh 通道保留，不能被误用作 ru 规则。
+        assert document.suggestion_language == "ru"
         assert all(candidate.suggested_target == "" for candidate in document.candidates)
+        assert document.project_suggestions_for("zh").candidates[0].suggested_target == "艾丽斯"
         # 文件未被改写（磁盘仍保留 zh 建议，切回中文可恢复）
         assert store.load().suggestion_language == "zh"
         note_text = status_label.config.call_args.kwargs.get("text", "")
-        assert "其他目标语言" in note_text
+        assert "当前语言（ru）" in note_text
 
     def test_window_confirm_with_cross_language_suggestion_requires_manual_target(
         self, tmp_path, monkeypatch
     ):
         store = CandidateStore(tmp_path)
         window = GlossaryWindow.__new__(GlossaryWindow)
+        window.feature_availability = FeatureAvailability(FeatureLevel.FULL)
         window.window = object()
         window.book_store = BookGlossaryStore.for_directory(tmp_path / "book")
         window._book_document = BookGlossaryDocument(book_id="book")
@@ -484,8 +490,17 @@ class TestEntityAndReadingSuggestions:
         assert updated.suggestion_language == "ru"
 
 
+@pytest.fixture(autouse=True)
+def _close_candidate_runtime_handles(monkeypatch):
+    monkeypatch._term_test_runtimes = []
+    yield
+    for runtime in monkeypatch._term_test_runtimes:
+        runtime.close()
+
+
 def confirm_window(tmp_path, monkeypatch, candidate, *, dialog="yes"):
     window = GlossaryWindow.__new__(GlossaryWindow)
+    window.feature_availability = FeatureAvailability(FeatureLevel.FULL)
     window.window = object()
     window.book_store = BookGlossaryStore.for_directory(tmp_path / "book")
     window._book_document = BookGlossaryDocument(book_id="book")
@@ -503,11 +518,44 @@ def confirm_window(tmp_path, monkeypatch, candidate, *, dialog="yes"):
     window.candidate_target_var = SimpleNamespace(get=lambda: candidate.suggested_target)
     window._scope = SimpleNamespace(get=lambda: "global")
     window._render_candidates = Mock()
+    window.load_candidates = Mock()
     monkeypatch.setattr(
         "src.ui.glossary_window.messagebox.askyesnocancel", Mock(return_value=dialog)
     )
     for name in ("showwarning", "showerror", "showinfo"):
         monkeypatch.setattr(f"src.ui.glossary_window.messagebox.{name}", Mock())
+    from dataclasses import replace
+
+    from src.domain.term_candidate import SuggestionState
+    from src.infrastructure.book_runtime_store import BookRuntimeStore
+
+    window._candidate_document = replace(
+        window._candidate_document,
+        candidates=tuple(
+            item.with_ai_suggestion(
+                "zh",
+                SuggestionState(
+                    target=item.suggested_target,
+                    category=item.category_hint,
+                    entity_id=item.suggested_entity_id,
+                    reading=item.suggested_reading,
+                ),
+            )
+            for item in window._candidate_document.candidates
+        ),
+    )
+    window._candidate_store.save(window._candidate_document)
+    window._candidate_document = window._candidate_store.load()
+    runtime = BookRuntimeStore(tmp_path / "book" / "book_runtime.sqlite3")
+    monkeypatch._term_test_runtimes.append(runtime)
+
+    def runtime_provider():
+        if not window.book_store.exists():
+            window.book_store.save(window._book_document)
+        return runtime
+
+    window.book_runtime_provider = runtime_provider
+    window._all_global_rules = lambda: ()
     return window
 
 
@@ -619,7 +667,7 @@ class TestConfirmEntityBinding:
             dialog=None,
         )
         window.confirm_selected_candidates()
-        assert not window.book_store.exists()
+        assert not window.book_store.load().confirmed_rules()
         assert all(
             candidate.status == "pending" for candidate in window._candidate_document.candidates
         )

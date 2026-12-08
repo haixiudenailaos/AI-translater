@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Application composition root."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .app_paths import AppPaths
 from .config.config_manager import ConfigManager
 from .infrastructure.backup_repository import BackupRepository
 from .infrastructure.keyring_secret_store import KeyringSecretStore
-from .infrastructure.storage_migration import read_interrupted_migration
+from .infrastructure.storage_migration import (
+    MigrationError,
+    StorageMigrator,
+    read_interrupted_migration,
+)
 from .infrastructure.storage_paths import (
     ResolvedStoragePaths,
     StoragePathError,
@@ -61,7 +65,7 @@ def _resolve_storage_paths(
             first = errors[0]
             raise StoragePathError(first.field, first.path, first.message)
         resolver.ensure_directories(resolved)
-        return resolved
+        return _migrate_legacy_books_directory(resolved)
     except StoragePathError as exc:
         logger.error(
             "数据目录配置不可用（%s），本次启动回退到平台默认目录: %s",
@@ -70,7 +74,27 @@ def _resolve_storage_paths(
         )
         fallback = resolver.resolve(None)
         resolver.ensure_directories(fallback)
-        return fallback
+        return _migrate_legacy_books_directory(fallback)
+
+
+def _migrate_legacy_books_directory(paths: ResolvedStoragePaths) -> ResolvedStoragePaths:
+    """Upgrade the earlier records/books layout without opening an empty book registry."""
+    legacy = paths.translation_records_dir / "books"
+    if (
+        legacy == paths.books_dir
+        or not (legacy / "registry.json").is_file()
+        or (paths.books_dir / "registry.json").is_file()
+    ):
+        return paths
+    previous = replace(paths, books_dir=legacy)
+    try:
+        StorageMigrator().migrate(previous, paths)
+    except (MigrationError, OSError) as exc:
+        if (paths.books_dir / "registry.json").is_file():
+            return paths
+        logger.error("书籍目录升级失败，本次继续使用原目录 %s：%s", legacy, exc)
+        return previous
+    return paths
 
 
 def create_app_context() -> AppContext:

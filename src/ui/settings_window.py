@@ -18,6 +18,10 @@ from ..application.context_budget import (
     resolve_model_context_tokens,
     resolve_model_max_output_tokens,
 )
+from ..application.translation_protocol_capabilities import (
+    ProtocolId,
+    default_protocol_for_selection,
+)
 from ..config.image_ocr import SILICONFLOW_OCR_DEFAULT_MODEL
 from ..config.long_context_config import (
     LONG_CONTEXT_CONFIG_KEY,
@@ -64,6 +68,15 @@ _QUEUE_CONCURRENCY_LABELS = {
     "small": "小批次（2 个请求）",
     "medium": "中批次（4 个请求，推荐）",
     "large": "大批次（8 个请求）",
+}
+
+#: S2-2：请求格式的显示名。只列 S2-1 已实现的格式与保守的 unknown。
+_PROTOCOL_DISPLAY = {
+    ProtocolId.OPENAI_CHAT.value: "通用聊天（支持 system prompt + 术语注入）",
+    ProtocolId.DEEPSEEK_CHAT.value: "DeepSeek 聊天（支持 system prompt + 术语注入）",
+    ProtocolId.SILICONFLOW_CHAT.value: "SiliconFlow 聊天（支持 system prompt + 术语注入）",
+    ProtocolId.HUNYUAN_MT.value: "Hunyuan-MT 专用（不注入术语）",
+    ProtocolId.UNKNOWN.value: "未知格式（保守：不注入术语）",
 }
 
 
@@ -680,6 +693,128 @@ class SettingsWindow:
             text="单价可全部留空；仅用于估算，请按当前模型价格填写。",
             foreground=COLORS["muted"],
         ).grid(row=12, column=0, columnspan=3, sticky=tk.W, padx=10, pady=6)
+
+        # S2-2：请求格式（能力声明）。运行期提示构造、预算、缓存身份与最终请求
+        # 都只读这一份显式声明；未声明的旧配置在保存时按上方选择写入。
+        ttk.Label(api_frame, text="请求格式:").grid(
+            row=13, column=0, sticky=tk.W, padx=10, pady=(6, 4)
+        )
+        self.protocol_var = tk.StringVar(value="")
+        self.protocol_combo = ttk.Combobox(
+            api_frame,
+            textvariable=self.protocol_var,
+            state="readonly",
+            width=38,
+        )
+        self.protocol_combo.grid(row=13, column=1, sticky=tk.EW, padx=10, pady=(6, 4))
+        self.protocol_combo.bind("<<ComboboxSelected>>", self._on_protocol_selected)
+        self._protocol_id = default_protocol_for_selection(
+            self.provider_var.get(), self._current_model_name()
+        )
+        self._protocol_manual = False
+        self._protocol_notice = ttk.Label(
+            api_frame,
+            text="",
+            foreground=COLORS["muted"],
+            justify=tk.LEFT,
+        )
+        self._protocol_notice.grid(
+            row=14, column=0, columnspan=3, sticky=tk.EW, padx=10, pady=(0, 6)
+        )
+        self._protocol_notice.bind(
+            "<Configure>",
+            lambda e: self._protocol_notice.configure(wraplength=max(100, e.width - 4)),
+        )
+        self._refresh_protocol_choices()
+        for variable in (self.provider_var, self.model_var):
+            variable.trace_add("write", lambda *_args: self._on_model_selection_changed())
+
+    # ── S2-2：请求格式选择 ──────────────────────────────────────
+
+    def _available_protocol_ids(self) -> list[str]:
+        """只列出 S2-1 真正实现的请求格式，避免声明不存在的能力。"""
+        provider = self.provider_var.get()
+        if provider == "deepseek":
+            return [ProtocolId.DEEPSEEK_CHAT.value, ProtocolId.UNKNOWN.value]
+        if provider == OPENAI_COMPATIBLE_PROVIDER:
+            return [ProtocolId.OPENAI_CHAT.value, ProtocolId.UNKNOWN.value]
+        return [
+            ProtocolId.SILICONFLOW_CHAT.value,
+            ProtocolId.HUNYUAN_MT.value,
+            ProtocolId.UNKNOWN.value,
+        ]
+
+    def _current_model_name(self) -> str:
+        display_model = self.model_var.get().strip()
+        return self.display_to_model_map.get(display_model, display_model)
+
+    def _selected_protocol_id(self) -> str:
+        display = self.protocol_var.get().strip()
+        for protocol_id, label in _PROTOCOL_DISPLAY.items():
+            if label == display:
+                return protocol_id
+        return self._protocol_id
+
+    def _confirm_protocol_migration(self) -> bool:
+        """S2-2：旧配置未声明请求格式且保存会改变运行行为时，先明确确认。"""
+        declared = str(self.api_config.get("translation_protocol") or "").strip()
+        if declared:
+            return True
+        protocol_id = self._selected_protocol_id()
+        if protocol_id == ProtocolId.HUNYUAN_MT.value:
+            message = (
+                "当前配置尚未声明请求格式，所选格式为 Hunyuan-MT 专用格式。\n"
+                "保存后将按专用格式发送请求，且不再注入术语。是否继续？"
+            )
+        elif protocol_id == ProtocolId.UNKNOWN.value:
+            message = (
+                "所选请求格式为“未知格式”，运行时不会发送 system prompt 或注入术语。\n"
+                "是否继续保存？"
+            )
+        else:
+            # 与旧运行期行为一致的迁移，不需要打断用户。
+            return True
+        try:
+            return bool(messagebox.askyesno("确认请求格式", message, parent=self.window))
+        except tk.TclError:
+            return True
+
+    def _on_protocol_selected(self, _event=None) -> None:
+        self._protocol_id = self._selected_protocol_id()
+        self._protocol_manual = True
+        self._refresh_protocol_choices()
+
+    def _on_model_selection_changed(self) -> None:
+        """提供商/模型变化时，未手工选择的格式跟随建议值刷新。"""
+        if not self._protocol_manual:
+            self._protocol_id = default_protocol_for_selection(
+                self.provider_var.get(), self._current_model_name()
+            )
+        self._refresh_protocol_choices()
+
+    def _refresh_protocol_choices(self) -> None:
+        combo = getattr(self, "protocol_combo", None)
+        if combo is None:
+            return
+        available = self._available_protocol_ids()
+        if self._protocol_id not in available:
+            self._protocol_id = available[0]
+        combo.configure(values=[_PROTOCOL_DISPLAY[item] for item in available])
+        self.protocol_var.set(_PROTOCOL_DISPLAY[self._protocol_id])
+        notice = getattr(self, "_protocol_notice", None)
+        if notice is not None:
+            declared = str(self.api_config.get("translation_protocol") or "").strip()
+            if declared:
+                notice.configure(
+                    text="请求格式决定是否发送 system prompt 与注入术语；未知格式按保守处理。"
+                )
+            else:
+                notice.configure(
+                    text=(
+                        "当前配置尚未声明请求格式（旧配置）。保存后按上方选择写入；"
+                        "Hunyuan-MT 专用格式不注入术语。"
+                    )
+                )
 
     def create_translation_tab(self, notebook):
         """创建翻译设置页面"""
@@ -1650,6 +1785,7 @@ class SettingsWindow:
             custom_config.update(
                 {
                     "provider": OPENAI_COMPATIBLE_PROVIDER,
+                    "translation_protocol": ProtocolId.OPENAI_CHAT.value,
                     "api_key": api_key,
                     "base_url": base_url,
                     "model_name": model_name,
@@ -1674,12 +1810,15 @@ class SettingsWindow:
                 )
 
             self.api_config = self.config_manager.get_api_config()
+            self._protocol_id = ProtocolId.OPENAI_CHAT.value
+            self._protocol_manual = False
             self.provider_var.set(OPENAI_COMPATIBLE_PROVIDER)
             self.provider_display_var.set(self.provider_display_map[OPENAI_COMPATIBLE_PROVIDER])
             self.model_combo.configure(values=[], state="normal")
             self.base_url_var.set(base_url)
             self.api_key_var.set(api_key)
             self.model_var.set(model_name)
+            self._refresh_protocol_choices()
             if self.callback:
                 self.callback()
             dialog.destroy()
@@ -1702,6 +1841,8 @@ class SettingsWindow:
     def on_provider_changed(self, event=None):
         """当提供商改变时更新模型列表、基础URL和API密钥"""
         provider = self.display_to_provider_map.get(self.provider_display_var.get(), "siliconflow")
+        # 已显式声明过格式的配置保留用户声明，只有新配置才跟随提供商建议值。
+        self._protocol_manual = bool(str(self.api_config.get("translation_protocol") or "").strip())
         self.provider_var.set(provider)
 
         # 更新模型列表
@@ -1765,6 +1906,9 @@ class SettingsWindow:
             "model_name": actual_model,
             "temperature": self.temperature_var.get(),
         }
+        if hasattr(self, "protocol_var"):
+            # S2-2：显式声明请求格式；运行期不再按模型名推断协议。
+            config["translation_protocol"] = self._selected_protocol_id()
         capacity_var = getattr(self, "model_context_window_var", None)
         if capacity_var is not None:
             capacity = parse_positive_int_text(capacity_var.get())
@@ -1891,6 +2035,9 @@ class SettingsWindow:
             return
 
         try:
+            # S2-2：旧配置缺省请求格式且保存会改变运行行为时，先确认。
+            if not self._confirm_protocol_migration():
+                return
             # 更新API配置
             new_api_config = apply_text_translation_profile(self._current_api_form_config())
             volc_base_url = normalize_openai_base_url(self.volc_base_url_var.get().strip())
@@ -2143,6 +2290,9 @@ class SettingsWindow:
             raw_model_name = preset_data.get("model_name")
             model_name = raw_model_name if isinstance(raw_model_name, str) else ""
             self.model_var.set(self.model_display_map.get(model_name, model_name))
+            # 预设不保存请求格式时，按模型重新给出建议值。
+            self._protocol_manual = False
+            self._on_model_selection_changed()
             raw_base_url = preset_data.get("base_url")
             if isinstance(raw_base_url, str) and raw_base_url:
                 self.base_url_var.set(raw_base_url)

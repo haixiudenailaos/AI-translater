@@ -17,6 +17,11 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from src._version import display_version
+from src.application.feature_availability import (
+    FeatureAvailability,
+    FeatureLevel,
+    configure_default_feature_availability,
+)
 from src.bootstrap import create_app_context
 from src.ui.window_geometry import WindowGeometryTracker
 from src.ui.windows_dpi import enable_per_monitor_dpi_awareness
@@ -25,6 +30,10 @@ from src.utils.logger import get_logger
 logger = get_logger(__name__)
 
 PACKAGED_SMOKE_TEST_ARG = "--packaged-smoke-test"
+
+#: 正式入口开放完整术语一致性能力，供 GUI/API 实测。
+#: 本书模式仍由用户勾选启用，不因发行能力开放而自动修改。
+FEATURE_AVAILABILITY = FeatureAvailability(term_consistency=FeatureLevel.FULL)
 
 
 def run_packaged_smoke_test(*, verify_gui: bool = True) -> int:
@@ -102,6 +111,7 @@ class TranslatorApp:
 
             from src.ui.main_window import MainWindow
 
+            configure_default_feature_availability(FEATURE_AVAILABILITY)
             self.main_window = MainWindow(
                 self.root,
                 config_manager,

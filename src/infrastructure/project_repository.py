@@ -26,14 +26,14 @@ import uuid
 from pathlib import Path
 from typing import Dict, List, Tuple
 
-from ..domain.project import SaveStatus, TaskStatus, TranslationProject
+from ..domain.project import SaveStatus, TaskStatus, TranslationProject, UnsupportedProjectVersion
 from ..utils.file_handler import write_json_atomic
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-# 项目状态文件格式版本
-PROJECT_SCHEMA_VERSION = 2
+# 项目状态文件格式版本（读 2/3，写 3；schema 3 增加可选 book_id）
+PROJECT_SCHEMA_VERSION = 3
 # 保留的最大检查点数量
 MAX_CHECKPOINTS = 5
 # 最近项目列表文件名
@@ -91,19 +91,25 @@ class ProjectRepository:
     - delete：删除项目及其检查点
     """
 
-    def __init__(self, projects_dir: Path):
+    def __init__(self, projects_dir: Path, *, book_registry: object | None = None):
         """初始化项目仓库。
 
         Args:
             projects_dir: 项目文件存放目录（通常为 data_dir/projects）
+            book_registry: 可选 ``BookRegistry``；用于加载/保存时补书籍引用。
         """
         self.projects_dir = Path(projects_dir).resolve()
         self.projects_dir.mkdir(parents=True, exist_ok=True)
+        self._book_registry = book_registry
         # Project files and the recent index form one repository transaction.
         # A single instance serializes their changes; process-wide durability is
         # handled separately by the generation-recovery work.
         self._transaction_lock = threading.RLock()
         self._recent_lock = self._transaction_lock
+
+    @property
+    def books_dir(self) -> Path | None:
+        return getattr(self._book_registry, "books_dir", None)
 
     # ── 项目生命周期 ──────────────────────────────
 
@@ -116,6 +122,7 @@ class ProjectRepository:
         mapping_dir: str,
         original_lines: List[str],
         model_snapshot: Dict[str, object] | None = None,
+        book_id: str = "",
     ) -> TranslationProject:
         """创建新翻译项目。
 
@@ -134,6 +141,7 @@ class ProjectRepository:
         now = _now_iso()
         project = TranslationProject(
             project_id=project_id,
+            book_id=book_id or self._resolve_book_id(source_path),
             source_path=source_path,
             source_fingerprint=source_fingerprint,
             file_type=file_type,
@@ -147,29 +155,115 @@ class ProjectRepository:
             last_saved_at="",
             model_snapshot=ModelSnapshot.from_dict(model_snapshot),
         )
+        self._bind_book(project)
         return project
 
     def load(self, project_id: str) -> TranslationProject | None:
-        """Load a project, distinguishing absent and corrupted files."""
+        """Parse first; identity/migration failures never quarantine a valid project."""
         path = self._project_file_or_none(project_id)
-        if path is None:
-            return None
-        if not path.exists():
+        if path is None or not path.exists():
+            from ..application.book_registry import BookRegistry
+            from ..application.format_receipts import FormatPublicationError, read_publication
+
+            registry = self._book_registry
+            context = (
+                registry.find_by_project(project_id) if isinstance(registry, BookRegistry) else None
+            )
+            if (
+                path is not None
+                and context is not None
+                and read_publication(context.directory, artifact=path.name)
+            ):
+                raise FormatPublicationError("已发布的项目文件缺失，请恢复新版备份。")
             return None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             project = TranslationProject.from_dict(data)
-            project.last_opened_at = _now_iso()
-            return project
+        except UnsupportedProjectVersion:
+            raise
         except Exception as exc:
             quarantined_path = self._quarantine_corrupt_project(path)
-            logger.error(
-                "加载项目 %s 失败，已隔离损坏文件 %s: %s",
-                project_id,
-                quarantined_path or path,
-                exc,
-            )
             raise ProjectCorruptError(project_id, path, quarantined_path) from exc
+        prior_id = project.book_id
+        from ..application.book_registry import BookRegistry
+        from ..application.format_receipts import resume_publication, validate_publication
+
+        registry = self._book_registry
+        context = (
+            (
+                registry.book(project.book_id)
+                if project.book_id
+                else registry.find_by_project(project.project_id)
+            )
+            if isinstance(registry, BookRegistry)
+            else None
+        )
+        if context is not None:
+            resume_publication(context.directory)
+            validate_publication(context.directory, path, data)
+        self._bind_book(project)
+        project.last_opened_at = _now_iso()
+        if self._book_registry is not None and (
+            data.get("schema_version", 2) < PROJECT_SCHEMA_VERSION or project.book_id != prior_id
+        ):
+            from ..application.book_registry import BookRegistry
+            from ..application.format_receipts import prepare_upgrade, record_publication
+
+            registry = self._book_registry
+            context = registry.book(project.book_id) if isinstance(registry, BookRegistry) else None
+            upgrade_id = (
+                prepare_upgrade(
+                    context.directory,
+                    {path.name: path},
+                    book_id=project.book_id,
+                    label="project_schema2",
+                )
+                if context is not None
+                else ""
+            )
+            self.save(project)
+            if context is not None and upgrade_id:
+                record_publication(context.directory, upgrade_id, path, PROJECT_SCHEMA_VERSION)
+                assert isinstance(registry, BookRegistry)
+                registry.register(context, touch=False)
+        return project
+
+    def _bind_book(self, project: TranslationProject) -> None:
+        from ..application.book_glossary_store import book_glossary_path
+        from ..application.book_registry import BookRegistry, BookRegistryError
+
+        registry = self._book_registry
+        if not isinstance(registry, BookRegistry):
+            if not project.book_id:
+                project.book_id = self._resolve_book_id(project.source_path)
+            return
+        by_project = registry.find_by_project(project.project_id)
+        context = registry.book(project.book_id) if project.book_id else by_project
+        if project.book_id and context is None:
+            raise BookRegistryError("项目引用的书籍未登记，拒绝猜测另一书籍身份")
+        if context is not None and by_project is not None and context.book_id != by_project.book_id:
+            raise BookRegistryError("项目与登记书籍身份冲突")
+        source = Path(project.source_path) if project.source_path else None
+        legacy = book_glossary_path(self.projects_dir, project.project_id)
+        if project.file_type != "epub" and legacy.exists() and by_project is None:
+            migrated = registry.migrate_legacy_project(
+                project.project_id,
+                legacy,
+                self.projects_dir / f"{project.project_id}.terms",
+                source_path=source,
+            )
+            if context is not None and context.book_id != migrated.book_id:
+                raise BookRegistryError("项目身份与旧规则迁移目标冲突")
+            context = migrated
+        if context is None:
+            context = registry.resolve_or_create(
+                "epub" if project.file_type == "epub" else "txt",
+                source_path=source,
+                mapping_dir=Path(project.mapping_dir) if project.mapping_dir else None,
+                project_id=project.project_id,
+            )
+        registry.associate_project(project.project_id, context.book_id)
+        project.book_id = context.book_id
 
     def _quarantine_corrupt_project(self, path: Path) -> Path | None:
         """Move an unreadable project aside before any caller can recreate it."""
@@ -184,6 +278,20 @@ class ProjectRepository:
         except OSError as exc:
             logger.error("隔离损坏项目文件 %s 失败: %s", path, exc)
             return None
+
+    def _resolve_book_id(self, source_path: str) -> str:
+        """按源路径别名解析稳定书籍 ID；登记不可用时保持为空，不猜。"""
+        if not source_path:
+            return ""
+        find = getattr(self._book_registry, "find_by_source", None)
+        if not callable(find):
+            return ""
+        try:
+            context = find(Path(source_path))
+        except Exception as exc:  # noqa: BLE001 - 登记损坏时阻止自动关联
+            logger.warning("解析书籍引用失败: %s", exc)
+            return ""
+        return str(getattr(context, "book_id", "")) if context is not None else ""
 
     def find_by_source_path(self, source_path: str) -> TranslationProject | None:
         """P1-UX-2：按源文件路径查找最近的项目（用于指纹变化检测）。
@@ -216,11 +324,38 @@ class ProjectRepository:
         """
         with self._transaction_lock:
             path = self._project_file(project.project_id)
+            if path.exists():
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and raw.get("schema_version", 2) > PROJECT_SCHEMA_VERSION:
+                    raise UnsupportedProjectVersion("项目由更新版本创建，不能覆盖保存。")
+            self._bind_book(project)
+            from ..application.book_registry import BookRegistry
+            from ..application.format_receipts import (
+                FormatPublicationError,
+                prepare_publication,
+                read_publication,
+                record_publication,
+                resume_publication,
+                validate_publication,
+            )
+
+            registry = self._book_registry
+            context = registry.book(project.book_id) if isinstance(registry, BookRegistry) else None
+            if context is not None:
+                resume_publication(context.directory)
+                if path.exists():
+                    validate_publication(
+                        context.directory, path, json.loads(path.read_text(encoding="utf-8"))
+                    )
+                elif read_publication(context.directory, artifact=path.name):
+                    raise FormatPublicationError("已发布的项目文件缺失，请恢复新版备份。")
             previous_saved_at = project.last_saved_at
             backup_path = self._stage_existing_file(path, "save-backup")
             try:
                 project.last_saved_at = _now_iso()
                 project.mark_saved()
+                if context is not None:
+                    prepare_publication(context.directory, path, project.to_dict())
                 write_json_atomic(path, project.to_dict())
                 self._touch_recent(project)
             except Exception:
@@ -230,6 +365,8 @@ class ProjectRepository:
                 raise
             else:
                 self._discard_staged_file(backup_path)
+            if context is not None:
+                record_publication(context.directory, "", path, PROJECT_SCHEMA_VERSION)
 
     # ── 检查点（UXF-001：覆盖前创建检查点，允许撤销） ──
 

@@ -16,6 +16,9 @@ from src.domain.glossary import GlossaryRule
 from src.domain.project import TranslationProject
 from src.domain.term_candidate import CandidateDocument, TermCandidate, TermOccurrence
 from tests.test_candidate_scan_cancellation import window as scan_window
+from tests.test_entity_glossary_review_fixes_round2 import (
+    _close_candidate_runtime_handles as _close_candidate_runtime_handles,
+)
 from tests.test_entity_glossary_review_fixes_round2 import book_document, confirm_window
 
 
@@ -141,7 +144,15 @@ def test_batch_history_does_not_retranslate_weather(tmp_path, removed):
         ["Alice arrived.", "The weather is fine."],
         ["NewAlice arrived.", "The weather is fine."],
     )
-    activity = BookActivity(tmp_path / "book_glossary.json", project.original_lines)
+    captured: list[dict] = []
+
+    class _Sink:
+        def submit_usage(self, _fingerprint: str, rows: list[dict]) -> None:
+            captured.extend(rows)
+
+    activity = BookActivity(
+        tmp_path / "book_glossary.json", project.original_lines, usage_sink=_Sink()
+    )
     activity.submit(dict(enumerate(project.translated_lines)), "en", encode_rules((old,)), "run:1")
     activity.flush()
     rules = () if removed else (new,)
@@ -149,7 +160,7 @@ def test_batch_history_does_not_retranslate_weather(tmp_path, removed):
         project,
         rules,
         target_language="en",
-        usage_rows=activity.usage.load(activity.fingerprint),
+        usage_rows=captured,
         current_execution_rules=rules,
     )
     assert report.affected_indices == (0,)

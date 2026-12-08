@@ -12,7 +12,7 @@ import uuid
 from collections import deque
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Callable, List, Tuple
+from typing import Any, Callable, List, Tuple, cast
 
 from ..application.error_handling import (
     ActionableError,
@@ -89,6 +89,15 @@ class TranslationController:
     TEXT_TRANSLATION_STARTUP_PERFORMANCE_REPAIR_PLAN.md §6。
     """
 
+    #: 可选注入：真实提交的消费描述符 sink（由主窗口提供）。
+    usage_sink: object | None = None
+    #: 可选注入：返回当前稳定书籍上下文（BookContext）。
+    get_book_context: Callable[[], object] | None = None
+    _term_run_start_callback: Callable[[str, str, str], bool] | None = None
+    _term_run_finished_callback: (
+        Callable[[str, BatchTranslationResult | None, str], None] | None
+    ) = None
+
     def __init__(
         self,
         root: tk.Tk,
@@ -113,6 +122,7 @@ class TranslationController:
         get_target_path: Callable[[], "Path | None"] | None = None,
         update_target_path: Callable[[Path], None] | None = None,
         on_save_success: Callable[[], None] | None = None,
+        save_document: Callable[[Path, bool], bool] | None = None,
         preflight_callback: Callable[[str], bool] | None = None,
         on_run_terminal: Callable[[BatchTranslationResult, str], None] | None = None,
         start_btn=None,
@@ -125,6 +135,9 @@ class TranslationController:
         get_session_id: Callable[[], str | None] | None = None,
         get_chapter_ids: Callable[[], tuple[str, ...]] | None = None,
     ):
+        from ..application.feature_availability import get_default_feature_availability
+
+        self.feature_availability = get_default_feature_availability()
         self.root = root
         self.config_manager = config_manager
         self.translator = translator
@@ -160,6 +173,7 @@ class TranslationController:
         self._get_target_path = get_target_path or (lambda: None)
         self._update_target_path = update_target_path or (lambda _path: None)
         self._on_save_success = on_save_success or (lambda: None)
+        self._save_document = save_document
         self._preflight_callback = preflight_callback
         self._on_run_terminal = on_run_terminal or (lambda _result, _mode: None)
         self._on_retranslated = on_retranslated or (lambda _indices: None)
@@ -205,6 +219,10 @@ class TranslationController:
         # 当前翻译模式："full" | "retranslate" | "selected" | "missing" | None
         self._current_mode: str | None = None
         # 工作线程暂存的终结结果，主线程通过 run_id 取回。
+        self._term_commit_callback: Callable[[str, tuple[int, ...], int], None] | None = None
+        self._term_prepare_write_callback: (
+            Callable[[str, dict[int, str]], Callable[[], None] | None] | None
+        ) = None
         self._pending_results: dict[str, BatchTranslationResult] = {}
         self._pending_errors: dict[str, str] = {}
         self._results_lock = threading.Lock()
@@ -333,7 +351,14 @@ class TranslationController:
         self.schedule_save(delay_ms=0)
         return True
 
-    def _new_run_id(self, mode: str) -> str:
+    @property
+    def is_cancelling(self) -> bool:
+        return bool(
+            getattr(self, "is_translating", False)
+            and getattr(self, "_discard_progress_for_run", None) is not None
+        )
+
+    def _new_run_id(self, mode: str, *, target_language: str | None = None) -> str:
         """生成新 run_id，丢弃旧任务的事件。
 
         在主线程开始新翻译时调用。旧任务的迟到事件会被事件泵的
@@ -350,7 +375,8 @@ class TranslationController:
         self._activity_chapters = getattr(self, "_get_chapter_ids", lambda: ())()
         self._write_rows = (
             tuple(
-                (document.row(i), document.row(i).edit_revision) for i in range(document.row_count)
+                (document.row(i), document.row(i).edit_revision, document.row(i).metadata_revision)
+                for i in range(document.row_count)
             )
             if document is not None
             else ()
@@ -364,28 +390,79 @@ class TranslationController:
         raw_config = getter() if callable(getter) else {}
         config = raw_config if isinstance(raw_config, dict) else {}
         self._result_target_language = normalize_target_language(
-            str(config.get("target_language", "")) if isinstance(config, dict) else ""
+            target_language
+            if target_language is not None
+            else str(config.get("target_language", ""))
+        )
+        self._run_target_language_override = (
+            self._result_target_language if target_language is not None else None
         )
         self._write_glossary_runtime = None
         self._write_glossary_digest = ""
-        if (
-            mode in ("retranslate", "term_recheck")
-            and config_manager is not None
-            and config.get("glossary_injection_enabled", True)
+        self._committed_metadata_versions = {}
+        self._discard_progress_for_run = None
+        context_getter = getattr(self, "get_book_context", None)
+        context = context_getter() if callable(context_getter) else None
+        self._run_book_id = str(getattr(context, "book_id", ""))
+        store_getter = getattr(context, "glossary_store", None)
+        book = cast(Any, store_getter()).load() if callable(store_getter) else None
+        self._run_manual_term_patches = bool(book and book.consistency.allow_manual_term_patches)
+        self._run_term_consistency_enabled = self._term_consistency_enabled()
+        self._run_glossary_runtime = None
+        if config_manager is not None and (
+            self._run_term_consistency_enabled or config.get("glossary_injection_enabled", True)
         ):
-            from ..application.glossary_runtime import GlossaryRuntime, runtime_for_mapping_dir
-
-            mapping_getter = getattr(self, "get_mapping_dir", None)
-            raw_mapping = mapping_getter() if callable(mapping_getter) else None
-            mapping_dir = str(raw_mapping) if raw_mapping else None
-            runtime = runtime_for_mapping_dir(config_manager, mapping_dir) or GlossaryRuntime(
-                config_manager
-            )
-            self._write_glossary_runtime = runtime
-            self._write_glossary_digest = runtime.snapshot(
-                self._result_target_language
-            ).execution_digest()
+            runtime = self._create_glossary_runtime()
+            self._run_glossary_runtime = runtime
+            if mode in ("retranslate", "term_recheck"):
+                self._write_glossary_runtime = runtime
+                snapshot = runtime.snapshot(self._result_target_language)
+                self._write_glossary_digest = snapshot.execution_digest()
+                self._write_initial_rules = snapshot.rules
         return run_id
+
+    def _check_term_protocol(self) -> bool:
+        """Check the actual request adapter before reserving or sending paid work."""
+        if not self._term_consistency_enabled():
+            return True
+        from ..application.translation_protocol_capabilities import capabilities_from_api
+
+        try:
+            getter = getattr(self.translator, "get", None)
+            engine = getter() if callable(getter) else self.translator
+            capabilities = capabilities_from_api(
+                getattr(engine, "api", None), self.config_manager.get_api_config()
+            )
+            if not capabilities.known or not capabilities.allows_glossary:
+                raise ValueError(
+                    "当前请求格式不支持术语注入，请选择受支持的聊天协议或关闭本书模式。"
+                )
+        except Exception as exc:
+            self.status_updater(f"术语一致性预检未通过：{exc}")
+            return False
+        return True
+
+    def _begin_run(self, mode: str, *, target_language: str | None = None) -> str | None:
+        """All text entry points share admission, book registration and write ownership."""
+        try:
+            if not self._check_term_protocol():
+                raise ValueError("当前请求格式不能执行术语一致性翻译")
+            run_id = (
+                self._new_run_id(mode)
+                if target_language is None
+                else self._new_run_id(mode, target_language=target_language)
+            )
+            callback = getattr(self, "_term_run_start_callback", None)
+            if callable(callback) and not callback(run_id, mode, self._result_target_language):
+                raise ValueError("书籍运行准备未完成，请检查写占用或术语状态")
+            return run_id
+        except Exception as exc:
+            self.is_translating = False
+            self._set_control_states(tk.NORMAL, tk.NORMAL, tk.DISABLED)
+            self._current_run_id = None
+            self._current_mode = None
+            self.status_updater(f"翻译未启动：{exc}")
+            return None
 
     def start_translation(self, *, context_policy: TranslationContextPolicy | None = None):
         """开始翻译（完全重构：分批翻译机制）
@@ -434,7 +511,9 @@ class TranslationController:
 
         # P0-4：在主线程生成 run_id 并通过参数传入工作线程，
         # 避免工作线程在回调时读取可变的 self._current_run_id。
-        run_id = self._new_run_id("full")
+        run_id = self._begin_run("full")
+        if run_id is None:
+            return
         mode_label = "超长上下文翻译" if action == "long_context" else "翻译"
         self._start_liveness_ticker(f"正在{mode_label}...")
 
@@ -539,7 +618,9 @@ class TranslationController:
         self._continue_start_line = 0
         self._continue_missing_indices = source_indices
 
-        run_id = self._new_run_id("retranslate")
+        run_id = self._begin_run("retranslate")
+        if run_id is None:
+            return
         self._start_liveness_ticker(f"正在重新翻译全部 {len(source_indices)} 行...")
         source_content = "\n".join(source_lines[index] for index in source_indices)
         translation_thread = threading.Thread(
@@ -548,7 +629,9 @@ class TranslationController:
         translation_thread.daemon = True
         translation_thread.start()
 
-    def retranslate_indices(self, indices, run_label: str = "term_recheck") -> bool:
+    def retranslate_indices(
+        self, indices, run_label: str = "term_recheck", *, target_language: str | None = None
+    ) -> bool:
         """实体术语方案 §10：只重译给定行，不触碰其他任何内容。
 
         启动时冻结逐行身份与编辑版本；提交时再次核对，拒绝过期结果。
@@ -572,7 +655,13 @@ class TranslationController:
         self._continue_start_line = 0
         self._continue_missing_indices = list(valid)
 
-        run_id = self._new_run_id(run_label)
+        run_id = (
+            self._begin_run(run_label)
+            if target_language is None
+            else self._begin_run(run_label, target_language=target_language)
+        )
+        if run_id is None:
+            return False
         self._start_liveness_ticker(f"正在重译 {len(valid)} 行…")
         source_content = "\n".join(source_lines[index] for index in valid)
         self._run_context_policies[run_id] = None
@@ -635,7 +724,9 @@ class TranslationController:
         self._continue_start_line = 0
 
         # P0-4：在主线程生成 run_id 并通过参数传入工作线程
-        run_id = self._new_run_id("full")
+        run_id = self._begin_run("full")
+        if run_id is None:
+            return
         self._start_liveness_ticker("正在继续翻译...")
 
         # 在新线程中执行翻译，只翻译缺失行
@@ -655,7 +746,8 @@ class TranslationController:
         4. 确保实时保存机制正确更新txt译文文件和EPUB映射文件
         """
         if self.is_translating:
-            # 立即停止翻译并取消API请求
+            # Keep terminal delivery for cleanup, but never accept later preview/results.
+            self._discard_progress_for_run = self._current_run_id
             self.translator.stop()
 
             # ✅ 修复3：不删除未翻译的行，只清空未翻译部分的译文
@@ -758,7 +850,9 @@ class TranslationController:
         combined_source = "\n".join(source_texts)
 
         # P0-4：在主线程生成 run_id 并通过参数传入工作线程
-        run_id = self._new_run_id("selected")
+        run_id = self._begin_run("selected")
+        if run_id is None:
+            return
         self._start_liveness_ticker("正在翻译选中行...")
 
         # 在新线程中执行翻译
@@ -768,34 +862,95 @@ class TranslationController:
         translation_thread.daemon = True
         translation_thread.start()
 
-    def _prepare_glossary_runtime(self) -> None:
-        """实体术语方案 §8：翻译开始前把本书规则运行时挂到引擎。
+    def _create_glossary_runtime(self):
+        """Use the same book/global merge for injection and result validation."""
+        from ..application.glossary_runtime import GlossaryRuntime, runtime_for_mapping_dir
 
-        通过 ``translator.get()`` 直接设置引擎属性——LazyService 的
-        ``__getattr__`` 只转发读取，实例上的赋值不会到达被包装的引擎。
-        """
+        sources = getattr(self, "_activity_sources", ())
+        chapters = getattr(self, "_activity_chapters", ())
+        sink = getattr(self, "usage_sink", None)
+        getter = getattr(self, "get_book_context", None)
+        context = getter() if callable(getter) else None
+        store_getter = getattr(context, "glossary_store", None)
+        if callable(store_getter):
+            return GlossaryRuntime(
+                self.config_manager,
+                store_getter(),
+                source_lines=sources,
+                chapter_ids=chapters,
+                usage_sink=sink,
+            )
         getter = getattr(self, "get_mapping_dir", None)
-        mapping_dir = str(getter()) if callable(getter) and getter() is not None else None
-        runtime = None
-        if mapping_dir:
-            from ..application.glossary_runtime import runtime_for_mapping_dir
+        raw_mapping = getter() if callable(getter) else None
+        mapping = str(raw_mapping) if raw_mapping else None
+        return runtime_for_mapping_dir(
+            self.config_manager,
+            mapping,
+            source_lines=sources,
+            chapter_ids=chapters,
+            usage_sink=sink,
+        ) or GlossaryRuntime(
+            self.config_manager,
+            source_lines=sources,
+            chapter_ids=chapters,
+            usage_sink=sink,
+        )
 
-            try:
-                runtime = runtime_for_mapping_dir(
-                    self.config_manager,
-                    mapping_dir,
-                    source_lines=getattr(self, "_activity_sources", ()),
-                    chapter_ids=getattr(self, "_activity_chapters", ()),
-                )
-            except Exception as exc:  # noqa: BLE001 - 术语运行时失败不阻断翻译
-                logger.warning("构建本书术语运行时失败，本次运行使用全局词表: %s", exc)
+    def _prepare_glossary_runtime(self, run_id: str | None = None) -> None:
+        # Direct controller adapters can delegate configuration entirely to their engine.
+        if getattr(self, "config_manager", None) is None:
+            return
+        runtime = getattr(self, "_run_glossary_runtime", None)
+        if runtime is None:
+            runtime = self._create_glossary_runtime()
+        getter = getattr(self.translator, "get", None)
+        engine = cast(Any, getter() if callable(getter) else self.translator)
+        if engine is not None and hasattr(engine, "glossary_runtime"):
+            engine.glossary_runtime = runtime
+            engine.consumption_run_id = (
+                run_id if run_id is not None else getattr(self, "_current_run_id", "") or ""
+            )
+            document = getattr(self, "_write_document", None)
+            engine.dispatch_revision_provider = (
+                (lambda: document.version) if document is not None else (lambda: 0)
+            )
+            engine.term_book_id = getattr(self, "_run_book_id", "")
+            engine.normal_translation = getattr(self, "_current_mode", "") in (
+                "full",
+                "selected",
+                "missing",
+                "continue",
+            )
+            engine.term_allow_manual_patches = getattr(self, "_run_manual_term_patches", False)
+            engine.target_language_override = getattr(self, "_run_target_language_override", None)
+            engine.force_glossary_injection = getattr(
+                self, "_run_term_consistency_enabled", self._term_consistency_enabled()
+            )
+        self._active_glossary_runtime = runtime
+
+    def _term_consistency_enabled(self) -> bool:
+        """读取本书一致性的唯一权威状态；不可读时不强制开启注入。"""
+        from ..application.feature_availability import get_default_feature_availability
+
+        availability = getattr(self, "feature_availability", get_default_feature_availability())
+        if not availability.allows_translation_repair:
+            return False
+        getter = getattr(self, "get_book_context", None)
+        context = getter() if callable(getter) else None
+        store_getter = getattr(context, "glossary_store", None) if context else None
+        if not callable(store_getter):
+            return False
         try:
-            engine = self.translator.get()
-            if engine is not None and hasattr(engine, "glossary_runtime"):
-                engine.glossary_runtime = runtime
-            self._active_glossary_runtime = runtime
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("同步本书术语运行时失败: %s", exc)
+            store = store_getter()
+            load = getattr(store, "load", None)
+            if not callable(load):
+                return False
+            document = load()
+        except Exception as exc:  # noqa: BLE001 - 状态不可读不开启增强注入
+            logger.warning("读取本书术语一致性状态失败: %s", exc)
+            return False
+        consistency = getattr(document, "consistency", None)
+        return bool(getattr(consistency, "enabled", False))
 
     def _translate_worker(self, content, run_id):
         """全文翻译工作线程。
@@ -810,7 +965,7 @@ class TranslationController:
         在途运行。
         """
         try:
-            self._prepare_glossary_runtime()
+            self._prepare_glossary_runtime(run_id)
             context_policy = self._take_run_context_policy(run_id)
             # The follow-up missing check must inherit *this* run's policy.
             # Retranslate/continue runs carry no policy, which resets any stale
@@ -838,7 +993,7 @@ class TranslationController:
     def _translate_selected_worker(self, content, run_id):
         """选中行翻译工作线程。只调用 ``mailbox.publish()``。"""
         try:
-            self._prepare_glossary_runtime()
+            self._prepare_glossary_runtime(run_id)
             self.translator.translate_fast_mode(
                 content,
                 lambda progress, data: self._publish_progress_event(progress, data, run_id),
@@ -902,6 +1057,8 @@ class TranslationController:
             display_batch_start=batch_data.get("display_batch_start"),
             message=batch_data.get("thinking_notice") or batch_data.get("message"),
             glossary_rules_json=str(batch_data.get("glossary_rules_json", "")),
+            glossary_rule_objects=tuple(batch_data.get("glossary_rule_objects", ())),
+            batch_identity=batch_data.get("batch_identity"),
         )
         self._mailbox.publish(event)
 
@@ -1081,6 +1238,12 @@ class TranslationController:
         # 丢弃旧任务的迟到事件
         if event.run_id != self._current_run_id:
             return
+        if event.run_id == getattr(self, "_discard_progress_for_run", None) and event.kind in (
+            TranslationEventKind.STREAM,
+            TranslationEventKind.BATCH_COMPLETED,
+            TranslationEventKind.NOTICE,
+        ):
+            return
 
         # Non-blocking diagnostic notice (e.g. thinking mode may be slow).
         # It never pauses the run and never asks for confirmation.  Only
@@ -1126,7 +1289,10 @@ class TranslationController:
 
         无 document 时所有更新都视为可渲染，保留旧行为。
         """
-        if not updates:
+        if not updates or (
+            getattr(self, "_discard_progress_for_run", None) is not None
+            and self._discard_progress_for_run == getattr(self, "_current_run_id", None)
+        ):
             return {}
         accepted: dict[int, str] = {}
         committed_updates: dict[int, str] = {}
@@ -1139,21 +1305,27 @@ class TranslationController:
                 and self._write_session_id == session_getter()
             )
             runtime = getattr(self, "_write_glossary_runtime", None)
-            rules_match = True
+            current_rules = None
+            consumed_rules = None
             if runtime is not None:
-                snapshot = runtime.snapshot(self._result_target_language)
-                payload = getattr(self, "_committing_rules_json", "")
-                if payload:
-                    from ..application.glossary_activity import decode_rules, encode_rules
+                try:
+                    current_rules = runtime.snapshot(self._result_target_language).rules
+                    if getattr(runtime, "book_corrupt_error", ""):
+                        raise ValueError(runtime.book_corrupt_error)
+                    payload = getattr(self, "_committing_rules_json", "")
+                    objects = getattr(self, "_committing_rule_objects", ())
+                    if objects:
+                        consumed_rules = tuple(objects)
+                    elif payload:
+                        from ..application.glossary_activity import decode_rules
 
-                    current = {r.source: r for r in snapshot.rules}
-                    rules_match = all(
-                        r.source in current
-                        and encode_rules((r,)) == encode_rules((current[r.source],))
-                        for r in decode_rules(payload)
-                    )
-                else:
-                    rules_match = snapshot.execution_digest() == self._write_glossary_digest
+                        consumed_rules = decode_rules(payload)
+                    elif not getattr(self, "_run_term_consistency_enabled", False):
+                        # Legacy direct callbacks carry no batch payload; use the frozen start.
+                        consumed_rules = getattr(self, "_write_initial_rules", None)
+                except Exception:
+                    current_rules = None
+            eligible_updates: dict[int, str] = {}
             for row_index, value in updates.items():
                 if not 0 <= row_index < self._document.row_count:
                     continue
@@ -1162,7 +1334,22 @@ class TranslationController:
                     row_index < len(guard)
                     and guard[row_index][0] is row
                     and guard[row_index][1] == row.edit_revision
+                    and (
+                        len(guard[row_index]) < 3
+                        or guard[row_index][2] == row.metadata_revision
+                        or getattr(self, "_committed_metadata_versions", {}).get(row_index)
+                        == (row.row_id, row.edit_revision, row.metadata_revision)
+                    )
                 )
+                rules_match = True
+                if runtime is not None:
+                    from ..application.term_run_guard import changed_rule_keys
+
+                    rules_match = (
+                        current_rules is not None
+                        and consumed_rules is not None
+                        and not changed_rule_keys(row.source, consumed_rules, current_rules)
+                    )
                 if (
                     not session_matches
                     or not rules_match
@@ -1181,27 +1368,100 @@ class TranslationController:
                     retranslated_indices.add(row_index)
                 if row.manually_edited:
                     continue
-                changed = self._document.update_target(
+                eligible_updates[row_index] = value
+            term_recheck = getattr(self, "_current_mode", None) == "term_recheck"
+            prepared = None
+            if term_recheck and eligible_updates:
+                prepare = getattr(self, "_term_prepare_write_callback", None)
+                if prepare is None:
+                    callback = getattr(self, "_term_commit_callback", None)
+                    prepare = getattr(
+                        getattr(callback, "__self__", None),
+                        "_prepare_term_translation_writes",
+                        None,
+                    )
+                if prepare is not None:
+                    try:
+                        prepared = prepare(getattr(self, "_current_run_id", ""), eligible_updates)
+                    except Exception as exc:
+                        self.status_updater(f"术语补修日志准备失败，正文未改写，待办保留：{exc}")
+                        return {}
+            for row_index, value in eligible_updates.items():
+                row = self._document.row(row_index)
+                writer = (
+                    self._document.update_term_translation
+                    if term_recheck
+                    else self._document.update_target
+                )
+                changed = writer(
                     row_index,
                     value,
                     target_language=getattr(self, "_result_target_language", ""),
                 )
                 committed_updates[row_index] = value
+                receipts = getattr(self, "_committed_metadata_versions", {})
+                receipts[row_index] = (row.row_id, row.edit_revision, row.metadata_revision)
+                self._committed_metadata_versions = receipts
                 if changed:
                     accepted[row_index] = value
+            if prepared is not None:
+                prepared()
         else:
             accepted = dict(updates)
             if getattr(self, "_current_mode", None) == "retranslate":
                 retranslated_indices.update(updates)
         if retranslated_indices:
             self._on_retranslated(retranslated_indices)
+        committed_callback = getattr(self, "_term_commit_callback", None)
+        if committed_updates and committed_callback is not None and self._document is not None:
+            committed_callback(
+                getattr(self, "_current_run_id", ""),
+                tuple(committed_updates),
+                self._document.version,
+            )
         activity_runtime = getattr(self, "_active_glossary_runtime", None)
         if committed_updates and activity_runtime is not None:
+            import hashlib
+
+            extra = (
+                {"rule_objects": getattr(self, "_committing_rule_objects", ())}
+                if getattr(self, "_committing_rule_objects", ())
+                else {}
+            )
+            identity = getattr(self, "_committing_batch_identity", None)
+            identity_fields = (
+                {
+                    "run_id": identity.run_id,
+                    "dispatch_seq": identity.dispatch_seq,
+                    "dispatch_revision": identity.dispatch_revision,
+                    "protocol_id": identity.protocol_id,
+                    "execution_digest": identity.execution_digest,
+                    "book_revision": identity.book_revision,
+                    "normal_translation": identity.normal_translation,
+                }
+                if identity is not None
+                else {}
+            )
+            if self._document is not None:
+                extra["bindings"] = {
+                    index: {
+                        "source_sha": hashlib.sha256(
+                            self._document.row(index).source.encode()
+                        ).hexdigest(),
+                        "target_sha": hashlib.sha256(value.encode()).hexdigest(),
+                        "metadata_revision": self._document.row(index).metadata_revision,
+                        "edit_revision": self._document.row(index).edit_revision,
+                        "row_id": self._document.row(index).row_id,
+                        **identity_fields,
+                    }
+                    for index, value in committed_updates.items()
+                }
             activity_runtime.record_committed(
                 committed_updates,
                 getattr(self, "_result_target_language", ""),
                 getattr(self, "_committing_rules_json", ""),
                 f"{getattr(self, '_current_run_id', '')}:{getattr(self, '_committing_batch_start', 0)}",
+                **extra,
             )
         return accepted
 
@@ -1242,12 +1502,16 @@ class TranslationController:
             "display_batch_start": event.display_batch_start,
             "completed_lines": event.completed_lines,
         }
+        self._committing_rule_objects = event.glossary_rule_objects
         self._committing_rules_json = event.glossary_rules_json
         self._committing_batch_start = event.batch_start
+        self._committing_batch_identity = event.batch_identity
         try:
             self._route_progress_render(event.overall_progress, batch_data)
         finally:
             self._committing_rules_json = ""
+            self._committing_rule_objects = ()
+            self._committing_batch_identity = None
 
     def _dispatch_batch_completed_event(self, event: TranslationProgressEvent) -> None:
         """批次完成事件：转回 ``(progress, data)`` 调用模式对应的渲染方法。"""
@@ -1257,12 +1521,16 @@ class TranslationController:
             "translated_lines": list(event.translated_lines),
             "display_batch_start": event.display_batch_start,
         }
+        self._committing_rule_objects = event.glossary_rule_objects
         self._committing_rules_json = event.glossary_rules_json
         self._committing_batch_start = event.batch_start
+        self._committing_batch_identity = event.batch_identity
         try:
             self._route_progress_render(event.overall_progress, batch_data)
         finally:
             self._committing_rules_json = ""
+            self._committing_rule_objects = ()
+            self._committing_batch_identity = None
 
     def _route_progress_render(self, progress: float, batch_data: dict) -> None:
         """根据当前模式路由到对应的渲染方法。"""
@@ -1284,6 +1552,8 @@ class TranslationController:
         is_cancelled: bool = False,
     ) -> None:
         """终结事件：取回结果并调用模式对应的处理方法。"""
+        result = None
+        mode = self._current_mode
         try:
             result = self._take_pending_result(event.run_id)
             if result is None:
@@ -1312,6 +1582,9 @@ class TranslationController:
                 self._retire_run(event.run_id)
                 self._current_run_id = None
                 self._current_mode = None
+            callback = getattr(self, "_term_run_finished_callback", None)
+            if callable(callback):
+                callback(event.run_id, result, mode or "full")
 
     def _can_start_translation(self) -> bool:
         """Reject duplicate commands while a run is active or cancelling."""
@@ -1781,7 +2054,9 @@ class TranslationController:
 
         # PERF：在主线程生成 run_id 并丢弃旧任务事件。
         # P0-3：捕获 run_id 并传入工作线程，避免回调签名不匹配而崩溃。
-        run_id = self._new_run_id("missing")
+        run_id = self._begin_run("missing")
+        if run_id is None:
+            return
         self._start_liveness_ticker(
             f"正在补译未完成行（连续无进展 {self._missing_check_rounds}/{MAX_MISSING_CHECK_ROUNDS} 次）"
         )
@@ -1803,6 +2078,7 @@ class TranslationController:
         与全文、选中行 worker 保持同一模式，避免签名再次漂移。
         """
         try:
+            self._prepare_glossary_runtime(run_id)
             policy = getattr(self, "_missing_context_policy", None)
 
             def progress(value, data):
@@ -2018,6 +2294,9 @@ class TranslationController:
                     return False  # 用户取消
                 used_save_as = True
 
+            save_document = getattr(self, "_save_document", None)
+            if save_document is not None:
+                return save_document(Path(file_path), True)
             self._backup_existing_output(Path(file_path))
             # BUG-006：write_file 现在使用原子写入，失败时抛出异常
             self.file_handler.write_file(file_path, translated_content)
@@ -2087,6 +2366,9 @@ class TranslationController:
             else:
                 output_path = Path(current_target)
 
+            save_document = getattr(self, "_save_document", None)
+            if save_document is not None:
+                return save_document(output_path, False)
             mapping_dir = self.get_mapping_dir()
 
             def save_mapping() -> None:

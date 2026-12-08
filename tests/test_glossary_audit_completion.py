@@ -98,11 +98,18 @@ def test_same_value_human_edit_still_invalidates_write():
 
 def test_controller_commit_accumulates_candidates_without_opening_glossary(tmp_path):
     c = controller("full")
+    captured: list[dict] = []
+
+    class _Sink:
+        def submit_usage(self, _fingerprint: str, rows: list[dict]) -> None:
+            captured.extend(rows)
+
     runtime = runtime_for_mapping_dir(
         c.config_manager,
         tmp_path,
         source_lines=c._document.source_lines(),
         chapter_ids=("one", "two"),
+        usage_sink=_Sink(),
     )
     c._active_glossary_runtime = runtime
     c._committing_rules_json = encode_rules((RULE,))
@@ -114,9 +121,8 @@ def test_controller_commit_accumulates_candidates_without_opening_glossary(tmp_p
     assert candidate.suggested_target == "艾丽斯"
     assert candidate.chapter_counts == {"one": 1, "two": 1}
     assert {r.line_index for r in store.read_occurrences() if r.origin == "translated"} == {0, 1}
-    rows = runtime._activity.usage.load(runtime._activity.fingerprint)
-    assert len(rows) == 2
-    assert decode_rules(rows[0]["rules"]) == (RULE,)
+    assert len(captured) == 2
+    assert decode_rules(captured[0]["rules"]) == (RULE,)
 
 
 def test_rejected_result_does_not_contribute_evidence(tmp_path):
@@ -134,6 +140,9 @@ def test_rejected_result_does_not_contribute_evidence(tmp_path):
 def test_successful_equal_value_is_recorded_without_dirty_change(tmp_path):
     c = controller("full")
     c._document.update_target(0, "same", target_language="zh")
+    # This is the value at dispatch, not an external metadata edit during the request.
+    c._current_run_id = None
+    c._new_run_id("full")
     runtime = runtime_for_mapping_dir(
         c.config_manager, tmp_path, source_lines=c._document.source_lines()
     )
@@ -215,6 +224,20 @@ def test_disable_injection_excludes_both_static_and_dynamic_rules(dynamic):
         "艾丽斯" not in (prompt or "") and "STATIC" not in (prompt or "")
         for prompt in api.system_prompts
     )
+
+
+def test_term_consistency_mode_overrides_disabled_global_injection():
+    """§5.2：勾选术语一致性时，任务级覆盖不能被全局关闭开关抵消。"""
+    engine, api = make_engine((RULE,))
+    engine.config_manager._app_config["glossary_injection_enabled"] = False
+    engine.glossary_runtime = GlossaryRuntime(engine.config_manager)
+    engine.force_glossary_injection = True
+    context = engine.build_run_context()
+    assert context.glossary_runtime is not None
+    completed = []
+    engine.translate_fast_mode("Alice arrived.", lambda *_: None, completed.append)
+    assert completed[0].is_success
+    assert any("艾丽斯" in (prompt or "") for prompt in api.system_prompts)
 
 
 def test_engine_events_carry_actual_dispatched_rule_payload():
@@ -410,7 +433,8 @@ def test_stale_ui_delta_preserves_new_background_evidence(tmp_path):
     )
     store.save(latest)
     result = store.update_latest(stale, lambda doc: doc.with_candidate_statuses({"c": "ignored"}))
-    assert result.candidates[0].suggested_target == "艾丽斯"
+    assert result.candidates[0].legacy_unscoped_suggestion == "艾丽斯"
+    assert result.candidates[0].state_for("").draft_target == "艾丽斯"
     assert result.candidates[0].frequency == 7
     assert result.candidates[0].status == "ignored"
     assert len(result.candidates) == 2

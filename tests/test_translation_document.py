@@ -30,6 +30,23 @@ def test_replace_aligns_source_and_target():
     assert doc.version == 1
 
 
+def test_clearing_target_clears_language_metadata():
+    """§4.4：清空译文则清语言，空译文不能继续声称属于某个语言。"""
+    doc = TranslationDocument()
+    doc.replace(["Alice"], ["艾丽斯"])
+    assert doc.update_target(0, "艾丽斯", target_language="zh-hans") is True
+    row = doc.row(0)
+    assert row.target_language == "zh-hans"
+    revision = row.metadata_revision
+
+    assert doc.update_target(0, "", manually_edited=True) is True
+    row = doc.row(0)
+    assert row.target == ""
+    assert row.target_language == ""
+    assert row.language_source == ""
+    assert row.metadata_revision == revision + 1
+
+
 def test_replace_with_empty_targets():
     """只有原文时，译文全部为空。"""
     doc = TranslationDocument()

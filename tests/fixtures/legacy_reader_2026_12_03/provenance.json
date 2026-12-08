@@ -1,0 +1,21 @@
+{
+  "commit": "cb75be605b6aa136b379f41dd0e12e2743730714",
+  "source": "git object database; unmodified bytes",
+  "sha256": {
+    "src/domain/book_glossary.py": "15845111c6fd2fd4e1f469968fbbe3ae4efd6fd155cc557eb347d194130d48f7",
+    "src/domain/glossary.py": "e98fab285e0958ce1f147c710a3178158b3fcba3199b9ee26314415f9f99cd81",
+    "src/domain/project.py": "eabf56bb03915133b67c4962d80d152fc7aaa3024771ed66fb990c23bfbd02da",
+    "src/domain/translation.py": "105f9f7d8e009cceae71675d10d8d95311455eb7cc02ae0fc048eccce4d411aa",
+    "src/domain/translation_policy.py": "fa7940f5be22822727836e8dfdf56a301822f986088b57aca3a8cbcaa60c8d50",
+    "src/domain/term_candidate.py": "0225849c455aa947fd46e6cf490beda7f6688db67cf659779801138ce92917ad",
+    "src/application/book_glossary_store.py": "8d041e449831ef0def639d8b81405dc6fc4a1269b60a5b0966f74ec499868d22",
+    "src/application/candidate_store.py": "f6399518c94b389b7f968dd0f2a4facc8017123ac89a6c68c89c623dcdd6600c",
+    "src/infrastructure/atomic_file.py": "17398d4a739ac88d4e5425dbb31c79e03e610066e17f985f0193604f685adbcc",
+    "src/application/glossary_activity.py": "58d9173d0ab124ec716cdece51b285e10e801e384c75d9d1cac1f18f346949d5",
+    "src/application/translation_evidence.py": "ab405749e9a5b5661f222a06bb862a1684ed3cead34c9a0600f9020b01045047",
+    "src/infrastructure/project_repository.py": "82151e601204b104c5dee0008cb6f1176447d99430253133496762b8b2cf372c",
+    "src/utils/logger.py": "f547d3b258e35b7293a3a190aed7196562c243a6df16f1575b3fb1781de0e98d",
+    "src/utils/log_sanitizer.py": "334e4c652b183b837c80a9bcd81cb3ca55f1fed1d5dfc374ab35e7b5d39e9a51",
+    "src/utils/file_handler.py": "1f8ca7a784bc01f0aaee8563ebb96e5a518f922df79d68cfa490b7215c958a0a"
+  }
+}

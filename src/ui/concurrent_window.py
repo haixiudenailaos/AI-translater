@@ -232,6 +232,8 @@ class ConcurrentWindow:
         # 右键菜单
         self.ctx_menu = tk.Menu(self.win, tearoff=0)
         self.ctx_menu.add_command(label="开始/恢复", command=self._ctx_start)
+        self.ctx_menu.add_command(label="立即重试写入权限", command=self._ctx_start)
+        self.ctx_menu.add_command(label="取消等待", command=self._ctx_cancel)
         self.ctx_menu.add_command(label="暂停", command=self._ctx_pause)
         self.ctx_menu.add_command(label="取消", command=self._ctx_cancel)
         self.ctx_menu.add_separator()
@@ -387,6 +389,10 @@ class ConcurrentWindow:
         for task in snapshot.tasks:
             seen_ids.add(task.task_id)
             status_text = self.STATUS_MAP.get(task.status, task.status)
+            # S1-6：把排队等待原因显示在状态列（如“等待空闲任务槽”）。
+            wait_reason = str(getattr(task, "wait_reason", "") or "")
+            if wait_reason and task.status in ("pending", "paused"):
+                status_text = f"{status_text}：{wait_reason}"
             progress_text = f"{task.progress:.0f}%"
             in_flight_text = str(task.in_flight_batches)
             # P1-UX-3：失败行数与脱敏错误摘要

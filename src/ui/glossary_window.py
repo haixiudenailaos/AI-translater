@@ -10,15 +10,16 @@ import math
 import threading
 import tkinter as tk
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Any, cast
 
 from ..application.book_glossary_store import BookGlossaryCorruptError, BookGlossaryStore
 from ..application.candidate_ai_analysis import NEW_ENTITY_MARKER
 from ..application.candidate_scan_context import CandidateScanContext
 from ..application.candidate_store import CandidateStore
+from ..application.term_consistency import PlanRow
 from ..domain.book_glossary import (
     ENTITY_CATEGORIES,
     RULE_STATUS_CONFIRMED,
@@ -29,6 +30,7 @@ from ..domain.book_glossary import (
 )
 from ..domain.glossary import (
     GlossaryRule,
+    TargetMatchMode,
     glossary_language_notice,
     normalize_glossary_payload,
     normalize_target_language,
@@ -39,7 +41,9 @@ from ..domain.term_candidate import (
     CANDIDATE_STATUS_PENDING,
     CandidateDocument,
 )
+from ..infrastructure.book_runtime_store import BookRuntimeStore
 from ..utils.file_handler import write_json_atomic
+from .theme import COLORS
 
 _MODE_LABELS = {"自动": "auto", "连续文字": "continuous", "独立词": "word", "词形复核": "inflected"}
 _MODE_NAMES = {value: key for key, value in _MODE_LABELS.items()}
@@ -58,12 +62,22 @@ class GlossaryWindow:
     ):
         self.parent = parent
         self.config_manager = config_manager
+        from ..application.feature_availability import get_default_feature_availability
+
+        self.feature_availability = get_default_feature_availability()
         # 实体术语方案 §11：本书作用域的可选存储；None 表示仅全局词表。
         self.book_store: BookGlossaryStore | None = book_store
         # 返回 CandidateScanContext；旧三元组按语言未知处理。
         self.book_context_provider = book_context_provider
         # 返回 (prompt -> 模型文本) 可调用或 None；AI 分析默认关闭（§13）。
         self.ai_request_provider = None
+        # 本书维护动作（继承补修/恢复/导入/导出）由主窗口注入，避免第二套用例。
+        self.book_tools_provider: Callable[[str], None] | None = None
+        # 本书运行库（SQLite 单写连接）：候选采用按 §7.3 先准备快照再发布规则。
+        self.book_runtime_provider: Callable[[], object] | None = None
+        self.book_rule_rows_provider: Callable[[], Sequence[PlanRow]] | None = None
+        self.book_rules_changed: Callable[[], None] | None = None
+        self.book_write_guard: Callable[[], None] | None = None
         self._ai_analysis_thread: threading.Thread | None = None
         self._ai_cancel = threading.Event()
         self._ai_generation = 0
@@ -362,6 +376,59 @@ class GlossaryWindow:
         )
         # P1-7：关闭按钮走 _on_close，检查 dirty 后再决定是否关闭
         ttk.Button(button_frame, text="关闭", command=self._on_close).pack(side=tk.RIGHT)
+        if self.book_store is not None:
+            # S1-8/S3-4：本书恢复/导入/继承补修入口与主窗口工具菜单同一用例。
+            ttk.Button(button_frame, text="本书操作…", command=self.open_book_actions).pack(
+                side=tk.LEFT
+            )
+            self.book_status_label = ttk.Label(
+                button_frame, text=self._book_status_text(), foreground=COLORS["muted"]
+            )
+            self.book_status_label.pack(side=tk.LEFT, padx=(8, 0))
+
+    def _book_status_text(self) -> str:
+        store = self.book_store
+        if store is None:
+            return ""
+        if store.unsupported_error:
+            return "本书术语表由更新版本创建：只读；可导出旧版兼容副本。"
+        if store.corrupt_error:
+            return "本书术语表损坏：普通保存已阻止；可用“本书操作…”恢复备份或导入外部修改。"
+        return ""
+
+    def open_book_actions(self) -> None:
+        """本书维护入口：继承补修、恢复备份、外部导入、兼容导出。"""
+        menu = tk.Menu(self.window, tearoff=0)
+        menu.add_command(
+            label="按继承规则补修…", command=lambda: self._run_book_tool("inherited_repair")
+        )
+        menu.add_separator()
+        menu.add_command(
+            label="恢复新版备份…", command=lambda: self._run_book_tool("restore_backup")
+        )
+        menu.add_command(
+            label="作为外部修改导入…", command=lambda: self._run_book_tool("import_external")
+        )
+        menu.add_command(
+            label="导出旧版兼容副本…", command=lambda: self._run_book_tool("export_legacy")
+        )
+        try:
+            x = self.window.winfo_pointerx()
+            y = self.window.winfo_pointery()
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def _run_book_tool(self, action: str) -> None:
+        provider = getattr(self, "book_tools_provider", None)
+        if not callable(provider):
+            messagebox.showinfo(
+                "本书操作",
+                "请从主窗口“工具”菜单执行该操作（当前窗口未接入本书工具）。",
+                parent=self.window,
+            )
+            return
+        provider(action)
 
     # ── 本书候选页（实体术语方案 §11，迭代 2） ────────────
 
@@ -378,6 +445,13 @@ class GlossaryWindow:
             toolbar, text="取消扫描", command=self.cancel_candidate_scan, state=tk.DISABLED
         )
         self.cancel_scan_button.pack(side=tk.LEFT, padx=(5, 10))
+        self.resume_adoptions_button = ttk.Button(
+            toolbar, text="继续待完成采用", command=self.resume_pending_adoptions, state=tk.DISABLED
+        )
+        self.resume_adoptions_button.pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(
+            toolbar, text="归属旧建议语言…", command=self.assign_unscoped_candidate_suggestions
+        ).pack(side=tk.LEFT, padx=(0, 10))
         self.candidate_status_label = ttk.Label(toolbar, text="")
         self.candidate_status_label.pack(side=tk.LEFT, padx=(0, 10))
         if self.book_context_provider is None:
@@ -432,6 +506,9 @@ class GlossaryWindow:
             side=tk.LEFT, padx=(5, 10)
         )
         ttk.Button(action_frame, text="确认选中", command=self.confirm_selected_candidates).pack(
+            side=tk.LEFT, padx=(0, 5)
+        )
+        ttk.Button(action_frame, text="保存草稿", command=self.save_candidate_draft).pack(
             side=tk.LEFT, padx=(0, 5)
         )
         ttk.Button(action_frame, text="忽略选中", command=self.ignore_selected_candidates).pack(
@@ -842,13 +919,27 @@ class GlossaryWindow:
         store = self._candidate_store
         if store is not None:
             try:
-                document = store.load_preserving_human_state(document)
+                scanned = document
+                old_document = store.load()
+                if store.corrupt_error:
+                    import hashlib
+
+                    digest = hashlib.sha256(store.candidates_path.read_bytes()).hexdigest()
+                    if not messagebox.askyesno(
+                        "重建损坏候选",
+                        "候选文件已损坏。重建将保留原文件备份，并使用本次扫描结果；无法读取的人工状态不会自动恢复。是否确认重建？",
+                        parent=self.window,
+                    ):
+                        return
+                    store.rebuild_corrupt(document, expected_digest=digest)
+                else:
+                    document = store.load_preserving_human_state(document)
             except Exception as exc:  # noqa: BLE001
                 logger.error("候选结果保存失败: %s", exc)
                 self.candidate_status_label.config(text="候选保存失败，保留原列表；详见日志。")
                 return
             try:
-                store.write_occurrences(occurrences)
+                store.write_scan_occurrences(scanned, document, occurrences, previous=old_document)
             except Exception as exc:  # noqa: BLE001
                 logger.error("候选已保存，但出现位置索引保存失败: %s", exc)
                 self._candidate_document = document
@@ -879,6 +970,7 @@ class GlossaryWindow:
         # 建议只随其所属目标语言展示；其他语言的建议不复用（问题 2）。
         suggestions_usable = document.suggestions_match_language(language)
         for candidate in document.candidates:
+            candidate = candidate.project_for(language)
             self.candidate_tree.insert(
                 "",
                 tk.END,
@@ -900,7 +992,13 @@ class GlossaryWindow:
                     candidate.suggested_target if suggestions_usable else "",
                     self._entity_suggestion_label(candidate) if suggestions_usable else "",
                     candidate.suggested_reading if suggestions_usable else "",
-                    status_labels.get(candidate.effective_status(language), candidate.status),
+                    "原文已变化，待重新关联"
+                    if candidate.needs_reassociation
+                    else "采用待继续"
+                    if candidate.state_for(language).adoption_intent
+                    else "旧建议语言未确认"
+                    if candidate.legacy_unscoped_suggestion is not None
+                    else status_labels.get(candidate.effective_status(language), candidate.status),
                     "、".join(candidate.signals),
                 ),
             )
@@ -921,29 +1019,36 @@ class GlossaryWindow:
         if store is None:
             return
         document = store.load()
-        self._candidate_document = document
         if document is None:
             if store.corrupt_error:
                 self.candidate_status_label.config(
                     text=f"候选文件损坏，已保留原文件：{store.corrupt_error}"
                 )
             return
+        self._candidate_document = document
         fingerprint = ""
         if self.book_context_provider is not None:
             try:
                 fingerprint = self._read_scan_context().fingerprint
             except Exception:  # noqa: BLE001
                 fingerprint = ""
-        # 建议按目标语言保存：切语言后只加载对应结果，其他语言的建议
-        # 不进入内存工作副本，避免被确认为当前语言的规则（问题 2）。
+        # Switch the display projection while retaining every language channel.
         language = self._current_target_language()
         stamped_language = document.suggestion_language
         language_note = ""
+        document = document.project_suggestions_for(language)
+        self._candidate_document = document
         if stamped_language and stamped_language != language:
-            document = document.without_suggestions()
-            self._candidate_document = document
-            language_note = f" 已有建议属于其他目标语言（{stamped_language}），已忽略；可重新分析。"
+            language_note = f" 已显示当前语言（{language}）的建议。"
         note = f"已有 {len(document.candidates)} 条候选。" + language_note
+        waiting = sum(
+            bool(candidate.state_for(language).adoption_intent) for candidate in document.candidates
+        )
+        if waiting:
+            note += f" {waiting} 条采用待继续；可选择候选后点击“继续待完成采用”。"
+        button = getattr(self, "resume_adoptions_button", None)
+        if button is not None:
+            button.configure(state=tk.NORMAL if waiting else tk.DISABLED)
         if store.staleness(document, fingerprint) in {"stale", "missing"}:
             note += " 原文已变化，候选信息可能过期，建议重新扫描。"
             self._candidate_stale_note = "（候选已过期）"
@@ -951,6 +1056,125 @@ class GlossaryWindow:
             self._candidate_stale_note = ""
         self.candidate_status_label.config(text=note + self._candidate_stale_note)
         self._render_candidates(document)
+
+    def resume_pending_adoptions(self) -> None:
+        """Retry durable intents with their original operation IDs and current drafts."""
+        if not self._candidate_adoption_available():
+            return
+        store = self._candidate_store
+        document = store.load() if store else None
+        if document is None:
+            return
+        language = self._current_target_language()
+        selected_ids = set(self._selected_candidate_ids())
+        selected = [
+            item
+            for item in document.candidates
+            if item.state_for(language).adoption_intent
+            and (not selected_ids or item.id in selected_ids)
+        ]
+        if not selected:
+            messagebox.showinfo(
+                "继续候选采用", "所选候选没有待继续的采用操作。", parent=self.window
+            )
+            return
+        targets = {
+            item.id: item.effective_target_for(language)
+            if document.suggestions_match_language(language)
+            else item.draft_for(language)
+            for item in selected
+        }
+        if any(not target for target in targets.values()):
+            messagebox.showwarning(
+                "继续候选采用", "采用草稿缺失，请先填写目标译法并重新确认。", parent=self.window
+            )
+            return
+        from ..application.candidate_confirmation import adoption_input
+
+        for item in selected:
+            state = item.state_for(language)
+            intent = state.adoption_intent
+            if intent and not adoption_input(state, str(targets[item.id]).strip()).matches(
+                intent.get("input_channel"),
+                intent.get("input_revision"),
+                intent.get("value_digest"),
+            ):
+                messagebox.showwarning(
+                    "采用输入已变化", "待继续操作的译法已变化，请重新确认采用。", parent=self.window
+                )
+                return
+        try:
+            self._adopt_candidates_with_receipts(
+                selected,
+                targets,
+                language,
+                document.suggestions_match_language(language),
+                self._book_runtime(),
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            messagebox.showwarning("候选采用待继续", str(exc), parent=self.window)
+        finally:
+            self.load_candidates()
+
+    def _candidate_adoption_available(self) -> bool:
+        from ..application.feature_availability import get_default_feature_availability
+
+        availability = getattr(self, "feature_availability", get_default_feature_availability())
+        if availability.allows_manual_learning:
+            return True
+        messagebox.showinfo(
+            "候选采用",
+            availability.preview_notice or "当前发行版本尚未开放候选采用。",
+            parent=self.window,
+        )
+        return False
+
+    def assign_unscoped_candidate_suggestions(self) -> None:
+        document, store = self._candidate_document, self._candidate_store
+        if document is None or store is None:
+            return
+        selected = set(self._selected_candidate_ids())
+        ids = {
+            c.id
+            for c in document.candidates
+            if c.id in selected and c.legacy_unscoped_suggestion is not None
+        }
+        if not ids:
+            messagebox.showinfo("归属旧建议语言", "请选中语言未确认的旧建议。", parent=self.window)
+            return
+        language = simpledialog.askstring(
+            "归属旧建议语言",
+            "明确填写这些旧建议的目标语言代码（例如 en、zh-hans）；不会自动采用。",
+            parent=self.window,
+        )
+        if not language or not language.strip():
+            return
+        language = normalize_target_language(language)
+        if not messagebox.askyesno(
+            "归属旧建议语言",
+            f"将 {len(ids)} 条旧建议归属到 {language}，保存为待确认草稿，是否继续？",
+            parent=self.window,
+        ):
+            return
+        from dataclasses import replace
+
+        def assign(latest):
+            if latest.document_revision != document.document_revision:
+                raise ValueError("候选已变化，请刷新后重新归属")
+            return replace(
+                latest,
+                candidates=tuple(
+                    c.assign_legacy_suggestion(language) if c.id in ids else c
+                    for c in latest.candidates
+                ),
+                document_revision=latest.document_revision + 1,
+            )
+
+        try:
+            self._candidate_document = store.update_latest(document, assign)
+            self.load_candidates()
+        except (OSError, ValueError) as exc:
+            messagebox.showwarning("归属未保存", str(exc), parent=self.window)
 
     def _selected_candidate_ids(self) -> list[str]:
         return list(self.candidate_tree.selection())
@@ -966,10 +1190,28 @@ class GlossaryWindow:
         if candidate is None:
             return
         # 建议属于其他目标语言时不预填，避免被确认为当前语言的规则。
+        candidate = candidate.project_for(self._current_target_language())
         usable = self._suggestions_usable_for(self._current_target_language())
-        self.candidate_target_var.set(candidate.suggested_target if usable else "")
+        language = self._current_target_language()
+        draft = candidate.draft_for(language)
+        if usable:
+            self.candidate_target_var.set(
+                draft if draft is not None else candidate.effective_target_for(language)
+            )
+        else:
+            self.candidate_target_var.set("")
         self.candidate_context.configure(state=tk.NORMAL)
         self.candidate_context.delete("1.0", tk.END)
+        if candidate.needs_reassociation:
+            self.candidate_context.insert(
+                tk.END, "原文已变化，待重新关联；草稿及采用凭证已保留。\n"
+            )
+        if candidate.legacy_unscoped_suggestion is not None:
+            self.candidate_context.insert(
+                tk.END,
+                f"旧建议（语言未确认）：{candidate.legacy_unscoped_suggestion}\n"
+                "请使用“归属旧建议语言…”明确指定语言，再确认采用。\n",
+            )
         for index, snippet in enumerate(candidate.snippets):
             evidence_id = (
                 candidate.evidence_ids[index] if index < len(candidate.evidence_ids) else ""
@@ -983,8 +1225,44 @@ class GlossaryWindow:
             )
         self.candidate_context.configure(state=tk.DISABLED)
 
+    def save_candidate_draft(self) -> bool:
+        """Persist a draft without adopting a rule or authorising propagation."""
+        from dataclasses import replace
+
+        ids = self._selected_candidate_ids()
+        document, store = self._candidate_document, self._candidate_store
+        if len(ids) != 1 or document is None or store is None:
+            messagebox.showinfo("保存草稿", "请选择一个候选。", parent=self.window)
+            return False
+        language = self._current_target_language()
+        candidate = next(c for c in document.candidates if c.id == ids[0])
+        revision = candidate.state_for(language).draft_revision
+        value = self.candidate_target_var.get()
+
+        def update(latest):
+            current = next(c for c in latest.candidates if c.id == candidate.id)
+            if current.state_for(language).draft_revision != revision:
+                raise ValueError("候选草稿已变化，请刷新后重试")
+            return replace(
+                latest,
+                candidates=tuple(
+                    c.with_draft(language, value, origin="user") if c.id == candidate.id else c
+                    for c in latest.candidates
+                ),
+                document_revision=latest.document_revision + 1,
+            )
+
+        try:
+            self._candidate_document = store.update_latest(document, update)
+        except (OSError, ValueError) as exc:
+            messagebox.showwarning("草稿未保存", str(exc), parent=self.window)
+            return False
+        return True
+
     def _apply_candidate_status(self, status: str) -> None:
         """批量确认/忽略候选；确认时写入本书规则（§11）。"""
+        if status == CANDIDATE_STATUS_CONFIRMED and not self._candidate_adoption_available():
+            return
         ids = self._selected_candidate_ids()
         document = self._candidate_document
         if not ids or document is None:
@@ -995,11 +1273,12 @@ class GlossaryWindow:
         suggestions_usable = self._suggestions_usable_for(language)
         if status == CANDIDATE_STATUS_CONFIRMED:
             selected = [candidate for candidate in document.candidates if candidate.id in ids]
+            edited_value = self.candidate_target_var.get().strip()
             targets = {
                 candidate.id: (
-                    self.candidate_target_var.get().strip()
+                    edited_value
                     if len(ids) == 1
-                    else candidate.suggested_target.strip()
+                    else candidate.effective_target_for(language).strip()
                     if suggestions_usable
                     else ""
                 )
@@ -1016,57 +1295,67 @@ class GlossaryWindow:
             book_store = self.book_store
             if book_store is None:
                 return
-            try:
-                updated = self._ensure_book_document()
-                for candidate in selected:
-                    suggested_binding = candidate.suggested_entity_id
-                    entity_id = (
-                        self._resolve_entity_binding(candidate, ask=len(ids) == 1)
-                        if suggestions_usable
-                        else ""
-                    )
-                    if entity_id is None:
-                        return  # 用户取消了归属确认
-                    rule = BookAliasRule(
-                        source=candidate.source,
-                        target=targets[candidate.id],
-                        target_language=language,
-                        status=RULE_STATUS_CONFIRMED,
-                    )
-                    # 用户明确拒绝归属建议时，读音建议一并放弃。
-                    declined_binding = bool(suggested_binding) and not entity_id
-                    reading = (
-                        candidate.suggested_reading
-                        if suggestions_usable and not declined_binding
-                        else ""
-                    )
-                    updated = self._upsert_book_rule(
-                        rule,
-                        self._candidate_category(candidate),
-                        document=updated,
-                        entity_id=entity_id,
-                        reading_evidence=(reading,) if reading else (),
-                    )
-                if updated is None:
-                    return
-                if self._candidate_store is not None:
-                    from ..application.candidate_confirmation import confirm_candidate_rules
+            # S3-3：单条编辑值先作为人工草稿持久化，采用成功后再标记已采用；
+            # 关闭/重开不丢失，也不会被下一次 AI 建议覆盖。
+            if (
+                len(ids) == 1
+                and self._candidate_store is not None
+                and targets[selected[0].id]
+                != (
+                    selected[0].effective_target_for(language).strip()
+                    if suggestions_usable
+                    else (selected[0].draft_for(language) or "").strip()
+                )
+            ):
+                from dataclasses import replace as _replace
 
-                    document = confirm_candidate_rules(
-                        self._candidate_store,
-                        document,
-                        book_store,
-                        updated,
-                        dict.fromkeys(ids, status),
-                        language,
+                draft_value = targets[selected[0].id]
+
+                def _persist_draft(doc):
+                    observed = selected[0].state_for(language)
+                    latest_candidate = next(
+                        item for item in doc.candidates if item.id == selected[0].id
                     )
-                else:
-                    book_store.save(updated)
-                    document = document.with_candidate_statuses(
-                        dict.fromkeys(ids, status), confirmed_language=language
+                    if latest_candidate.state_for(language) != observed:
+                        raise ValueError("候选草稿已更新，请刷新后重新确认采用。")
+                    candidates = tuple(
+                        item.with_draft(language, draft_value, origin="user")
+                        if item.id == selected[0].id
+                        else item
+                        for item in doc.candidates
                     )
-                self._book_document = updated
-            except (ValueError, OSError) as exc:
+                    if candidates == doc.candidates:
+                        return doc
+                    return _replace(
+                        doc,
+                        candidates=candidates,
+                        document_revision=doc.document_revision + 1,
+                    )
+
+                try:
+                    document = self._candidate_store.update_latest(document, _persist_draft)
+                    self._candidate_document = document
+                    selected = [
+                        candidate for candidate in document.candidates if candidate.id in ids
+                    ]
+                except ValueError as exc:
+                    messagebox.showwarning("草稿未保存", str(exc), parent=self.window)
+                    return
+            try:
+                if self._candidate_store is not None:
+                    self._candidate_store.checked_latest(document)
+                runtime = self._book_runtime()
+                if self._candidate_store is None or runtime is None:
+                    raise ValueError("运行库或候选存储不可用，草稿已保留，采用未发布")
+                self._adopt_candidates_with_receipts(
+                    selected, targets, language, suggestions_usable, runtime
+                )
+                document = self._candidate_store.load() or document
+                self._book_loaded = False
+                self._book_document = book_store.load()
+            except (ValueError, OSError, RuntimeError) as exc:
+                if self._candidate_store is not None:
+                    self.load_candidates()
                 messagebox.showerror("确认失败", str(exc), parent=self.window)
                 return
         updates = {candidate_id: status for candidate_id in ids}
@@ -1092,6 +1381,158 @@ class GlossaryWindow:
             self._book_loaded = False  # 术语页下次进入时重新加载
             if self._scope.get() == "book":
                 self.load_terms()
+
+    def _book_runtime(self):
+        """当前本书运行库（由主窗口注入）；不可用时采用入口保留草稿。"""
+        provider = getattr(self, "book_runtime_provider", None)
+        if not callable(provider):
+            return None
+        try:
+            return provider()
+        except Exception as exc:  # noqa: BLE001 - 读取失败由写入口阻止发布
+            logger.warning("读取本书运行库失败: %s", exc)
+            return None
+
+    def _adopt_candidates_with_receipts(
+        self, selected, targets, language, suggestions_usable, runtime
+    ) -> None:
+        """按 §7.3 逐条采用：intent → 规则+pending+回执 → 候选 receipt。"""
+        if not self._candidate_adoption_available():
+            return
+        from ..application.book_state_mutation import find_alias_rule, with_pending_change
+        from ..application.candidate_confirmation import adopt_candidate, adoption_input
+        from ..domain.book_consistency import PendingSyncChange
+
+        if self._candidate_store is None or self.book_store is None:
+            raise ValueError("候选或本书词表存储不可用")
+        guard = getattr(self, "book_write_guard", None)
+        if callable(guard):
+            guard()
+        self._all_global_rules()  # Fail before preparing an adoption intent.
+        pending_candidate_errors: list[str] = []
+        for candidate in selected:
+            candidate = candidate.project_for(language)
+            entity_id = (
+                self._resolve_entity_binding(candidate, ask=len(selected) == 1)
+                if suggestions_usable
+                else ""
+            )
+            if entity_id is None:
+                raise ValueError("已取消候选归属确认")
+            declined_binding = bool(candidate.suggested_entity_id) and not entity_id
+            reading = (
+                candidate.suggested_reading if suggestions_usable and not declined_binding else ""
+            )
+            target = targets[candidate.id].strip()
+            category = self._candidate_category(candidate)
+
+            def transform(
+                document,
+                candidate=candidate,
+                entity_id=entity_id,
+                reading=reading,
+                target=target,
+                category=category,
+            ):
+                from ..application.term_rule_changes import prepare_rule_transition, rule_catalog
+                from ..domain.glossary import select_glossary_rules
+
+                inherited = next(
+                    (
+                        item
+                        for item in select_glossary_rules(
+                            rule_catalog(self._all_global_rules(), document), language
+                        )
+                        if item.source == candidate.source
+                    ),
+                    None,
+                )
+                rule = BookAliasRule(
+                    source=candidate.source,
+                    target=target,
+                    target_language=language,
+                    status=RULE_STATUS_CONFIRMED,
+                    origin="candidate_adoption",
+                    target_match_mode=inherited.target_match_mode
+                    if inherited
+                    else TargetMatchMode.AUTO,
+                    target_variants=tuple(
+                        value
+                        for value in inherited.target_variants
+                        if value not in (target, inherited.target)
+                    )
+                    if inherited
+                    else (),
+                    retired_targets=(inherited.target,)
+                    if inherited and inherited.target != target
+                    else (),
+                )
+                updated = self._upsert_book_rule(
+                    rule,
+                    category,
+                    document=document,
+                    entity_id=entity_id,
+                    reading_evidence=(reading,) if reading else (),
+                )
+                if updated.consistency.enabled:
+                    found = find_alias_rule(document.entities, candidate.source, language)
+                    retired = (
+                        (found[1].target,)
+                        if found is not None and found[1].target != target
+                        else ()
+                    )
+                    updated = with_pending_change(
+                        updated,
+                        PendingSyncChange(
+                            rule_key=f"{candidate.source}\x1f{language}",
+                            language=language,
+                            retired_targets=retired,
+                            status="pending",
+                        ),
+                    )
+                provider = cast(
+                    Callable[[], Sequence[PlanRow]] | None,
+                    getattr(self, "book_rule_rows_provider", None),
+                )
+                return prepare_rule_transition(
+                    document,
+                    updated,
+                    global_rules=self._all_global_rules(),
+                    runtime=runtime,
+                    rows=tuple(provider()) if callable(provider) else (),
+                    adopted_keys=(rule.key,),
+                )
+
+            current = self._candidate_store.load()
+            if current is None:
+                raise ValueError("候选文件不可读")
+            result = adopt_candidate(
+                candidates=self._candidate_store,
+                expected=current,
+                books=self.book_store,
+                runtime=runtime,
+                candidate_id=candidate.id,
+                language=language,
+                source=candidate.source,
+                target=target,
+                expected_input=adoption_input(candidate.state_for(language), target),
+                previous_snapshot_digest=getattr(runtime, "latest_committed_digest", lambda: "")(),
+                rule_transform=transform,
+            )
+            if not result.rule_committed:
+                raise ValueError(result.reason or "候选规则未提交")
+            if not result.candidate_updated:
+                pending_candidate_errors.append(f"{candidate.source}: {result.reason}")
+        callback = getattr(self, "book_rules_changed", None)
+        if callable(callback):
+            callback()
+        if pending_candidate_errors:
+            messagebox.showwarning(
+                "采用已提交，候选待恢复",
+                "规则已采用；以下候选状态待恢复（重开或重新采用会按操作 ID 补齐）：\n"
+                + "\n".join(pending_candidate_errors),
+                parent=self.window,
+            )
 
     def _candidate_category(self, candidate) -> str:
         """AI 类别建议映射为实体分类；越界/缺失回退 other。"""
@@ -1182,7 +1623,7 @@ class GlossaryWindow:
             return
         try:
             document = store.recover_from_backup()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             messagebox.showerror("恢复失败", f"本书术语表恢复失败：{exc}", parent=self.window)
             return
         if document is None:
@@ -1463,6 +1904,7 @@ class GlossaryWindow:
                     "target_match_mode": base["target_match_mode"],
                     "target_variants": base["target_variants"],
                     "status": status,
+                    "origin": "user_confirmed",
                 }
             )
         except ValueError as exc:
@@ -1492,20 +1934,66 @@ class GlossaryWindow:
         if document is None:
             document = BookGlossaryDocument(book_id="book")
         try:
-            updated = mutate(document)
-            store.save(updated)
+            from ..application.book_state_mutation import BookStateConflict, BookStateMutation
+            from ..application.term_rule_changes import prepare_rule_transition
+
+            runtime = cast(BookRuntimeStore | None, self._book_runtime())
+            guard = getattr(self, "book_write_guard", None)
+            if callable(guard):
+                guard()
+            rows_provider = cast(
+                Callable[[], Sequence[PlanRow]] | None,
+                getattr(self, "book_rule_rows_provider", None),
+            )
+            rows = tuple(rows_provider()) if callable(rows_provider) else ()
+            global_rules = self._all_global_rules()
+
+            def transform(latest):
+                if latest.entities != document.entities:
+                    raise BookStateConflict("词表规则已被其他操作修改，请刷新后重试。")
+                return prepare_rule_transition(
+                    latest, mutate(latest), global_rules=global_rules, runtime=runtime, rows=rows
+                )
+
+            updated = BookStateMutation(store, runtime).commit(transform).document
         except BookGlossaryCorruptError as exc:
             messagebox.showerror("本书术语表损坏", str(exc), parent=self.window)
             return False
         except ValueError as exc:
             messagebox.showwarning("规则冲突", str(exc), parent=self.window)
             return False
+        except RuntimeError as exc:
+            messagebox.showwarning("保存失败", str(exc), parent=self.window)
+            return False
         except OSError as exc:
             messagebox.showerror("保存失败", f"本书术语表保存失败：{exc}", parent=self.window)
             return False
         self._book_document = updated
         self._dirty = False
+        callback = getattr(self, "book_rules_changed", None)
+        if callable(callback):
+            callback()
         return True
+
+    def _all_global_rules(self):
+        from ..domain.glossary import GlossaryRule
+
+        config = getattr(self, "config_manager", None)
+        if config is None:
+            return ()
+        snapshot = config.get_glossary()
+        error = getattr(config, "glossary_load_error", "")
+        if error:
+            raise RuntimeError(
+                f"全局术语表载入失败，已保留原规则、待办和观察基线：{error}。"
+                "请在术语窗口修复文件后重新导入，或恢复有效备份后重试。"
+            )
+        return tuple(
+            GlossaryRule.from_mapping(
+                item, default_target_language=str(snapshot.get("legacy_target_language", ""))
+            )
+            for item in snapshot["terms"]
+        )
 
     def _upsert_book_rule(
         self,
@@ -1515,6 +2003,7 @@ class GlossaryWindow:
         document: BookGlossaryDocument | None = None,
         entity_id: str | None = None,
         reading_evidence: Sequence[str] = (),
+        replace_key: tuple[str, str] | None = None,
     ) -> BookGlossaryDocument:
         """Insert or replace one alias rule, grouping entities by source alias.
 
@@ -1525,6 +2014,44 @@ class GlossaryWindow:
         entity's reading evidence — 读音建议只作证据，不写入确认读音.
         """
         document = document or self._ensure_book_document() or BookGlossaryDocument(book_id="book")
+        from dataclasses import replace
+
+        from ..application.book_state_mutation import find_alias_rule, merge_alias_replacement
+
+        previous = find_alias_rule(document.entities, *(replace_key or rule.key))
+        rule = merge_alias_replacement(previous[1] if previous else None, rule)
+        if replace_key is not None and previous is not None and replace_key != rule.key:
+            if find_alias_rule(document.entities, *rule.key) is not None:
+                raise ValueError("修改后会与已有术语绑定冲突")
+            owner = previous[0]
+            document = replace(
+                document,
+                entities=tuple(
+                    replace(
+                        entity,
+                        rules=tuple(item for item in entity.rules if item.key != replace_key),
+                    )
+                    if entity.id == owner.id
+                    else entity
+                    for entity in document.entities
+                ),
+            )
+            entity_id = owner.id
+        if entity_id == NEW_ENTITY_MARKER or any(
+            entity.id == entity_id for entity in document.entities
+        ):
+            # Moving a binding must not leave the same key on its former entity.
+            document = replace(
+                document,
+                entities=tuple(
+                    replace(
+                        entity, rules=tuple(item for item in entity.rules if item.key != rule.key)
+                    )
+                    if entity.id != entity_id
+                    else entity
+                    for entity in document.entities
+                ),
+            )
         entities: list[BookEntity] = list(document.entities)
         evidence = tuple(item for item in reading_evidence if item)
 
@@ -1614,8 +2141,10 @@ class GlossaryWindow:
                 entities[entities.index(entity)] = bumped
         return document.with_entities(entities)
 
-    def _delete_book_rule(self, source: str, language: str) -> BookGlossaryDocument:
-        document = self._ensure_book_document()
+    def _delete_book_rule(
+        self, source: str, language: str, *, document=None
+    ) -> BookGlossaryDocument:
+        document = document or self._ensure_book_document()
         if document is None:
             raise ValueError("本书术语表尚未载入")
         normalized = normalize_target_language(language)
@@ -1663,7 +2192,7 @@ class GlossaryWindow:
                 return
             if self._apply_book_change(
                 lambda doc: self._upsert_book_rule(
-                    rule, self.edit_category_var.get().strip() or "other"
+                    rule, self.edit_category_var.get().strip() or "other", document=doc
                 )
             ):
                 self._after_book_edit("术语已添加")
@@ -1720,6 +2249,9 @@ class GlossaryWindow:
             rule = self._edited_book_rule()
             if rule is None:
                 return
+            from dataclasses import replace
+
+            rule = replace(rule, origin="user_edit")
             document = self._ensure_book_document()
             clash = next(
                 (
@@ -1736,7 +2268,10 @@ class GlossaryWindow:
                 return
             if self._apply_book_change(
                 lambda doc: self._upsert_book_rule(
-                    rule, self.edit_category_var.get().strip() or "other"
+                    rule,
+                    self.edit_category_var.get().strip() or "other",
+                    document=doc,
+                    replace_key=original_key,
                 )
             ):
                 self._after_book_edit("术语已更新")
@@ -1779,7 +2314,9 @@ class GlossaryWindow:
 
             if self._in_book_scope:
                 if self._apply_book_change(
-                    lambda doc: self._delete_book_rule(key_to_delete[0], key_to_delete[1])
+                    lambda doc: self._delete_book_rule(
+                        key_to_delete[0], key_to_delete[1], document=doc
+                    )
                 ):
                     self._after_book_edit("术语已删除")
                 return
@@ -1895,14 +2432,14 @@ class GlossaryWindow:
                     continue
                 existing_keys.add(rule.key)
                 imported += 1
-                document = self._upsert_book_rule(rule, str(raw.get("category", "other")))
-            store = self.book_store
-            if store is not None:
-                store.save(document)
+                document = self._upsert_book_rule(
+                    rule, str(raw.get("category", "other")), document=document
+                )
+            if not self._apply_book_change(lambda latest: latest.with_entities(document.entities)):
+                return
         except (ValueError, OSError) as exc:
             messagebox.showerror("导入错误", f"导入失败: {exc}")
             return
-        self._book_document = document
         self.load_terms()
         messagebox.showinfo("导入成功", f"成功导入 {imported} 个本书术语")
 
@@ -1948,6 +2485,9 @@ class GlossaryWindow:
         if self.config_manager.save_glossary(self.glossary_data):
             # P1-7：原子提交成功，工作副本与磁盘一致
             self._dirty = False
+            callback = getattr(self, "book_rules_changed", None)
+            if callable(callback):
+                callback()
             messagebox.showinfo("保存成功", "术语库已保存")
         else:
             messagebox.showerror("保存失败", "术语库保存失败")
@@ -1976,6 +2516,9 @@ class GlossaryWindow:
             # 保存
             if self.config_manager.save_glossary(self.glossary_data):
                 self._dirty = False
+                callback = getattr(self, "book_rules_changed", None)
+                if callable(callback):
+                    callback()
                 self._destroy_with_candidate_cleanup()
             else:
                 messagebox.showerror("保存失败", "术语库保存失败，未关闭窗口")
