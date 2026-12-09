@@ -599,7 +599,10 @@ def test_background_open_restores_matching_rows_without_full_rewrite(book, monke
 
 def test_pending_dialog_is_bounded_free_and_selectively_retries(book):
     """Native Tk integration; no API requests, recordings, or user settings."""
-    root = tk.Tk()
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display unavailable")
     root.withdraw()
     win = window(book)
     win.root = root
