@@ -12,6 +12,7 @@ import tkinter as tk
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Any, cast
 
@@ -44,6 +45,7 @@ from ..domain.term_candidate import (
 from ..infrastructure.book_runtime_store import BookRuntimeStore
 from ..utils.file_handler import write_json_atomic
 from .theme import COLORS
+from .wrapping_row import WrappingRow
 
 _MODE_LABELS = {"自动": "auto", "连续文字": "continuous", "独立词": "word", "词形复核": "inflected"}
 _MODE_NAMES = {value: key for key, value in _MODE_LABELS.items()}
@@ -59,9 +61,22 @@ class GlossaryWindow:
         config_manager,
         book_store: BookGlossaryStore | None = None,
         book_context_provider=None,
+        *,
+        settings_builder: Callable[[ttk.Frame], None] | None = None,
     ):
         self.parent = parent
         self.config_manager = config_manager
+        self._settings_builder = settings_builder
+        self.automatic_request_provider: Callable[[], Callable[[str, str], Any] | None] | None = (
+            None
+        )
+        self._automatic_thread: threading.Thread | None = None
+        self._automatic_cancel = threading.Event()
+        self._automatic_events: SimpleQueue[tuple[str, Any]] = SimpleQueue()
+        self._automatic_poll_id = None
+        self.automatic_start: Callable[[], None] | None = None
+        self.automatic_stop: Callable[[], None] | None = None
+        self.automatic_maybe_start: Callable[[], None] | None = None
         from ..application.feature_availability import get_default_feature_availability
 
         self.feature_availability = get_default_feature_availability()
@@ -100,7 +115,7 @@ class GlossaryWindow:
 
         # 创建术语库窗口
         self.window = tk.Toplevel(parent)
-        self.window.title("术语库管理")
+        self.window.title("自动术语表" if settings_builder is not None else "术语库管理")
         self.window.geometry("900x650")
         self.window.minsize(850, 600)
         self.window.transient(parent)
@@ -168,16 +183,34 @@ class GlossaryWindow:
         # 主框架
         container = ttk.Frame(self.window)
         container.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        automatic = getattr(self, "_settings_builder", None) is not None
+        if automatic:
+            ttk.Label(container, text="自动术语表", font="AppFontLarge").pack(
+                anchor=tk.W, pady=(0, 4)
+            )
+            ttk.Label(
+                container,
+                text="AI按本书主要语言识别原文，译名使用设置中的目标语言。识别会调用 API。"
+                if self.book_store is not None
+                else "尚未导入书籍：可先查看全局术语，并在「一致性设置」中预选自动同步。",
+                foreground=COLORS["muted"],
+                wraplength=800,
+            ).pack(anchor=tk.W, pady=(0, 12))
 
         # 实体术语方案 §11：术语与候选分页；候选页仅本书作用域可用。
         self.notebook = ttk.Notebook(container)
         self.notebook.pack(fill=tk.BOTH, expand=True)
         main_frame = ttk.Frame(self.notebook)
-        self.notebook.add(main_frame, text="术语")
+        self.notebook.add(main_frame, text="术语表" if automatic else "术语")
         if self.book_store is not None:
             candidate_frame = ttk.Frame(self.notebook)
             self.notebook.add(candidate_frame, text="本书候选")
             self._setup_candidate_tab(candidate_frame)
+        settings_builder = getattr(self, "_settings_builder", None)
+        if settings_builder is not None:
+            self.settings_frame = ttk.Frame(self.notebook, padding=12)
+            self.notebook.add(self.settings_frame, text="一致性设置")
+            settings_builder(self.settings_frame)
 
         # 实体术语方案 §11：作用域切换（全局 / 本书）。
         scope_frame = ttk.Frame(main_frame)
@@ -192,6 +225,7 @@ class GlossaryWindow:
             width=8,
         )
         scope_combo.pack(side=tk.LEFT, padx=(5, 10))
+        self.scope_combo = scope_combo
         scope_combo.bind("<<ComboboxSelected>>", lambda _e: self.on_scope_change())
         self.scope_hint_label = ttk.Label(
             scope_frame,
@@ -208,15 +242,15 @@ class GlossaryWindow:
             "<Configure>",
             lambda event: self.language_notice_label.configure(wraplength=max(100, event.width)),
         )
+        if automatic and self.book_store is not None:
+            self._create_automatic_controls(main_frame)
 
-        # 术语列表
+        # 先为编辑和保存操作保留空间，列表使用剩余高度并独立滚动。
+        footer = ttk.Frame(main_frame)
+        footer.pack(side=tk.BOTTOM, fill=tk.X)
+        self.create_edit_area(footer)
+        self.create_buttons(footer)
         self.create_term_list(main_frame)
-
-        # 编辑区域
-        self.create_edit_area(main_frame)
-
-        # 按钮区域
-        self.create_buttons(main_frame)
 
     def create_toolbar(self, parent):
         """创建工具栏"""
@@ -288,65 +322,69 @@ class GlossaryWindow:
     def create_edit_area(self, parent):
         """创建编辑区域"""
         edit_frame = ttk.LabelFrame(parent, text="术语编辑", padding=5)
-        edit_frame.pack(fill=tk.X, pady=(0, 10))
+        self.edit_frame = edit_frame
+        edit_frame.pack(fill=tk.X, pady=(0, 8))
 
         # 原文术语
         ttk.Label(edit_frame, text="原文术语:").grid(
-            row=0, column=0, sticky=tk.W, padx=(0, 10), pady=5
+            row=0, column=0, sticky=tk.W, padx=(0, 10), pady=3
         )
         self.source_var = tk.StringVar()
-        source_entry = ttk.Entry(edit_frame, textvariable=self.source_var, width=30)
-        source_entry.grid(row=0, column=1, padx=(0, 20), pady=5)
+        source_entry = ttk.Entry(edit_frame, textvariable=self.source_var, width=18)
+        source_entry.grid(row=0, column=1, sticky=tk.EW, padx=(0, 20), pady=3)
 
         # 译文术语
         ttk.Label(edit_frame, text="译文术语:").grid(
-            row=0, column=2, sticky=tk.W, padx=(0, 10), pady=5
+            row=0, column=2, sticky=tk.W, padx=(0, 10), pady=3
         )
         self.target_var = tk.StringVar()
-        target_entry = ttk.Entry(edit_frame, textvariable=self.target_var, width=30)
-        target_entry.grid(row=0, column=3, pady=5)
+        target_entry = ttk.Entry(edit_frame, textvariable=self.target_var, width=18)
+        target_entry.grid(row=0, column=3, sticky=tk.EW, pady=3)
 
         # 分类
-        ttk.Label(edit_frame, text="分类:").grid(row=1, column=0, sticky=tk.W, padx=(0, 10), pady=5)
+        ttk.Label(edit_frame, text="分类:").grid(row=1, column=0, sticky=tk.W, padx=(0, 10), pady=3)
         self.edit_category_var = tk.StringVar(value="通用")
         category_combo = ttk.Combobox(
             edit_frame,
             textvariable=self.edit_category_var,
             values=self.glossary_data.get("categories", []),
-            width=27,
+            width=15,
         )
-        category_combo.grid(row=1, column=1, padx=(0, 20), pady=5)
-        ttk.Label(edit_frame, text="目标语言:").grid(row=1, column=2, sticky=tk.W, pady=5)
+        category_combo.grid(row=1, column=1, sticky=tk.EW, padx=(0, 20), pady=3)
+        ttk.Label(edit_frame, text="目标语言:").grid(row=1, column=2, sticky=tk.W, pady=3)
         self.target_language_var = tk.StringVar(value=self._default_language)
-        ttk.Entry(edit_frame, textvariable=self.target_language_var, width=30).grid(
-            row=1, column=3, sticky=tk.EW, pady=5
-        )
-        ttk.Label(edit_frame, text="译法检查:").grid(row=2, column=0, sticky=tk.W, pady=5)
+        ttk.Entry(
+            edit_frame,
+            textvariable=self.target_language_var,
+            width=18,
+            state="readonly" if self._settings_builder is not None else "normal",
+        ).grid(row=1, column=3, sticky=tk.EW, pady=3)
+        ttk.Label(edit_frame, text="译法检查:").grid(row=2, column=0, sticky=tk.W, pady=3)
         self.target_mode_var = tk.StringVar(value="自动")
         ttk.Combobox(
             edit_frame,
             textvariable=self.target_mode_var,
             values=list(_MODE_LABELS),
             state="readonly",
-            width=27,
-        ).grid(row=2, column=1, sticky=tk.EW, padx=(0, 20), pady=5)
+            width=15,
+        ).grid(row=2, column=1, sticky=tk.EW, padx=(0, 20), pady=3)
         ttk.Label(edit_frame, text="允许译法（用 | 分隔）:").grid(
-            row=3, column=0, sticky=tk.W, pady=5
+            row=3, column=0, sticky=tk.W, pady=3
         )
         self.target_variants_var = tk.StringVar()
         ttk.Entry(edit_frame, textvariable=self.target_variants_var).grid(
-            row=3, column=1, columnspan=3, sticky=tk.EW, pady=5
+            row=3, column=1, columnspan=3, sticky=tk.EW, pady=3
         )
-        ttk.Label(edit_frame, text="确认状态:").grid(row=4, column=0, sticky=tk.W, pady=5)
+        ttk.Label(edit_frame, text="确认状态:").grid(row=4, column=0, sticky=tk.W, pady=3)
         self.rule_status_var = tk.StringVar(value="已确认")
         self.rule_status_combo = ttk.Combobox(
             edit_frame,
             textvariable=self.rule_status_var,
             values=list(_STATUS_LABELS.values()),
             state="readonly",
-            width=27,
+            width=15,
         )
-        self.rule_status_combo.grid(row=4, column=1, sticky=tk.EW, padx=(0, 20), pady=5)
+        self.rule_status_combo.grid(row=4, column=1, sticky=tk.EW, padx=(0, 20), pady=3)
         # 全局词表没有待确认状态：仅本书作用域允许选择。
         if self.book_store is None:
             self.rule_status_combo.configure(state=tk.DISABLED)
@@ -358,7 +396,7 @@ class GlossaryWindow:
 
         # 操作按钮
         button_frame = ttk.Frame(edit_frame)
-        button_frame.grid(row=2, column=2, columnspan=2, pady=5)
+        button_frame.grid(row=2, column=2, columnspan=2, pady=3)
 
         ttk.Button(button_frame, text="添加", command=self.add_term).pack(side=tk.LEFT, padx=(0, 5))
         ttk.Button(button_frame, text="更新", command=self.update_term).pack(
@@ -369,6 +407,7 @@ class GlossaryWindow:
     def create_buttons(self, parent):
         """创建底部按钮"""
         button_frame = ttk.Frame(parent)
+        self.footer_buttons = button_frame
         button_frame.pack(fill=tk.X)
 
         ttk.Button(button_frame, text="保存", command=self.save_glossary).pack(
@@ -385,6 +424,171 @@ class GlossaryWindow:
                 button_frame, text=self._book_status_text(), foreground=COLORS["muted"]
             )
             self.book_status_label.pack(side=tk.LEFT, padx=(8, 0))
+
+    def _create_automatic_controls(self, parent) -> None:
+        row = WrappingRow(parent)
+        row.pack(fill=tk.X, pady=(0, 6))
+        self.automatic_generate_button = row.add(
+            ttk.Button(
+                row,
+                text="AI识别并填充",
+                command=self.start_automatic_terms,
+            )
+        )
+        self.automatic_stop_button = row.add(
+            ttk.Button(
+                row,
+                text="停止识别",
+                command=self.stop_automatic_terms,
+                state=tk.DISABLED,
+            )
+        )
+        self.automatic_status = tk.StringVar(
+            value=f"原文：AI识别本书主要语言 → 译文：{self._current_target_language()}（按设置）"
+        )
+        row.add(ttk.Label(row, textvariable=self.automatic_status, wraplength=460))
+
+    def maybe_generate_automatic_terms(self) -> None:
+        """An enabled, empty book table fills on opening; existing tables stay intact."""
+        if self.automatic_maybe_start is not None:
+            self.automatic_maybe_start()
+            return
+        if self.book_store is None:
+            return
+        document = self._ensure_book_document()
+        if document is None or not document.consistency.enabled:
+            return
+        language = self._current_target_language()
+        if any(
+            rule.target_language == language
+            for entity in document.entities
+            for rule in entity.rules
+        ):
+            return
+        self.start_automatic_terms()
+
+    def start_automatic_terms(self) -> None:
+        if self.automatic_start is not None:
+            self.automatic_start()
+            return
+        if self._automatic_thread is not None or self.book_store is None:
+            return
+        if not self.feature_availability.allows_manual_learning:
+            self.automatic_status.set("当前发行版本未开放 AI 自动术语填充。")
+            return
+        if not self._in_book_scope:
+            self.automatic_status.set("请切换到「本书」作用域，自动识别结果按书籍保存。")
+            return
+        try:
+            context = self._read_scan_context()
+            if not any(line.strip() for line in context.source_lines):
+                raise ValueError("请先导入含原文的书籍")
+            language = self._current_target_language()
+            provider = self.automatic_request_provider
+            # Do not initialise a translation engine merely by opening an empty UI.
+            if not self.config_manager.is_api_configured():
+                raise ValueError("请先在设置中配置 API 和目标语言，再点击「AI识别并填充」。")
+            request = provider() if callable(provider) else None
+            if request is None:
+                raise ValueError("当前 API 不支持术语识别，请检查设置")
+            guard = self.book_write_guard
+            if callable(guard):
+                guard()
+            inherited = tuple(
+                (rule.source, rule.target)
+                for rule in self.config_manager.get_glossary_rules(language)
+            )
+            existing = inherited + tuple(
+                (rule["source"], rule["target"])
+                for rule in self._book_rules_flat()
+                if rule["target_language"] == language
+            )
+        except Exception as exc:  # noqa: BLE001 - visible, retryable failure
+            self.automatic_status.set(str(exc))
+            return
+        self._automatic_cancel.clear()
+        self.automatic_generate_button.configure(state=tk.DISABLED)
+        self.scope_combo.configure(state=tk.DISABLED)
+        self.automatic_stop_button.configure(state=tk.NORMAL)
+        self.automatic_status.set("正在识别本书主要语言；AI 请求会使用已配置的 API。")
+
+        events = self._automatic_events
+        cancel = self._automatic_cancel
+
+        def worker():
+            from ..application.automatic_glossary import generate_glossary
+
+            try:
+                result = generate_glossary(
+                    context.source_lines,
+                    language,
+                    request=request,
+                    existing=existing,
+                    cancel=cancel,
+                    progress=lambda message: events.put(("progress", message)),
+                )
+                events.put(("done", (context.fingerprint, result)))
+            except Exception as exc:  # noqa: BLE001
+                events.put(("error", str(exc)))
+
+        self._automatic_thread = threading.Thread(
+            target=worker, name="automatic-glossary", daemon=True
+        )
+        self._automatic_thread.start()
+        self._automatic_poll_id = self.window.after(50, self._poll_automatic_terms)
+
+    def stop_automatic_terms(self) -> None:
+        if self.automatic_stop is not None:
+            self.automatic_stop()
+        else:
+            self._automatic_cancel.set()
+
+    def _poll_automatic_terms(self) -> None:
+        self._automatic_poll_id = None
+        while True:
+            try:
+                kind, payload = self._automatic_events.get_nowait()
+            except Empty:
+                break
+            if kind == "progress":
+                self.automatic_status.set(payload)
+                continue
+            self._automatic_thread = None
+            self.automatic_generate_button.configure(state=tk.NORMAL)
+            self.scope_combo.configure(state="readonly")
+            self.automatic_stop_button.configure(state=tk.DISABLED)
+            if kind == "error":
+                self.automatic_status.set(payload)
+            else:
+                fingerprint, result = payload
+                try:
+                    self._finish_automatic_terms(fingerprint, result)
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("自动术语表保存失败")
+                    self.automatic_status.set(f"保存失败：{str(exc)[:180]}")
+        if self._automatic_thread is not None:
+            self._automatic_poll_id = self.window.after(50, self._poll_automatic_terms)
+
+    def _finish_automatic_terms(self, fingerprint, result) -> None:
+        from ..application.automatic_glossary import merge_generated_glossary
+
+        if self._automatic_cancel.is_set():
+            self.automatic_status.set("已停止识别，术语表保持不变。")
+            return
+        if self._current_target_language() != result.target_language:
+            self.automatic_status.set("目标语言已变更，本次结果未写入；请重新识别。")
+            return
+        if self._read_scan_context().fingerprint != fingerprint:
+            self.automatic_status.set("书籍原文已变更，本次结果未写入；请重新识别。")
+            return
+        if not self._apply_book_change(lambda doc: merge_generated_glossary(doc, result)):
+            self.automatic_status.set("AI 识别完成，但保存失败；请检查提示后重试。")
+            return
+        self.target_language_var.set(result.target_language)
+        self.load_terms()
+        self.automatic_status.set(
+            f"原文 {result.source_language} → 译文 {result.target_language} · 已自动填充 {len(result.terms)} 条并保存"
+        )
 
     def _book_status_text(self) -> str:
         store = self.book_store
@@ -1679,6 +1883,10 @@ class GlossaryWindow:
         P2-4：构建 _term_index 一次性预计算 lowered 字符串，搜索时不再
         对每个术语重复 lower()。同时触发一次全量渲染（分块）。
         """
+        if getattr(self, "_settings_builder", None) is not None:
+            self._default_language = self._current_target_language()
+            if hasattr(self, "target_language_var"):
+                self.target_language_var.set(self._default_language)
         if self._in_book_scope:
             terms = self._book_rules_flat()
             store = self.book_store
@@ -1705,6 +1913,8 @@ class GlossaryWindow:
                 )
             if hasattr(self, "scope_hint_label"):
                 self.scope_hint_label.config(text="全局词表对所有翻译任务生效。")
+        if getattr(self, "_settings_builder", None) is not None:
+            terms = [term for term in terms if term["target_language"] == self._default_language]
         self._term_index = [
             (
                 term.get("source", ""),
@@ -1864,7 +2074,9 @@ class GlossaryWindow:
             "source": self.source_var.get().strip(),
             "target": self.target_var.get().strip(),
             "category": self.edit_category_var.get().strip() or "通用",
-            "target_language": normalize_target_language(self.target_language_var.get()),
+            "target_language": self._current_target_language()
+            if getattr(self, "_settings_builder", None) is not None
+            else normalize_target_language(self.target_language_var.get()),
             "target_match_mode": _MODE_LABELS.get(self.target_mode_var.get(), "auto"),
             "target_variants": [
                 value.strip()
@@ -2528,6 +2740,13 @@ class GlossaryWindow:
 
     def _destroy_with_candidate_cleanup(self) -> None:
         """候选扫描的迟到回调按 generation 丢弃（§11）。"""
+        automatic_cancel = getattr(self, "_automatic_cancel", None)
+        if automatic_cancel is not None:
+            automatic_cancel.set()
+        poll_id = getattr(self, "_automatic_poll_id", None)
+        if poll_id is not None:
+            self.window.after_cancel(poll_id)
+            self._automatic_poll_id = None
         generation = getattr(self, "_candidate_generation", None)
         if generation is not None:
             self._candidate_generation = generation + 1

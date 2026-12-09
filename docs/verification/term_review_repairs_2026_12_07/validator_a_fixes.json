@@ -1,0 +1,55 @@
+{
+  "results": [
+    {
+      "issue_id": 1,
+      "original_issue_fixed": true,
+      "status": "verified",
+      "severity": "none",
+      "reasoning": "正常恢复合并费用凭证；源库missing/corrupt/missing_receipts时持久写入term_attempts_recovery_error并允许配套备份恢复。重复恢复继承屏障，reconcile和内存清错不能解除。available/reserve/ensure持续阻断付费与增强；只有源连接/读取错误被降级，目标写错误继续抛出并触发回滚。独立实测恢复后经BookSaveCoordinator.prepare/commit保存新正文、重开核验成功，持久费用屏障仍生效。"
+    },
+    {
+      "issue_id": 2,
+      "original_issue_fixed": true,
+      "status": "verified",
+      "severity": "none",
+      "reasoning": "新增按rowid有界回收无当前usage且无保护摘要/活动run的批次；快照GC再保留base闭包。coordinator在publication_lock内传入open_runs；费用尝试表不参与删除。"
+    },
+    {
+      "issue_id": 3,
+      "original_issue_fixed": true,
+      "status": "verified",
+      "severity": "none",
+      "reasoning": "人工学习按proposal.rule_key取匹配模式和变体，保留全局或父语言配置，新精确绑定不再默认丢失显式模式。"
+    },
+    {
+      "issue_id": 4,
+      "original_issue_fixed": true,
+      "status": "verified",
+      "severity": "none",
+      "reasoning": "派发冻结BatchConsumptionIdentity，完成事件、controller bindings、BookActivity、mailbox、buffer、usage_payload和SQLite链保留run/seq/revision/protocol/execution字段；同批次完整身份冲突被拒绝。定向链路测试覆盖延迟消费及源行失效。"
+    },
+    {
+      "issue_id": 5,
+      "original_issue_fixed": true,
+      "status": "verified",
+      "severity": "none",
+      "reasoning": "同值且人工标记/语言来源不变时update_target不推进edit_revision/version，UI在changed=False提前返回，不产生undo/dirty；真实人工标记、语言或正文变化仍推进版本。"
+    },
+    {
+      "issue_id": 6,
+      "original_issue_fixed": true,
+      "status": "verified",
+      "severity": "none",
+      "reasoning": "观察全局摘要相同前先resolve_snapshot(verify=True)，绕过LRU读取并校验full/delta闭包；缺失/坏块设置storage与enhancement错误，持久化全检pending和暂停。"
+    }
+  ],
+  "validation": "24 passed, 1 failed in 8.57s; tests/test_term_review_fixes_2026_12_07.py plus parametrized existing recovery-only test",
+  "failed_test": "tests/test_term_review_all_fixes.py::test_registered_epub_reopens_with_recovery_only_context[runtime_db_path]",
+  "followup_validation": {
+    "restore_selection": "8 passed, 36 deselected in 6.55s",
+    "explicit_damaged_context_and_unknown_fees": "6 passed in 4.42s",
+    "manual_scenario": "corrupt current DB -> restore success -> reconcile old success -> prepare/write body/commit new success -> reopen/reconcile new success -> available False / reserve False",
+    "broader_run": "44-case combination aborted with Windows fatal exception 0x80000003 in Python 3.14 during autosave thread GC; not counted as a pass",
+    "closed": true
+  }
+}

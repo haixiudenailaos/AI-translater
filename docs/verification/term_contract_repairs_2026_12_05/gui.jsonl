@@ -1,0 +1,1 @@
+{"rows": 100000, "cancel_after": 0, "written": 100000, "elapsed_s": 11.033, "callback_max_ms": 151.448, "heartbeat_max_gap_ms": 247.018, "cancel_to_stopped_ms": null, "save_requests": 782, "journal_rows": 100000, "scope": "real Tk freeze/apply, real history; output/autosave IO tested separately"}

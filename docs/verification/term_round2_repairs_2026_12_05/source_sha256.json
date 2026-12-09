@@ -1,0 +1,26 @@
+[
+  {
+    "path": "src/application/term_policy_sets.py",
+    "sha256": "ea7b8a6886e310072305e395625bb05a9c4370a7c1704526317410bf0bf1839c"
+  },
+  {
+    "path": "src/application/book_format_migration.py",
+    "sha256": "acdbf636ba20147336282656f5130edadcb4529546b2a74cbffb2b09e5e82187"
+  },
+  {
+    "path": "src/domain/term_candidate.py",
+    "sha256": "6fbe4176fda437b268b44fd2d0f220218183c2d174bb1d14657676c81f3aabef"
+  },
+  {
+    "path": "src/ui/main_window.py",
+    "sha256": "01a97ca033d7d97294b584b530c16920f6a5bbf5640cbef3de51a3b14e788df3"
+  },
+  {
+    "path": "tests/test_term_round2_repairs.py",
+    "sha256": "30d3746db1ad000ec0f88fd1d87ebfac14bc9dba8104a1b8ad6ad35e8aca7022"
+  },
+  {
+    "path": "tests/test_term_storage_recovery.py",
+    "sha256": "89057ed2f8185a32994f5d0ca209463fb828cbd9594fc4a8f0273c975f0c1d0e"
+  }
+]

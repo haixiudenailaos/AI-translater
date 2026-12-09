@@ -1,0 +1,39 @@
+{
+  "rows_checked": 3105,
+  "rules_checked": 282,
+  "terms_with_source_hits": 282,
+  "matched_term_row_pairs": 2060,
+  "confirmed_pairs": 2053,
+  "states": {
+    "exact": 2053,
+    "missing": 7
+  },
+  "production_plan": {
+    "rows_checked": 3105,
+    "patches": 0,
+    "manual_patch_proposals": 0,
+    "retranslation_indices": 7,
+    "review_items": 0,
+    "untranslated_indices": 0,
+    "language_skipped_indices": 0,
+    "language_unknown_indices": 0,
+    "exception_indices": 0,
+    "protected_indices": 0
+  },
+  "fully_synced": false,
+  "export_targets_not_found": [],
+  "terms_with_unconfirmed_hits": {
+    "温水": {
+      "exact": 35,
+      "missing": 1
+    },
+    "バラ": {
+      "missing": 5,
+      "exact": 8
+    },
+    "クリスマス": {
+      "exact": 2,
+      "missing": 1
+    }
+  }
+}

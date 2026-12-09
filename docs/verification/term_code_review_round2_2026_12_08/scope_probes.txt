@@ -1,0 +1,4 @@
+ambiguous_owner full {"patches": [], "retranslation": [], "review": [{"index": 0, "row_id": "r", "source_term": "Alice", "reason": "\u65e7\u8bd1\u7247\u6bb5\u4e5f\u53ef\u80fd\u5c5e\u4e8e\u5176\u4ed6\u672f\u8bed\uff0c\u8bf7\u4eba\u5de5\u786e\u8ba4", "state": "ambiguous_owner", "metadata_revision": 0, "manual": false}], "protected": []}
+ambiguous_owner scoped {"patches": [{"index": 0, "row_id": "r", "rule_key": ["Alice", "en"], "source_term": "Alice", "old_fragment": "Old", "new_fragment": "NewAlice", "span": [0, 3], "expected_target": "Old", "metadata_revision": 0, "manual": false}], "retranslation": [], "review": [], "protected": []}
+protected_other_term full {"patches": [], "retranslation": [], "review": [], "protected": [0]}
+protected_other_term scoped {"patches": [], "retranslation": [0], "review": [], "protected": []}

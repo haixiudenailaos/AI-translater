@@ -1,0 +1,114 @@
+Timeout (0:02:00)!
+Thread 0x0000a1fc [translation-batch_0] (most recent call first):
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\ssl.py", line 1140 in read
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\ssl.py", line 1285 in recv
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpcore\_backends\sync.py", line 128 in read
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpcore\_sync\http11.py", line 217 in _receive_event
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpcore\_sync\http11.py", line 203 in _receive_response_body
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpcore\_sync\http11.py", line 334 in __iter__
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpcore\_sync\connection_pool.py", line 403 in __iter__
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpx\_transports\default.py", line 127 in __iter__
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpx\_client.py", line 153 in __iter__
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpx\_models.py", line 951 in iter_raw
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpx\_models.py", line 897 in iter_bytes
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpx\_models.py", line 916 in iter_text
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpx\_models.py", line 929 in iter_lines
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\api\base_api.py", line 1116 in translate_stream
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\api\base_api.py", line 1323 in translate_stream_enhanced
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\api\base_api.py", line 954 in translate_document_stream
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\core\translator.py", line 2254 in _translate_batch
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\core\translator.py", line 1339 in _execute_batch
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\core\translator.py", line 1824 in _recover_batch
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\core\translator.py", line 1393 in _run_batch
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\concurrent\futures\thread.py", line 73 in run
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\concurrent\futures\thread.py", line 86 in run
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\concurrent\futures\thread.py", line 119 in _worker
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1024 in run
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1082 in _bootstrap_inner
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1044 in _bootstrap
+
+Thread 0x00009ce8 [Thread-8 (_translate_missing_worker)] (most recent call first):
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 369 in wait
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 670 in wait
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\concurrent\futures\_base.py", line 299 in wait
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\core\translator.py", line 1467 in _translate_run
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\core\translator.py", line 903 in _translate
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\core\translator.py", line 799 in translate_fast_mode
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\ui\translation_controller.py", line 2095 in _translate_missing_worker
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1024 in run
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1082 in _bootstrap_inner
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1044 in _bootstrap
+
+Thread 0x0000a080 [book-evidence_0] (most recent call first):
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\json\decoder.py", line 361 in raw_decode
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\json\decoder.py", line 345 in decode
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 352 in loads
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\application\candidate_store.py", line 184 in _backup_before_schema_upgrade
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\application\candidate_store.py", line 170 in _publish_loaded
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\application\candidate_store.py", line 285 in rebuild_with_staleness
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\application\glossary_activity.py", line 498 in _commit
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\application\glossary_activity.py", line 200 in _drain
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\concurrent\futures\thread.py", line 73 in run
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\concurrent\futures\thread.py", line 86 in run
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\concurrent\futures\thread.py", line 119 in _worker
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1024 in run
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1082 in _bootstrap_inner
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1044 in _bootstrap
+
+Thread 0x0000a600 (most recent call first):
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\tkinter\__init__.py", line 429 in set
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\ui\translation_controller.py", line 2110 in _render_missing_progress
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\ui\translation_controller.py", line 1541 in _route_progress_render
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\ui\translation_controller.py", line 1510 in _dispatch_stream_event
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\ui\translation_controller.py", line 1269 in _render_event
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\ui\tk_event_pump.py", line 60 in _poll
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\tkinter\__init__.py", line 876 in callit
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\tkinter\__init__.py", line 2093 in __call__
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\tkinter\__init__.py", line 1481 in update
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\docs\verification\glossary_real_book_2026_12_09\real_book_e2e.py", line 81 in pump
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\docs\verification\glossary_real_book_2026_12_09\real_book_e2e.py", line 172 in <module>
+Timeout (0:02:00)!
+Thread 0x0000a3a4 [Thread-94 (_save_worker)] (most recent call first):
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\pathlib\__init__.py", line 771 in open
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\pathlib\__init__.py", line 787 in read_text
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\application\document_state_store.py", line 39 in _read_text_retry
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\application\document_state_store.py", line ??? in load
+  <invalid frame>
+
+Thread 0x0000a1fc [translation-batch_0] (most recent call first):
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\ssl.py", line 1140 in read
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\ssl.py", line 1285 in recv
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpcore\_backends\sync.py", line 128 in read
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpcore\_sync\http11.py", line 217 in _receive_event
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpcore\_sync\http11.py", line 203 in _receive_response_body
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpcore\_sync\http11.py", line 334 in __iter__
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpcore\_sync\connection_pool.py", line 403 in __iter__
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpx\_transports\default.py", line 127 in __iter__
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\httpx\_client.py", line 153 in __iter__
+
+Thread 0x00009ce8 [Thread-8 (_translate_missing_worker)] (most recent call first):
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 369 in wait
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 670 in wait
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\concurrent\futures\_base.py", line 299 in wait
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\core\translator.py", line 1467 in _translate_run
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\core\translator.py", line 903 in _translate
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\core\translator.py", line 799 in translate_fast_mode
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\ui\translation_controller.py", line 2095 in _translate_missing_worker
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1024 in run
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1082 in _bootstrap_inner
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1044 in _bootstrap
+
+Thread 0x0000a080 [book-evidence_0] (most recent call first):
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\concurrent\futures\thread.py", line 116 in _worker
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1024 in run
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1082 in _bootstrap_inner
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1044 in _bootstrap
+
+Thread 0x0000a600 (most recent call first):
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\docs\verification\glossary_real_book_2026_12_09\real_book_e2e.py", line 84 in pump
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\docs\verification\glossary_real_book_2026_12_09\real_book_e2e.py", line 172 in <module>
+Traceback (most recent call last):
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\docs\verification\glossary_real_book_2026_12_09\real_book_e2e.py", line 172, in <module>
+    assert pump(
+           ^^^^^
+AssertionError: paid repair did not settle within test deadline

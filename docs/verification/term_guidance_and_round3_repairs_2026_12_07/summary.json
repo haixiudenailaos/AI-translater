@@ -1,0 +1,37 @@
+{
+  "date": "2026-12-07",
+  "timezone": "Asia/Shanghai",
+  "fixed_findings": 8,
+  "release_level": "STORAGE_PREVIEW",
+  "runtime_schema_version": 5,
+  "full_pytest": {
+    "passed": 2920,
+    "skipped": 1,
+    "seconds": 428.65,
+    "exit_code": 0
+  },
+  "related_pytest": {
+    "passed": 117,
+    "seconds": 21.32
+  },
+  "new_specialized_cases": 19,
+  "new_benchmark_correctness_case": 1,
+  "ruff": {
+    "version": "0.6.9",
+    "check_passed": true,
+    "format_files": 317
+  },
+  "pyright": {
+    "version": "1.1.411",
+    "files": 143,
+    "errors": 0,
+    "warnings": 0
+  },
+  "performance_budget_enforced": false,
+  "not_independently_accepted": [
+    "35 real GUI scenarios",
+    "online API billing",
+    "Tk autosave stress"
+  ],
+  "historical_reports_and_reproduction_scripts": "preserved"
+}

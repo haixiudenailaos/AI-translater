@@ -1,0 +1,191 @@
+........................................................................ [  2%]
+........................................................................ [  4%]
+........................................................................ [  7%]
+........................................................................ [  9%]
+........................................................................ [ 11%]
+........................................................................ [ 14%]
+........................................................................ [ 16%]
+........................................................................ [ 18%]
+........................................................................ [ 21%]
+...................................F.................................... [ 23%]
+..................................................................F..... [ 26%]
+........................................................................ [ 28%]
+........................................................................ [ 30%]
+........................................................................ [ 33%]
+........................................................................ [ 35%]
+........................................................................ [ 37%]
+........................................................................ [ 40%]
+........................................................................ [ 42%]
+........................................................................ [ 45%]
+........................................................................ [ 47%]
+........................................................................ [ 49%]
+........................................................................ [ 52%]
+........................................................................ [ 54%]
+........................................................................ [ 56%]
+............................................................F...F....... [ 59%]
+F
+================================== FAILURES ===================================
+____________ test_stale_ui_delta_preserves_new_background_evidence ____________
+
+tmp_path = WindowsPath('C:/Users/Administrator/AppData/Local/Temp/pytest-of-Administrator/pytest-67/test_stale_ui_delta_preserves_0')
+
+    def test_stale_ui_delta_preserves_new_background_evidence(tmp_path):
+        from dataclasses import replace
+    
+        store = CandidateStore(tmp_path)
+        stale = CandidateDocument(source_fingerprint="fp", candidates=(TermCandidate("c", "Alice"),))
+        store.save(stale)
+        latest = replace(
+            stale,
+            candidates=(
+                replace(stale.candidates[0], suggested_target="����˹", frequency=7),
+                TermCandidate("new", "Bob"),
+            ),
+        )
+        store.save(latest)
+        result = store.update_latest(stale, lambda doc: doc.with_candidate_statuses({"c": "ignored"}))
+>       assert result.candidates[0].suggested_target == "����˹"
+E       AssertionError: assert '' == '����˹'
+E         
+E         - ����˹
+
+tests\test_glossary_audit_completion.py:436: AssertionError
+____________ test_ui_merges_ai_into_newer_persisted_local_evidence ____________
+
+tmp_path = WindowsPath('C:/Users/Administrator/AppData/Local/Temp/pytest-of-Administrator/pytest-67/test_ui_merges_ai_into_newer_p0')
+
+    def test_ui_merges_ai_into_newer_persisted_local_evidence(tmp_path):
+        window = GlossaryWindow.__new__(GlossaryWindow)
+        window._ai_generation = 1
+        window._candidate_document = CandidateDocument(
+            source_fingerprint="fp", suggestion_language="en", candidates=(TermCandidate("c", "Alice"),)
+        )
+        window._candidate_store = CandidateStore(tmp_path)
+        background = replace(
+            window._candidate_document,
+            candidates=(
+                TermCandidate(
+                    "c", "Alice", suggested_target="LocalName", suggestion_evidence_count=2, frequency=8
+                ),
+            ),
+        )
+        window._candidate_store.save(background)
+        window._render_candidates = Mock()
+        suggestion = AnalysisSuggestion(
+            "c", "person", "AIName", "NEW", "reading", "high", evidence_ids=("evidence-1",)
+        )
+        window._on_ai_batch(1, AnalysisBatchResult(0, (suggestion,)), "en")
+        saved = window._candidate_store.load().candidates[0]
+>       assert saved.suggested_target == "AIName"
+E       AssertionError: assert 'LocalName' == 'AIName'
+E         
+E         - AIName
+E         + LocalName
+
+tests\test_glossary_remaining_review.py:109: AssertionError
+______________ test_candidate_default_operation_id_is_idempotent ______________
+
+saved_window = <src.ui.main_window.MainWindow object at 0x000001B5EF5E2A50>
+tmp_path = WindowsPath('C:/Users/Administrator/AppData/Local/Temp/pytest-of-Administrator/pytest-67/test_candidate_default_operati0')
+
+    def test_candidate_default_operation_id_is_idempotent(saved_window, tmp_path):
+        candidates = CandidateStore(tmp_path / "candidates")
+        candidates.save(CandidateDocument(candidates=(TermCandidate("c", "Alice"),)))
+        kwargs = dict(
+            candidates=candidates,
+            books=saved_window._book_context.glossary_store(),
+            runtime=saved_window._book_save_coordinator.runtime,
+            candidate_id="c",
+            language="zh",
+            source="Alice",
+            target="new",
+        )
+        first = adopt_candidate(expected=candidates.load(), **kwargs)
+        revision = kwargs["books"].load().revision
+        second = adopt_candidate(expected=candidates.load(), **kwargs)
+>       assert second.status == "already_adopted" and second.operation_id == first.operation_id
+E       AssertionError: assert ('' == 'already_adopted'
+E         
+E         - already_adopted)
+
+tests\test_term_audit_regressions.py:425: AssertionError
+______ test_candidate_retry_after_receipt_failure_only_repairs_candidate ______
+
+saved_window = <src.ui.main_window.MainWindow object at 0x000001B5EF5E34D0>
+tmp_path = WindowsPath('C:/Users/Administrator/AppData/Local/Temp/pytest-of-Administrator/pytest-67/test_candidate_retry_after_rec0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001B5F071D4E0>
+
+    def test_candidate_retry_after_receipt_failure_only_repairs_candidate(
+        saved_window, tmp_path, monkeypatch
+    ):
+        candidates = CandidateStore(tmp_path / "candidates")
+        candidates.save(CandidateDocument(candidates=(TermCandidate("c", "Alice"),)))
+        original = candidates.publish_locked
+        count = 0
+    
+        def fail_receipt(document):
+            nonlocal count
+            count += 1
+            if count == 2:
+                raise OSError("receipt failed")
+            return original(document)
+    
+        monkeypatch.setattr(candidates, "publish_locked", fail_receipt)
+        books = saved_window._book_context.glossary_store()
+        kwargs = dict(
+            candidates=candidates,
+            books=books,
+            runtime=saved_window._book_save_coordinator.runtime,
+            candidate_id="c",
+            language="zh",
+            source="Alice",
+            target="new",
+        )
+        first = adopt_candidate(expected=candidates.load(), **kwargs)
+        execution_revision = books.load().consistency.execution_revision
+        second = adopt_candidate(expected=candidates.load(), **kwargs)
+>       assert first.status == "candidate_pending" and second.candidate_updated
+E       AssertionError: assert ('' == 'candidate_pending'
+E         
+E         - candidate_pending)
+
+tests\test_term_audit_regressions.py:531: AssertionError
+_________ test_restore_removes_candidates_absent_from_selected_backup _________
+
+saved_window = <src.ui.main_window.MainWindow object at 0x000001B5EF5E2900>
+
+    def test_restore_removes_candidates_absent_from_selected_backup(saved_window):
+        context = saved_window._book_context
+        candidates = CandidateStore(context.directory)
+        migration = BookFormatMigration(context)
+        backup = migration.create_upgrade_backup()
+        candidates.save(CandidateDocument(candidates=(TermCandidate("c", "Alice"),)))
+>       assert adopt_candidate(
+            candidates=candidates,
+            expected=candidates.load(),
+            books=context.glossary_store(),
+            runtime=saved_window._book_save_coordinator.runtime,
+            candidate_id="c",
+            language="zh",
+            source="Alice",
+            target="new",
+        ).candidate_updated
+E       AssertionError: assert False
+E        +  where False = AdoptionResult(operation_id='', rule_committed=False, candidate_updated=False, status='', reason='�ɽ�������δ֪��������ʽ�������Ի���д�����Բݸ�', rule_execution_revision=0).candidate_updated
+E        +    where AdoptionResult(operation_id='', rule_committed=False, candidate_updated=False, status='', reason='�ɽ�������δ֪��������ʽ�������Ի���д�����Բݸ�', rule_execution_revision=0) = adopt_candidate(candidates=<src.application.candidate_store.CandidateStore object at 0x000001B5F073E890>, expected=CandidateDocument(schema_version=2, document_revision=0, source_fingerprint='', extractor_version=1, candidates=(TermC..., legacy_unscoped_suggestion='', needs_reassociation=False),), truncated_count=0, languages=(), suggestion_language=''), books=<src.application.book_glossary_store.BookGlossaryStore object at 0x000001B5EA5BD550>, runtime=<src.infrastructure.book_runtime_store.BookRuntimeStore object at 0x000001B5EF632050>, candidate_id='c', language='zh', source='Alice', target='new')
+E        +      where CandidateDocument(schema_version=2, document_revision=0, source_fingerprint='', extractor_version=1, candidates=(TermC..., legacy_unscoped_suggestion='', needs_reassociation=False),), truncated_count=0, languages=(), suggestion_language='') = load()
+E        +        where load = <src.application.candidate_store.CandidateStore object at 0x000001B5F073E890>.load
+E        +      and   <src.application.book_glossary_store.BookGlossaryStore object at 0x000001B5EA5BD550> = glossary_store()
+E        +        where glossary_store = BookContext(book_id='bde33c4182d640a987a25d835ed7ff14', kind='clipboard', directory=WindowsPath('C:/Users/Administrato... project_id='', created_at='2026-12-08T06:23:35+00:00', last_opened_at='2026-12-08T06:23:35+00:00', newly_created=True).glossary_store
+E        +      and   <src.infrastructure.book_runtime_store.BookRuntimeStore object at 0x000001B5EF632050> = <src.application.book_save_coordinator.BookSaveCoordinator object at 0x000001B5EA524050>.runtime
+E        +        where <src.application.book_save_coordinator.BookSaveCoordinator object at 0x000001B5EA524050> = <src.ui.main_window.MainWindow object at 0x000001B5EF5E2900>._book_save_coordinator
+
+tests\test_term_audit_regressions.py:710: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_glossary_audit_completion.py::test_stale_ui_delta_preserves_new_background_evidence
+FAILED tests/test_glossary_remaining_review.py::test_ui_merges_ai_into_newer_persisted_local_evidence
+FAILED tests/test_term_audit_regressions.py::test_candidate_default_operation_id_is_idempotent
+FAILED tests/test_term_audit_regressions.py::test_candidate_retry_after_receipt_failure_only_repairs_candidate
+FAILED tests/test_term_audit_regressions.py::test_restore_removes_candidates_absent_from_selected_backup
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 5 failures !!!!!!!!!!!!!!!!!!!!!!!!!!
+5 failed, 1796 passed in 149.70s (0:02:29)

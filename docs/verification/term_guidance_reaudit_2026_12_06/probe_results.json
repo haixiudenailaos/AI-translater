@@ -1,0 +1,39 @@
+{
+  "ambiguous_fragment_owner": [
+    {
+      "manual": false,
+      "patches": 1,
+      "reviews": 0,
+      "after": "New met someone",
+      "counts": {
+        "applied": 1,
+        "skipped": 0,
+        "conflicts": 0
+      }
+    },
+    {
+      "manual": true,
+      "patches": 1,
+      "reviews": 0,
+      "after": "New met someone",
+      "counts": {
+        "applied": 1,
+        "skipped": 0,
+        "conflicts": 0
+      }
+    }
+  ],
+  "stale_global_patch": {
+    "written_before_global_change": 100,
+    "obsolete_writes_after_global_change": 250,
+    "current_effective_target": "Newest",
+    "global_change_durably_observed": true
+  },
+  "repeated_completed_check": {
+    "planner_calls": 2,
+    "classified_rows_each_time": [
+      1000,
+      1000
+    ]
+  }
+}

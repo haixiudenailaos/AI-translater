@@ -414,12 +414,12 @@ class EPUBProcessor:
                 except EpubImportCancelled:
                     raise
                 except Exception as e:
-                    print(f"⚠ 警告：解析manifest条目失败: {e}")
+                    logger.warning("解析manifest条目失败: %s", e)
                     continue
         except EpubImportCancelled:
             raise
         except Exception as e:
-            print(f"⚠ 警告：提取manifest时发生错误: {e}")
+            logger.warning("提取manifest时发生错误: %s", e)
 
         # spine（顺序）- 健壮的多版本兼容处理（单独try以确保即使manifest失败也能提取spine）
         try:
@@ -465,13 +465,13 @@ class EPUBProcessor:
                 format_info["spine_order"] = spine_order
             else:
                 # 如果spine提取失败，至少记录警告，并尝试从content_mappings推断
-                print("⚠ 警告：无法从EPUB提取spine_order，将从文档内容推断章节顺序")
+                logger.warning("无法从EPUB提取spine_order，将从文档内容推断章节顺序")
                 format_info["spine_order"] = []  # 保持为空列表，后续会从mappings推断
         except EpubImportCancelled:
             raise
         except Exception as e:
             # spine提取异常也要记录，不能静默失败
-            print(f"⚠ 警告：提取spine_order时发生错误: {e}")
+            logger.warning("提取spine_order时发生错误: %s", e)
             format_info["spine_order"] = []
 
         # TOC结构（简化保存：标题、href、层级）
@@ -579,11 +579,11 @@ class EPUBProcessor:
                     # 降级：原文文本（仅当全书中原文唯一时可靠）
                     existing_translations[original] = record
 
-                print(f"✓ 检测到已有翻译数据，已保留 {len(existing_translations)} 条翻译记录")
+                logger.info("检测到已有翻译数据，已保留 %d 条翻译记录", len(existing_translations))
             except EpubImportCancelled:
                 raise
             except Exception as e:
-                print(f"⚠ 警告：读取旧翻译数据失败: {e}")
+                logger.warning("读取旧翻译数据失败: %s", e)
                 existing_translations = {}
 
         # 提取文档内容为段落映射（严格按全局行号顺序）
@@ -754,7 +754,7 @@ class EPUBProcessor:
         if extract_images:
             try:
                 logger.debug("[import_epub] ====== 开始提取EPUB图片 ======")
-                print("📷 开始提取EPUB图片...")
+                logger.info("开始提取EPUB图片...")
                 image_count = 0
 
                 # P2-PERF-9：复用导入开始时建立的一次 item 索引。
@@ -811,7 +811,7 @@ class EPUBProcessor:
                                 mime,
                             )
                             image_count += 1
-                            print(f"  ✓ 提取图片: {name} ({len(data)} bytes)")
+                            logger.debug("提取图片: %s (%d bytes)", name, len(data))
                         else:
                             logger.debug("[import_epub] 非图片item，跳过: name=%s", item_name)
                     except EpubImportCancelled:
@@ -823,20 +823,18 @@ class EPUBProcessor:
                             e,
                             exc_info=True,
                         )
-                        print(f"⚠ 警告：提取单个图片失败: {e}")
                         continue
 
                 logger.debug("[import_epub] ====== 图片提取完成 ======")
                 logger.debug("[import_epub] 成功提取 %d 张图片", image_count)
                 logger.debug("[import_epub] images_mapping包含 %d 个条目", len(images_mapping))
-                print(f"✅ 图片提取完成，共 {image_count} 张图片")
+                logger.info("图片提取完成，共 %d 张图片", image_count)
             except EpubImportCancelled:
                 raise
             except Exception as e:
                 logger.error(
                     "[import_epub] 提取图片时发生错误: %s: %s", type(e).__name__, e, exc_info=True
                 )
-                print(f"⚠ 警告：提取图片时发生错误: {e}")
 
         # 写入文件
         logger.debug("[import_epub] ====== 开始写入文件 ======")
@@ -873,7 +871,6 @@ class EPUBProcessor:
         # 【关键修复】如果spine_order为空，从content_mappings推断章节顺序
         if not format_info.get("spine_order"):
             logger.warning("[import_epub] spine_order为空，正在从content_mappings推断章节顺序...")
-            print("⚠ spine_order为空，正在从content_mappings推断章节顺序...")
             # 提取所有章节ID并排序
             chapters = set()
             for item in content_mappings.values():
@@ -888,8 +885,8 @@ class EPUBProcessor:
                 logger.debug(
                     "[import_epub] 已推断 %d 个章节: %s", len(inferred_spine), inferred_spine
                 )
-            print(f"✓ 已推断 {len(inferred_spine)} 个章节（按文件名排序）")
-            print("⚠ 建议：使用 tools/fix_spine_order.py 从原EPUB提取精确的spine顺序")
+            logger.info("已推断 %d 个章节（按文件名排序）", len(inferred_spine))
+            logger.warning("建议：使用 tools/fix_spine_order.py 从原EPUB提取精确的spine顺序")
 
         _raise_if_epub_import_cancelled(cancel_requested)
         if progress_callback is not None:

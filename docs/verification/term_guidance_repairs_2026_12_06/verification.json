@@ -1,0 +1,45 @@
+{
+  "date": "2026-12-06",
+  "scope": [
+    "R1",
+    "R2",
+    "R3",
+    "R4",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5"
+  ],
+  "status": "code_repairs_verified",
+  "pytest": {
+    "passed": 2845,
+    "failed": 0,
+    "seconds": 372.78
+  },
+  "added_regressions": 45,
+  "pyright": {
+    "version": "1.1.414",
+    "errors": 0,
+    "warnings": 0,
+    "files": 142
+  },
+  "ruff": {
+    "version": "0.6.9",
+    "check": "passed",
+    "format": "passed",
+    "files": 312
+  },
+  "diff_check": "passed",
+  "production_benchmark": {
+    "runs": 1,
+    "performance_budget_pass": true
+  },
+  "not_performed": [
+    "35 real GUI recordings",
+    "online API and billing",
+    "real Tk autosave heartbeat",
+    "three-run reference-machine median",
+    "full long-running stress acceptance"
+  ]
+}

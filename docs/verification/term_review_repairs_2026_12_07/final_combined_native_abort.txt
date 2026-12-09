@@ -1,0 +1,63 @@
+Windows fatal exception: code 0x80000003
+
+Current thread 0x00007580 [Thread-2 (_save_worker)] (most recent call first):
+  Garbage-collecting
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\json\encoder.py", line 105 in __init__
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\json\__init__.py", line 175 in dump
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\infrastructure\atomic_file.py", line 119 in write_json_atomic
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\application\document_state_store.py", line 189 in publish_manifest
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\application\document_state_store.py", line 196 in mark_pending
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\application\book_save_coordinator.py", line 211 in prepare
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\application\autosave.py", line 639 in _save_worker_with_snapshots
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\application\autosave.py", line 593 in _save_worker
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1024 in run
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1082 in _bootstrap_inner
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1044 in _bootstrap
+
+Thread 0x00006b24 [book-evidence_0] (most recent call first):
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\concurrent\futures\thread.py", line 116 in _worker
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1024 in run
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1082 in _bootstrap_inner
+  File "C:\Users\Administrator\AppData\Local\Programs\Python\Python314\Lib\threading.py", line 1044 in _bootstrap
+
+Thread 0x00004f34 (most recent call first):
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\application\autosave.py", line 280 in flush
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\ui\main_window.py", line 2831 in flush_pending_save
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\src\ui\main_window.py", line 2936 in _save_book_document
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\tests\test_term_review_all_fixes.py", line 198 in test_missing_save_prepare_keeps_existing_body_and_dirty_edit
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\_pytest\python.py", line 167 in pytest_pyfunc_call
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\pluggy\_callers.py", line 121 in _multicall
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\pluggy\_manager.py", line 120 in _hookexec
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\pluggy\_hooks.py", line 512 in __call__
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\_pytest\python.py", line 1707 in runtest
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\_pytest\runner.py", line 184 in pytest_runtest_call
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\pluggy\_callers.py", line 121 in _multicall
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\pluggy\_manager.py", line 120 in _hookexec
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\pluggy\_hooks.py", line 512 in __call__
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\_pytest\runner.py", line 250 in <lambda>
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\_pytest\runner.py", line 361 in from_call
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\_pytest\runner.py", line 249 in call_and_report
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\_pytest\runner.py", line 139 in runtestprotocol
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\_pytest\runner.py", line 118 in pytest_runtest_protocol
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\pluggy\_callers.py", line 121 in _multicall
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\pluggy\_manager.py", line 120 in _hookexec
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\pluggy\_hooks.py", line 512 in __call__
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\_pytest\main.py", line 408 in pytest_runtestloop
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\pluggy\_callers.py", line 121 in _multicall
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\pluggy\_manager.py", line 120 in _hookexec
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\pluggy\_hooks.py", line 512 in __call__
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\_pytest\main.py", line 384 in _main
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\_pytest\main.py", line 330 in wrap_session
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\_pytest\main.py", line 377 in pytest_cmdline_main
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\pluggy\_callers.py", line 121 in _multicall
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\pluggy\_manager.py", line 120 in _hookexec
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\pluggy\_hooks.py", line 512 in __call__
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\_pytest\config\__init__.py", line 229 in _main
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\_pytest\config\__init__.py", line 253 in _console_main
+  File "C:\Users\Administrator\Desktop\AI-translater-1.6\.venv\Lib\site-packages\pytest\__main__.py", line 9 in <module>
+  File "<frozen runpy>", line 88 in _run_code
+  File "<frozen runpy>", line 203 in _run_module_as_main
+
+Current thread's C stack trace (most recent call first):
+  <cannot get C stack on this system>
+.....................................

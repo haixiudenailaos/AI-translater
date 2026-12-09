@@ -1,0 +1,4 @@
+c:\Users\Administrator\Desktop\AI-translater-1.6\src\ui\main_window.py
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\ui\main_window.py:346:37 - error: Cannot assign to attribute "feature_availability" for class "TranslationController"
+    Attribute "feature_availability" is unknown (reportAttributeAccessIssue)
+1 error, 0 warnings, 0 informations

@@ -1,0 +1,14 @@
+{
+  "src/application/autosave.py": "b12537f88b426172110460706906c05b332387a40b324b64e28d55fb3fa9a19a",
+  "src/application/book_format_migration.py": "3dbe81c0dfa3e8b318d606e9991671b284261a1fc275aea200014d0596157f80",
+  "src/application/book_save_coordinator.py": "6d9d212f994589b67744b4098b0308be6a4fe556acd408184afc5567a0ba0a92",
+  "src/application/glossary_usage_store.py": "cbc6c482c6f476bbec20c3bb6aa520563664920ab275b274795173f5316f0fae",
+  "src/application/translation_document.py": "726e2a974476819d59b93bbf1e7144d0a3b15f71988c840e4b2f07ef9bfa150a",
+  "src/application/translation_events.py": "eb1d5ecf2fdfd32924b456922df81bd80020212003124aef59bce8a0d7f3622a",
+  "src/core/translation_result.py": "45e78471b0f5ba77e8d06e353e6e8a4d7b27e47d58f2f6818e4e72f704370a86",
+  "src/core/translator.py": "9f100d55a434990c22ae9037ff410b7e17bbcaf903eb471ede7e7644969cc265",
+  "src/infrastructure/book_runtime_store.py": "b9d026d1af3297e20c433f9b37b670255fc6153fbd71b4ff7c903dfd66f5045a",
+  "src/ui/main_window.py": "1e278b7e51a2d7aa924c43f16a1197be8175a0db9c1a99ed37d74edf6742c4d8",
+  "src/ui/translation_controller.py": "872cba80c7c42584a4a8b231d3e5430aebec28c94e9f36ffe91e2ac48863cb95",
+  "tests/test_term_review_fixes_2026_12_07.py": "5ed2d25672fbc07696ea1b794e3a24af8cc5f362fdf117ad899373d306a1e401"
+}

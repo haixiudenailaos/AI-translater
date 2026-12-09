@@ -1,0 +1,358 @@
+........................................................................ [  2%]
+........................................................................ [  4%]
+........................................................................ [  7%]
+........................................................................ [  9%]
+........................................................................ [ 12%]
+........................................................................ [ 14%]
+........................................................................ [ 17%]
+........................................................................ [ 19%]
+........................................................................ [ 22%]
+.......................................................................F [ 24%]
+........................................................................ [ 27%]
+........................................................................ [ 29%]
+........................................................................ [ 32%]
+........................................................................ [ 34%]
+........................................................................ [ 37%]
+........................................................................ [ 39%]
+........................................................................ [ 41%]
+........................................................................ [ 44%]
+........................................................................ [ 46%]
+........................................................................ [ 49%]
+........................................................................ [ 51%]
+........................................................................ [ 54%]
+........................................................................ [ 56%]
+........................................................................ [ 59%]
+........................................................................ [ 61%]
+........................................................................ [ 64%]
+........................................................................ [ 66%]
+........................................................................ [ 69%]
+.............................F...F...................................... [ 71%]
+...................................FF................................... [ 74%]
+........................................................................ [ 76%]
+........................................................................ [ 79%]
+........................................................................ [ 81%]
+........................................................................ [ 83%]
+........................................................................ [ 86%]
+........................................................................ [ 88%]
+........................................................................ [ 91%]
+........................................................................ [ 93%]
+........................................................................ [ 96%]
+........................................................................ [ 98%]
+...................................                                      [100%]
+================================== FAILURES ===================================
+________________ test_stale_window_cannot_publish_formal_rule _________________
+
+tmp_path = WindowsPath('C:/Users/Administrator/AppData/Local/Temp/pytest-of-Administrator/pytest-162/test_stale_window_cannot_publi0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001B8AEAA33F0>
+
+    def test_stale_window_cannot_publish_formal_rule(tmp_path, monkeypatch):
+>       w = confirm_window(
+            tmp_path, monkeypatch, TermCandidate("c", "Alice", suggested_target="艾丽斯")
+        )
+
+tests\test_glossary_final_review.py:23: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+tmp_path = WindowsPath('C:/Users/Administrator/AppData/Local/Temp/pytest-of-Administrator/pytest-162/test_stale_window_cannot_publi0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001B8AEAA33F0>
+candidate = TermCandidate(id='c', source='Alice', frequency=0, first_position=-1, last_position=-1, chapter_counts={}, snippets=()...anguages=(), suggested_evidence_ids=(), language_states={}, legacy_unscoped_suggestion=None, needs_reassociation=False)
+dialog = 'yes'
+
+    def confirm_window(tmp_path, monkeypatch, candidate, *, dialog="yes"):
+        window = GlossaryWindow.__new__(GlossaryWindow)
+        window.feature_availability = FeatureAvailability(FeatureLevel.FULL)
+        window.window = object()
+        window.book_store = BookGlossaryStore.for_directory(tmp_path / "book")
+        window._book_document = BookGlossaryDocument(book_id="book")
+        window._book_loaded = True
+        window._candidate_store = CandidateStore(tmp_path / "book")
+        window._candidate_document = CandidateDocument(
+            suggestion_language="zh",
+            candidates=(candidate,),
+        )
+        window._candidate_stale_note = ""
+        window._default_language = "zh"
+        window.config_manager = SimpleNamespace(get_app_config=lambda: {"target_language": "中文"})
+        window._selected_candidate_ids = lambda: [candidate.id]
+        # 单选确认使用手工输入框；界面会先用建议译法预填。
+        window.candidate_target_var = SimpleNamespace(get=lambda: candidate.suggested_target)
+        window._scope = SimpleNamespace(get=lambda: "global")
+        window._render_candidates = Mock()
+        window.load_candidates = Mock()
+        monkeypatch.setattr(
+            "src.ui.glossary_window.messagebox.askyesnocancel", Mock(return_value=dialog)
+        )
+        for name in ("showwarning", "showerror", "showinfo"):
+            monkeypatch.setattr(f"src.ui.glossary_window.messagebox.{name}", Mock())
+        from dataclasses import replace
+    
+        from src.domain.term_candidate import SuggestionState
+        from src.infrastructure.book_runtime_store import BookRuntimeStore
+    
+        window._candidate_document = replace(
+            window._candidate_document,
+            candidates=tuple(
+                item.with_ai_suggestion(
+                    "zh",
+                    SuggestionState(
+                        target=item.suggested_target,
+                        category=item.category_hint,
+                        entity_id=item.suggested_entity_id,
+                        reading=item.suggested_reading,
+                    ),
+                )
+                for item in window._candidate_document.candidates
+            ),
+        )
+        window._candidate_store.save(window._candidate_document)
+        window._candidate_document = window._candidate_store.load()
+        runtime = BookRuntimeStore(tmp_path / "book" / "book_runtime.sqlite3")
+>       monkeypatch._term_test_runtimes.append(runtime)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       AttributeError: 'MonkeyPatch' object has no attribute '_term_test_runtimes'
+
+tests\test_entity_glossary_review_fixes_round2.py:550: AttributeError
+_____________ test_explicit_book_term_uses_selected_row_language ______________
+
+context = BookContext(book_id='26d2d489aeb94fa2b28c9f2f0fbf0d93', kind='clipboard', directory=WindowsPath('C:/Users/Administrato... project_id='', created_at='2026-12-07T02:49:44+00:00', last_opened_at='2026-12-07T02:49:45+00:00', newly_created=True)
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001B8AF934910>
+
+    def test_explicit_book_term_uses_selected_row_language(context, monkeypatch):
+        from src.application.book_state_mutation import find_alias_rule
+    
+        window = MainWindow.__new__(MainWindow)
+        window.feature_availability = FeatureAvailability(FeatureLevel.FULL)
+        window._document = TranslationDocument()
+        window._document.replace(["Alice"], ["Nouvelle"])
+        window._document.annotate_target_language(0, "fr")
+        window._selected_row_indices = lambda: [0]
+        window._book_glossary_store_for_state = context.glossary_store
+        window._term_sync_history = lambda: TermSyncHistory(context.history_dir)
+        window._acquire_book_write_lease = lambda _: True
+        window._release_book_write_lease = Mock()
+        window.update_status = Mock()
+        window.root = Mock()
+        monkeypatch.setattr(
+            "src.ui.main_window.simpledialog.askstring", Mock(side_effect=["Alice", "Nouvelle"])
+        )
+        with context.runtime_store() as runtime:
+            window._book_save_coordinator = SimpleNamespace(runtime=runtime)
+>           window.set_selected_book_term()
+
+tests\test_term_followup_repairs_2026_12_05.py:475: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+src\ui\main_window.py:66: in run
+    return method(self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src\ui\main_window.py:82: in guarded
+    return method(self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <src.ui.main_window.MainWindow object at 0x000001B8B677A270>
+
+    @_release_idle_write_after
+    @_term_feature_required(manual=True)
+    def set_selected_book_term(self) -> None:
+        """Explicit mapping for an ambiguous edit, bound to the selected row language."""
+        import uuid
+        from dataclasses import replace
+    
+        from ..application.book_state_mutation import (
+            ORIGIN_USER_EDIT,
+            BookStateMutation,
+            find_alias_rule,
+            merge_term_change,
+        )
+        from ..application.term_rule_changes import prepare_rule_transition
+        from ..application.term_sync_history import TermChangeGroupEntry
+        from ..domain.book_consistency import PendingSyncChange
+        from ..domain.book_glossary import merge_effective_rules
+        from ..domain.glossary import GlossaryRule
+    
+        indices = self._selected_row_indices()
+        if len(indices) != 1:
+            self.update_status("请选中一行，再设为本书术语。")
+            return
+        row = self._document.row(indices[0])
+        if not row.target_language:
+            self.update_status("该行译文语言未知，请先标注语言。")
+            return
+        identity = (row.row_id, row.edit_revision, row.metadata_revision)
+        source = simpledialog.askstring("设为本书术语", "输入本行原文中的术语：", parent=self.root)
+        if not source:
+            return
+        target = simpledialog.askstring(
+            "设为本书术语",
+            f"[{row.target_language}] 输入本行译文中对应的术语译法：",
+            parent=self.root,
+        )
+        if not target:
+            return
+        source, target = source.strip(), target.strip()
+        current_row = self._document.row(indices[0])
+        if (
+            current_row.row_id,
+            current_row.edit_revision,
+            current_row.metadata_revision,
+        ) != identity:
+            self.update_status("正文已变化，请重新选择术语。")
+            return
+        if source not in row.source or target not in row.target:
+            self.update_status("术语及译法必须分别出现在选中行的原文和译文中。")
+            return
+        store = self._book_glossary_store_for_state()
+        book = store.load() if store else None
+        history = self._term_sync_history()
+        if (
+            book is None
+            or store is None
+            or history is None
+            or not self._acquire_book_write_lease("设为本书术语")
+        ):
+            return
+>       snapshot = self.config_manager.get_glossary()
+                   ^^^^^^^^^^^^^^^^^^^
+E       AttributeError: 'MainWindow' object has no attribute 'config_manager'
+
+src\ui\main_window.py:5061: AttributeError
+______________ test_production_benchmark_failure_is_nonzero_exit ______________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001B8B01D0280>
+
+    def test_production_benchmark_failure_is_nonzero_exit(monkeypatch):
+        from docs.benchmarks import term_runtime_production_benchmark_2026_12_03 as benchmark
+    
+        monkeypatch.setattr("sys.argv", ["benchmark"])
+        monkeypatch.setattr(benchmark, "run_case", lambda **_: {"history_budget_pass": False})
+>       with pytest.raises(SystemExit) as error:
+             ^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE SystemExit
+
+tests\test_term_followup_repairs_2026_12_05.py:564: Failed
+---------------------------- Captured stdout call -----------------------------
+{"python": "3.14.5", "platform": "Windows-10-10.0.19045-SP0"}
+{"history_budget_pass": false, "performance_budget_pass": false, "performance_budget_enforced": false}
+____ test_unknown_legacy_suggestion_requires_assignment_before_adoption[1] ____
+
+tmp_path = WindowsPath('C:/Users/Administrator/AppData/Local/Temp/pytest-of-Administrator/pytest-162/test_unknown_legacy_suggestion0')
+schema = 1
+
+    @pytest.mark.parametrize("schema", [1, 2])
+    def test_unknown_legacy_suggestion_requires_assignment_before_adoption(tmp_path, schema):
+        payload = {
+            "schema_version": schema,
+            "candidates": [{"id": "c", "source": "Alice", "suggested_target": "Old"}],
+        }
+        if schema == 2:
+            payload["candidates"][0]["language_states"] = {
+                "": {"draft_target": "Old", "draft_origin": "legacy_unknown"}
+            }
+        candidates = CandidateStore(tmp_path / "candidates")
+        candidates.candidates_path.parent.mkdir(parents=True, exist_ok=True)
+        candidates.candidates_path.write_text(json.dumps(payload), encoding="utf-8")
+        expected = candidates.load()
+        candidate = expected.candidates[0]
+        assert candidate.legacy_unscoped_suggestion == "Old"
+        assert candidate.effective_target_for("fr") == ""
+        assert not expected.suggestions_match_language("fr")
+        context = BookRegistry(tmp_path / "books").resolve_or_create(
+            "clipboard", clipboard_source="Alice"
+        )
+        result = adopt_candidate(
+            candidates=candidates,
+            expected=expected,
+            books=context.glossary_store(),
+            runtime=None,
+            candidate_id="c",
+            language="fr",
+            source="Alice",
+            target="Old",
+        )
+        assert not result.rule_committed and not context.glossary_store().load().entities
+        assigned = candidate.assign_legacy_suggestion("fr")
+        candidates.save(
+            replace(expected, candidates=(assigned,), document_revision=expected.document_revision + 1)
+        )
+        result = adopt_candidate(
+            candidates=candidates,
+            expected=candidates.load(),
+            books=context.glossary_store(),
+            runtime=None,
+            candidate_id="c",
+            language="fr",
+            source="Alice",
+            target="Old",
+        )
+>       assert result.rule_committed
+E       AssertionError: assert False
+E        +  where False = AdoptionResult(operation_id='', rule_committed=False, candidate_updated=False, status='', reason='运行库不可用，草稿已保留，采用未发布', rule_execution_revision=0).rule_committed
+
+tests\test_term_pasted_audit_repairs.py:308: AssertionError
+---------------------------- Captured stdout call -----------------------------
+[2026-12-07 10:50:00] WARNING src.application.candidate_store: 候选文件升级前已备份到 C:\Users\Administrator\AppData\Local\Temp\pytest-of-Administrator\pytest-162\test_unknown_legacy_suggestion0\candidates\format_backups\term_candidates.schema1.json
+------------------------------ Captured log call ------------------------------
+WARNING  src.application.candidate_store:candidate_store.py:198 候选文件升级前已备份到 C:\Users\Administrator\AppData\Local\Temp\pytest-of-Administrator\pytest-162\test_unknown_legacy_suggestion0\candidates\format_backups\term_candidates.schema1.json
+____ test_unknown_legacy_suggestion_requires_assignment_before_adoption[2] ____
+
+tmp_path = WindowsPath('C:/Users/Administrator/AppData/Local/Temp/pytest-of-Administrator/pytest-162/test_unknown_legacy_suggestion1')
+schema = 2
+
+    @pytest.mark.parametrize("schema", [1, 2])
+    def test_unknown_legacy_suggestion_requires_assignment_before_adoption(tmp_path, schema):
+        payload = {
+            "schema_version": schema,
+            "candidates": [{"id": "c", "source": "Alice", "suggested_target": "Old"}],
+        }
+        if schema == 2:
+            payload["candidates"][0]["language_states"] = {
+                "": {"draft_target": "Old", "draft_origin": "legacy_unknown"}
+            }
+        candidates = CandidateStore(tmp_path / "candidates")
+        candidates.candidates_path.parent.mkdir(parents=True, exist_ok=True)
+        candidates.candidates_path.write_text(json.dumps(payload), encoding="utf-8")
+        expected = candidates.load()
+        candidate = expected.candidates[0]
+        assert candidate.legacy_unscoped_suggestion == "Old"
+        assert candidate.effective_target_for("fr") == ""
+        assert not expected.suggestions_match_language("fr")
+        context = BookRegistry(tmp_path / "books").resolve_or_create(
+            "clipboard", clipboard_source="Alice"
+        )
+        result = adopt_candidate(
+            candidates=candidates,
+            expected=expected,
+            books=context.glossary_store(),
+            runtime=None,
+            candidate_id="c",
+            language="fr",
+            source="Alice",
+            target="Old",
+        )
+        assert not result.rule_committed and not context.glossary_store().load().entities
+        assigned = candidate.assign_legacy_suggestion("fr")
+        candidates.save(
+            replace(expected, candidates=(assigned,), document_revision=expected.document_revision + 1)
+        )
+        result = adopt_candidate(
+            candidates=candidates,
+            expected=candidates.load(),
+            books=context.glossary_store(),
+            runtime=None,
+            candidate_id="c",
+            language="fr",
+            source="Alice",
+            target="Old",
+        )
+>       assert result.rule_committed
+E       AssertionError: assert False
+E        +  where False = AdoptionResult(operation_id='', rule_committed=False, candidate_updated=False, status='', reason='运行库不可用，草稿已保留，采用未发布', rule_execution_revision=0).rule_committed
+
+tests\test_term_pasted_audit_repairs.py:308: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_glossary_final_review.py::test_stale_window_cannot_publish_formal_rule
+FAILED tests/test_term_followup_repairs_2026_12_05.py::test_explicit_book_term_uses_selected_row_language
+FAILED tests/test_term_followup_repairs_2026_12_05.py::test_production_benchmark_failure_is_nonzero_exit
+FAILED tests/test_term_pasted_audit_repairs.py::test_unknown_legacy_suggestion_requires_assignment_before_adoption[1]
+FAILED tests/test_term_pasted_audit_repairs.py::test_unknown_legacy_suggestion_requires_assignment_before_adoption[2]
+5 failed, 2910 passed in 419.06s (0:06:59)

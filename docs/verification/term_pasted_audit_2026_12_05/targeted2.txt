@@ -1,0 +1,69 @@
+..............................F......................................... [ 56%]
+..................FF.FF.................................                 [100%]
+================================== FAILURES ===================================
+______ test_retranslation_replaces_old_language_usage_hits_and_evidence _______
+tests\test_term_pasted_audit_repairs.py:132: in test_retranslation_replaces_old_language_usage_hits_and_evidence
+    assert [r[0] for r in runtime._connection.execute(f"SELECT language FROM {table}")] == [
+E   AssertionError: assert [] == ['fr']
+E     
+E     Right contains one more item: 'fr'
+E     Use -v to get more diff
+_ test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[False-undo_term_sync_group] _
+tests\test_term_review_repairs_2026_12_05.py:236: in test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal
+    getattr(window, method)()
+src\ui\main_window.py:64: in run
+    return method(self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src\ui\main_window.py:80: in guarded
+    return method(self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src\ui\main_window.py:4046: in undo_term_sync_group
+    f"将撤销术语同步组 {entry.related_group_id or entry.group_id}\n"
+                ^^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'types.SimpleNamespace' object has no attribute 'related_group_id'
+_ test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[False-redo_term_sync_group] _
+tests\test_term_review_repairs_2026_12_05.py:236: in test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal
+    getattr(window, method)()
+src\ui\main_window.py:64: in run
+    return method(self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src\ui\main_window.py:80: in guarded
+    return method(self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src\ui\main_window.py:4116: in redo_term_sync_group
+    f"将重做术语同步组 {entry.related_group_id or entry.group_id}\n"
+                ^^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'types.SimpleNamespace' object has no attribute 'related_group_id'
+_ test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[True-undo_term_sync_group] _
+tests\test_term_review_repairs_2026_12_05.py:236: in test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal
+    getattr(window, method)()
+src\ui\main_window.py:64: in run
+    return method(self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src\ui\main_window.py:80: in guarded
+    return method(self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src\ui\main_window.py:4046: in undo_term_sync_group
+    f"将撤销术语同步组 {entry.related_group_id or entry.group_id}\n"
+                ^^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'types.SimpleNamespace' object has no attribute 'related_group_id'
+_ test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[True-redo_term_sync_group] _
+tests\test_term_review_repairs_2026_12_05.py:236: in test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal
+    getattr(window, method)()
+src\ui\main_window.py:64: in run
+    return method(self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src\ui\main_window.py:80: in guarded
+    return method(self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src\ui\main_window.py:4116: in redo_term_sync_group
+    f"将重做术语同步组 {entry.related_group_id or entry.group_id}\n"
+                ^^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'types.SimpleNamespace' object has no attribute 'related_group_id'
+=========================== short test summary info ===========================
+FAILED tests/test_term_pasted_audit_repairs.py::test_retranslation_replaces_old_language_usage_hits_and_evidence
+FAILED tests/test_term_review_repairs_2026_12_05.py::test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[False-undo_term_sync_group]
+FAILED tests/test_term_review_repairs_2026_12_05.py::test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[False-redo_term_sync_group]
+FAILED tests/test_term_review_repairs_2026_12_05.py::test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[True-undo_term_sync_group]
+FAILED tests/test_term_review_repairs_2026_12_05.py::test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[True-redo_term_sync_group]
+5 failed, 123 passed in 19.71s

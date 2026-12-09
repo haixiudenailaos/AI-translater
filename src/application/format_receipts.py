@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import replace
@@ -173,10 +174,13 @@ def _publish_manifest_receipt(directory: Path, receipt: dict[str, Any]) -> None:
         from .document_state_store import DocumentStateStore
 
         store = DocumentStateStore(state)
-        manifest = store.load()
-        if manifest is None:
-            raise ValueError("升级发布清单不可读，保留升级准备凭证")
-        store.publish_manifest(replace(manifest, **receipt))
+        # 读取与写回必须是一个原子事务：正文保存线程可能同时登记
+        # pending_save_token，若在此读取旧清单后整体写回，会覆盖该凭证。
+        with store.lock():
+            manifest = store.load()
+            if manifest is None:
+                raise ValueError("升级发布清单不可读，保留升级准备凭证")
+            store.publish_manifest(replace(manifest, **receipt))
         from .book_registry import BookRegistry
 
         registry = BookRegistry.registry_for_directory(directory)
@@ -186,11 +190,25 @@ def _publish_manifest_receipt(directory: Path, receipt: dict[str, Any]) -> None:
             BookRegistry(registry.parent).record_format_publication(manifest.book_id, receipt)
 
 
+def _read_receipt_json(path: Path) -> object:
+    """Read a receipt, retrying the transient Windows sharing error."""
+    for attempt in range(4):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except PermissionError:
+            if attempt == 3:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
 def read_publication(directory: Path, *, artifact: str = "") -> dict[str, Any]:
     path = directory / RECEIPT_FILENAME
     if not path.exists():
         return {}
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    # Windows 上发布凭证正被替换时，读取可能短暂返回 PermissionError；
+    # 与原子写入的重试对称处理，避免把瞬态占用误判为词表损坏。
+    raw = _read_receipt_json(path)
     if not isinstance(raw, dict):
         raise ValueError("格式发布凭证无效")
     typed = cast(dict[str, Any], raw)

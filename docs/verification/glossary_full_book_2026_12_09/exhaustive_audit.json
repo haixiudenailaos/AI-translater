@@ -1,0 +1,42 @@
+{
+  "book_id": "1a8908905ec74c4f9372bf72d93ae54e",
+  "language": "zh",
+  "signature": "ddaaeaf0a6b16a8e9fb4ec4422bcd619",
+  "rules_digest": "a758ee8579b07520",
+  "patches": [],
+  "manual_patch_proposals": [],
+  "retranslation_indices": [
+    273,
+    276,
+    867,
+    1518,
+    1526,
+    2481,
+    2658
+  ],
+  "review_items": [],
+  "untranslated_indices": [],
+  "language_skipped_indices": [],
+  "language_unknown_indices": [],
+  "exception_indices": [],
+  "protected_indices": [],
+  "summary": {
+    "rows_checked": 3105,
+    "patches": 0,
+    "manual_patch_proposals": 0,
+    "retranslation_indices": 7,
+    "review_items": 0,
+    "untranslated_indices": 0,
+    "language_skipped_indices": 0,
+    "language_unknown_indices": 0,
+    "exception_indices": 0,
+    "protected_indices": 0
+  },
+  "manual_pending_indices": [],
+  "history_complete": true,
+  "historical_indices": [],
+  "history_unknown_indices": [],
+  "review_pending_indices": [],
+  "execution_rule_digests": {},
+  "has_usable_rules": true
+}

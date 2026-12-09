@@ -275,9 +275,11 @@ def test_ui_rechecks_document_after_dialogs_and_saves_actual_effects(tmp_path):
 def test_ui_automatic_check_after_annotation_is_preview_only(tmp_path):
     window = _window(tmp_path)
     window.feature_availability = SimpleNamespace(allows_translation_repair=True)
-    book = SimpleNamespace(consistency=SimpleNamespace(enabled=True))
+    book = SimpleNamespace(consistency=SimpleNamespace(enabled=True), automatic_glossary_scans=())
     window._book_glossary_store_for_state = lambda: SimpleNamespace(load=lambda: book)
     window._metadata_check_only = (window._document, window._document.version)
     window._start_term_consistency_repair = Mock()
     window._auto_term_local_sync()
-    window._start_term_consistency_repair.assert_called_once_with(auto=True, check_only=True)
+    window._start_term_consistency_repair.assert_called_once_with(
+        auto=True, allow_auto_paid=False, check_only=True
+    )

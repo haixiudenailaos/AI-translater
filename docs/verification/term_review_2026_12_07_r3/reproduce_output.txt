@@ -1,0 +1,4 @@
+{"case": "same_key_edit_keeps_provenance", "retired_targets": [], "candidate_id": "", "operation_id": "", "value_digest": "", "pass": false}
+{"case": "key_change_replaces_old_binding", "rules": [["Alice", "zh"], ["Alicia", "zh"]], "pass": false}
+{"case": "explicit_book_term_inherits_effective_rule", "match_mode": "auto", "variants": [], "pass": false}
+{"case": "multi_fragment_group_undo", "restored": "艾丽斯遇见了鲍勃", "applied_rows": 2, "conflict_rows": 0, "pass": true}

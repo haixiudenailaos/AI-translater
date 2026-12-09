@@ -21,6 +21,7 @@ from src.application.feature_availability import (
     FeatureAvailability,
     FeatureLevel,
     configure_default_feature_availability,
+    get_default_feature_availability,
 )
 from src.bootstrap import create_app_context
 from src.ui.window_geometry import WindowGeometryTracker
@@ -46,12 +47,45 @@ def run_packaged_smoke_test(*, verify_gui: bool = True) -> int:
         return 1
 
     if verify_gui:
-        root = tk.Tk()
-        try:
-            root.withdraw()
-            root.update_idletasks()
-        finally:
-            root.destroy()
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        from src.app_paths import AppPaths
+        from src.config.config_manager import ConfigManager
+        from src.infrastructure.storage_paths import StoragePathResolver
+        from src.ui.main_window import MainWindow
+
+        # Exercise the release menus/controllers, with isolated data and no credentials.
+        with TemporaryDirectory(prefix="translator-smoke-") as temp_dir:
+            data_dir = Path(temp_dir)
+            paths = AppPaths.create(
+                data_dir=data_dir,
+                config_dir=data_dir / "config",
+                workspace_dir=data_dir / "workspace",
+                log_dir=data_dir / "logs",
+            )
+            config = ConfigManager(
+                app_paths=paths, secret_store=SimpleNamespace(retrieve=lambda _identifier: "")
+            )
+            resolver = StoragePathResolver(paths)
+            storage = resolver.resolve(None)
+            resolver.ensure_directories(storage)
+            previous_availability = get_default_feature_availability()
+            root = tk.Tk()
+            window = None
+            try:
+                root.withdraw()
+                configure_default_feature_availability(FEATURE_AVAILABILITY)
+                window = MainWindow(root, config, app_paths=paths, storage_paths=storage)
+                root.update_idletasks()
+            finally:
+                try:
+                    if window is not None:
+                        window.close()
+                finally:
+                    root.destroy()
+                    configure_default_feature_availability(previous_availability)
     return 0
 
 

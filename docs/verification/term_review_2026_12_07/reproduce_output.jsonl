@@ -1,0 +1,3 @@
+{"issue": 1, "before": [false], "after": [true], "reserved_again": true}
+{"issue": 2, "before": {"rows": 1, "usage": 1, "batches": 2, "nodes": 2, "commits": 2}, "after": {"rows": 1, "usage": 1, "batches": 2, "nodes": 2, "commits": 2}, "removed": 0, "batch_usage_refs": [["b0", 0], ["b1", 1]]}
+{"issue": 3, "inherited_mode": "word", "learned_mode": "auto", "learned_target": "新", "sample": "小新", "original_result": "missing", "learned_result": "exact"}

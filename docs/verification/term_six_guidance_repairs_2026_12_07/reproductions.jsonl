@@ -1,0 +1,2 @@
+{"case": "old_batch_releases_new_policy", "policy_before": 1, "policy_after": 1, "saved": true, "next_patches": 0, "next_retranslate": [], "history_complete": true, "history_unknown": []}
+{"case": "rule_aba_undo", "rule_equal_after_later_edits": false, "original_entity_revision": 2, "later_entity_revision": 4, "restored_rules": 0, "failed_rules": 1, "final_target": "B"}

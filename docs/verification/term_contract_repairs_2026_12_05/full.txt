@@ -1,0 +1,86 @@
+........................................................................ [  2%]
+........................................................................ [  5%]
+.........................................................F.F............ [  8%]
+...............................................F........................ [ 10%]
+........................................................................ [ 13%]
+........................................................................ [ 16%]
+.........................................................F.............. [ 18%]
+........................................................................ [ 21%]
+........................................................................ [ 24%]
+.......................................F................................ [ 26%]
+........................................................................ [ 29%]
+........................................................................ [ 32%]
+........................................................................ [ 35%]
+........................................................................ [ 37%]
+........................................................................ [ 40%]
+........................................................................ [ 43%]
+........................................................................ [ 45%]
+........................................................................ [ 48%]
+........................................................................ [ 51%]
+........................................................................ [ 53%]
+........................................................................ [ 56%]
+........................................................................ [ 59%]
+........................................................................ [ 61%]
+........................................................................ [ 64%]
+........................................................................ [ 67%]
+.....................................................F.................. [ 70%]
+........................................................................ [ 72%]
+........................................................................ [ 75%]
+........................................................................ [ 78%]
+........................................................................ [ 80%]
+........................................................................ [ 83%]
+........................................................................ [ 86%]
+........................................................................ [ 88%]
+........................................................................ [ 91%]
+........................................................................ [ 94%]
+........................................................................ [ 97%]
+........................................................................ [ 99%]
+.......                                                                  [100%]
+================================== FAILURES ===================================
+_________ test_other_language_confirmation_accepts_new_suggestion[ai] _________
+tests\test_candidate_language_integration.py:48: in test_other_language_confirmation_accepts_new_suggestion
+    assert candidate.suggested_target == "���ݧڧ��"
+E   AssertionError: assert '����˹' == '���ݧڧ��'
+E     
+E     - ���ݧڧ��
+E     + ����˹
+________ test_evidence_language_switch_does_not_relabel_old_suggestion ________
+tests\test_candidate_language_integration.py:59: in test_evidence_language_switch_does_not_relabel_old_suggestion
+    assert updated.candidates[0].suggested_target == ""
+E   AssertionError: assert '����˹' == ''
+E     
+E     + ����˹
+___ TestEvidence.test_apply_preserves_human_status_and_existing_suggestion ____
+tests\test_candidate_store.py:185: in test_apply_preserves_human_status_and_existing_suggestion
+    assert by_id["c_3"].suggested_target == "�ɽ���"
+E   AssertionError: assert '�½���' == '�ɽ���'
+E     
+E     - �ɽ���
+E     + �½���
+_ TestEntityAndReadingSuggestions.test_apply_clears_other_language_suggestions_first _
+tests\test_entity_glossary_review_fixes_round2.py:487: in test_apply_clears_other_language_suggestions_first
+    assert by_id["c_1"].suggested_target == "���ݧڧ��"
+E   AssertionError: assert '����˹' == '���ݧڧ��'
+E     
+E     - ���ݧڧ��
+E     + ����˹
+_____________ test_ui_ai_batch_accepts_authorized_language_switch _____________
+tests\test_glossary_audit_completion.py:502: in test_ui_ai_batch_accepts_authorized_language_switch
+    assert w._candidate_document.candidates[0].suggested_target == "���ݧڧ��"
+E   AssertionError: assert '����˹' == '���ݧڧ��'
+E     
+E     - ���ݧڧ��
+E     + ����˹
+_ test_cancelled_history_resumes_durable_evidence_without_replaying_whole_book _
+tests\test_term_consistency_acceptance_repairs.py:378: in test_cancelled_history_resumes_durable_evidence_without_replaying_whole_book
+    assert 0 < resumed.nodes_checked < 64
+E   AssertionError: assert 300 < 64
+E    +  where 300 = HistoryPlanResult(plan=TermConsistencyPlan(book_id='a7e48841542e4c0b8969d616134123c1', language='en', signature='2fbb3...4, 'matching_s': 0.018097599997418, 'total_s': 0.08236670000042068}, nodes_checked=300, full_nodes=10, delta_nodes=290).nodes_checked
+=========================== short test summary info ===========================
+FAILED tests/test_candidate_language_integration.py::test_other_language_confirmation_accepts_new_suggestion[ai]
+FAILED tests/test_candidate_language_integration.py::test_evidence_language_switch_does_not_relabel_old_suggestion
+FAILED tests/test_candidate_store.py::TestEvidence::test_apply_preserves_human_status_and_existing_suggestion
+FAILED tests/test_entity_glossary_review_fixes_round2.py::TestEntityAndReadingSuggestions::test_apply_clears_other_language_suggestions_first
+FAILED tests/test_glossary_audit_completion.py::test_ui_ai_batch_accepts_authorized_language_switch
+FAILED tests/test_term_consistency_acceptance_repairs.py::test_cancelled_history_resumes_durable_evidence_without_replaying_whole_book
+6 failed, 2665 passed in 268.56s (0:04:28)

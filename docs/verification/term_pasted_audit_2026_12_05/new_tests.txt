@@ -1,0 +1,37 @@
+...........................FFFF........F......                           [100%]
+================================== FAILURES ===================================
+_ test_candidate_adoption_callbacks_enforce_full[_adopt_candidates_schema2-off] _
+tests\test_term_pasted_audit_repairs.py:107: in test_candidate_adoption_callbacks_enforce_full
+    ui._adopt_candidates_schema2(None, None, None, None, None)
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'GlossaryWindow' object has no attribute '_adopt_candidates_schema2'
+_ test_candidate_adoption_callbacks_enforce_full[_adopt_candidates_schema2-storage_preview] _
+tests\test_term_pasted_audit_repairs.py:107: in test_candidate_adoption_callbacks_enforce_full
+    ui._adopt_candidates_schema2(None, None, None, None, None)
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'GlossaryWindow' object has no attribute '_adopt_candidates_schema2'
+_ test_candidate_adoption_callbacks_enforce_full[_adopt_candidates_schema2-translation_repair] _
+tests\test_term_pasted_audit_repairs.py:107: in test_candidate_adoption_callbacks_enforce_full
+    ui._adopt_candidates_schema2(None, None, None, None, None)
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'GlossaryWindow' object has no attribute '_adopt_candidates_schema2'
+______ test_retranslation_replaces_old_language_usage_hits_and_evidence _______
+tests\test_term_pasted_audit_repairs.py:132: in test_retranslation_replaces_old_language_usage_hits_and_evidence
+    assert [r[0] for r in runtime._connection.execute(f"SELECT language FROM {table}")] == [
+E   AssertionError: assert ['en', 'fr'] == ['fr']
+E     
+E     At index 0 diff: 'en' != 'fr'
+E     Left contains one more item: 'fr'
+E     Use -v to get more diff
+____________ test_failed_disable_stays_visibly_stopped_until_saved ____________
+tests\test_term_pasted_audit_repairs.py:297: in test_failed_disable_stays_visibly_stopped_until_saved
+    ui._toggle_term_consistency_mode()
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'MainWindow' object has no attribute '_toggle_term_consistency_mode'. Did you mean: '_finish_term_consistency_plan'?
+=========================== short test summary info ===========================
+FAILED tests/test_term_pasted_audit_repairs.py::test_candidate_adoption_callbacks_enforce_full[_adopt_candidates_schema2-off]
+FAILED tests/test_term_pasted_audit_repairs.py::test_candidate_adoption_callbacks_enforce_full[_adopt_candidates_schema2-storage_preview]
+FAILED tests/test_term_pasted_audit_repairs.py::test_candidate_adoption_callbacks_enforce_full[_adopt_candidates_schema2-translation_repair]
+FAILED tests/test_term_pasted_audit_repairs.py::test_retranslation_replaces_old_language_usage_hits_and_evidence
+FAILED tests/test_term_pasted_audit_repairs.py::test_failed_disable_stays_visibly_stopped_until_saved
+5 failed, 41 passed in 7.73s

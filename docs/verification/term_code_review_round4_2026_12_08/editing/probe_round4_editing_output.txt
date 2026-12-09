@@ -1,0 +1,21 @@
+[P1.variants] target='爱丽丝' variants=('Alicia',) retired=('艾丽斯',)
+[P1.other_alias] Alicia rule target='艾丽西娅' (unchanged=True)
+[P1.new_main_not_variant] new main in variants: False
+[P1.old_main_retired] old main retired: True; old main still allowed: False
+[P2.single] proposals=[('Alice', '艾丽斯', '爱丽丝', 'confident')]
+[P2.two_terms] proposals=[('Alice', '艾丽斯', '爱丽丝')] ambiguous=[('', '无法唯一映射完整术语区间，请显式设为本书术语')]
+[P2.clear] proposals=0 ambiguous=1
+[P3.ai_refresh] c1.draft='爱丽丝' c2.draft=''
+[P3.local_refresh] c1.draft='爱丽丝' c2.draft=''
+[P3.refresh_local] c1.draft='爱丽丝' c2.draft=''
+[P3.rescan_same_fp] c1.id=c1 draft='爱丽丝' | c2.id=c2 draft=''
+[P3.rescan_new_fp] c1.id=c1 draft='爱丽丝' | c2.id=c2 draft=''
+[P3.language_switch] c1.draft(zh)='爱丽丝' c1.effective(zh)='爱丽丝'
+[P3.without_suggestions] c1.draft='爱丽丝' c2.draft=''
+[P4.schema1_with_ai_confidence] draft='艾丽斯' origin='legacy_unknown' ai=None ai_source=None
+[P4.schema2_repair_with_ai_confidence] draft='艾丽斯' origin='legacy_unknown' ai=None ai_source=None
+[P4.schema2_plain_suggestion] draft='艾丽斯' origin='legacy_unknown' ai=None
+[P5.first_adoption] op=b812e94fdef44379a889d9da156551f8 rule=True cand=True status=adopted
+[P5.second_adoption] op=b812e94fdef44379a889d9da156551f8 status=already_adopted rule_count=1 target='爱丽丝'
+[P5.new_draft_adoption] status=adopted rule_target='爱丽丝2' receipt_input_rev=2 draft_rev=2
+[P5.ignore_clears_intent] intent_before=True intent_after=False receipt_after=True

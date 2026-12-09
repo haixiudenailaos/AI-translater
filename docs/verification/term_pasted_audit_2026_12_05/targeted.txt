@@ -1,0 +1,127 @@
+.........................F..FFF...F.....F...FFFFFF..............FFF..... [ 87%]
+..........                                                               [100%]
+================================== FAILURES ===================================
+___________ test_rules_only_group_inverse_releases_real_lease[True] ___________
+tests\test_term_followup_repairs_2026_12_05.py:393: in test_rules_only_group_inverse_releases_real_lease
+    with pytest.raises(OSError):
+         ^^^^^^^^^^^^^^^^^^^^^^
+E   Failed: DID NOT RAISE OSError
+____________ test_annotation_preview_reports_individual_languages _____________
+tests\test_term_followup_repairs_2026_12_05.py:439: in test_annotation_preview_reports_individual_languages
+    window.annotate_translation_language(indices=[0, 1, 2])
+src\ui\main_window.py:78: in guarded
+    if not self._term_action_allowed(manual=manual):
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src\ui\main_window.py:4838: in _term_action_allowed
+    self.update_status(availability.preview_notice or "当前发行版本尚未开放此术语增强操作。")
+src\ui\main_window.py:6384: in update_status
+    self.status_label.config(text=message)
+    ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'MainWindow' object has no attribute 'status_label'
+_____________ test_explicit_book_term_uses_selected_row_language ______________
+tests\test_term_followup_repairs_2026_12_05.py:466: in test_explicit_book_term_uses_selected_row_language
+    assert find_alias_rule(book.entities, "Alice", "fr")[1].target == "Nouvelle"
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   TypeError: 'NoneType' object is not subscriptable
+_________ test_candidate_intent_is_visible_and_retry_reuses_operation _________
+tests\test_term_followup_repairs_2026_12_05.py:525: in test_candidate_intent_is_visible_and_retry_reuses_operation
+    window.resume_pending_adoptions()
+src\ui\glossary_window.py:1037: in resume_pending_adoptions
+    if not self._candidate_adoption_available():
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src\ui\glossary_window.py:1099: in _candidate_adoption_available
+    messagebox.showinfo("候选采用", availability.preview_notice or "当前发行版本尚未开放候选采用。", parent=self.window)
+..\..\AppData\Local\Programs\Python\Python314\Lib\tkinter\messagebox.py:88: in showinfo
+    return _show(title, message, INFO, OK, **options)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+..\..\AppData\Local\Programs\Python\Python314\Lib\tkinter\messagebox.py:76: in _show
+    res = Message(**options).show()
+          ^^^^^^^^^^^^^^^^^^^^^^^^^
+..\..\AppData\Local\Programs\Python\Python314\Lib\tkinter\commondialog.py:45: in show
+    s = master.tk.call(self.command, *master._options(self.options))
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   TypeError: Value after * must be an iterable, not Mock
+__ test_inherited_ui_dispatches_only_chosen_rules_rows_and_actual_languages ___
+tests\test_term_followup_repairs_2026_12_05.py:595: in test_inherited_ui_dispatches_only_chosen_rules_rows_and_actual_languages
+    assert remaining == policies - {released}
+E   AssertionError: assert frozenset({'0...b38ca82e5d9'}) == frozenset({'0...a1bf089ced2'})
+E     
+E     Extra items in the left set:
+E     '22ea17a1a713f1de9af740d76e344332\x1fAlice\x1ffr\x1fd0b4cb38ca82e5d9'
+E     Use -v to get more diff
+___________ test_deferred_rule_repair_cannot_reauthorize_after_stop ___________
+tests\test_term_review_repairs_2026_12_05.py:154: in test_deferred_rule_repair_cannot_reauthorize_after_stop
+    window._on_book_rules_changed()
+src\ui\main_window.py:78: in guarded
+    if not self._term_action_allowed(manual=manual):
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src\ui\main_window.py:4838: in _term_action_allowed
+    self.update_status(availability.preview_notice or "当前发行版本尚未开放此术语增强操作。")
+src\ui\main_window.py:6384: in update_status
+    self.status_label.config(text=message)
+    ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'MainWindow' object has no attribute 'status_label'
+_ test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[False-undo_term_sync_group] _
+tests\test_term_review_repairs_2026_12_05.py:236: in test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal
+    assert window._term_sync_paused
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'MainWindow' object has no attribute '_term_sync_paused'
+_ test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[False-redo_term_sync_group] _
+tests\test_term_review_repairs_2026_12_05.py:236: in test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal
+    assert window._term_sync_paused
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'MainWindow' object has no attribute '_term_sync_paused'
+_ test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[False-recover_pending_term_inverse] _
+tests\test_term_review_repairs_2026_12_05.py:236: in test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal
+    assert window._term_sync_paused
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'MainWindow' object has no attribute '_term_sync_paused'
+_ test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[True-undo_term_sync_group] _
+tests\test_term_review_repairs_2026_12_05.py:236: in test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal
+    assert window._term_sync_paused
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'MainWindow' object has no attribute '_term_sync_paused'
+_ test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[True-redo_term_sync_group] _
+tests\test_term_review_repairs_2026_12_05.py:236: in test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal
+    assert window._term_sync_paused
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'MainWindow' object has no attribute '_term_sync_paused'
+_ test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[True-recover_pending_term_inverse] _
+tests\test_term_review_repairs_2026_12_05.py:236: in test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal
+    assert window._term_sync_paused
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'MainWindow' object has no attribute '_term_sync_paused'
+____________ test_paid_term_work_blocked_at_conservative_capacity _____________
+tests\test_build_feature_and_queue_ui.py:163: in test_paid_term_work_blocked_at_conservative_capacity
+    assert window._set_term_pause_reason.called
+E   AssertionError: assert False
+E    +  where False = <Mock id='1808760394416'>.called
+E    +    where <Mock id='1808760394416'> = <src.ui.main_window.MainWindow object at 0x000001A522854AD0>._set_term_pause_reason
+_______________ test_paid_term_work_blocked_at_reject_capacity ________________
+tests\test_build_feature_and_queue_ui.py:177: in test_paid_term_work_blocked_at_reject_capacity
+    assert warned.called
+E   AssertionError: assert False
+E    +  where False = <Mock id='1808760395424'>.called
+________________ test_paid_term_work_allowed_when_capacity_ok _________________
+tests\test_build_feature_and_queue_ui.py:188: in test_paid_term_work_allowed_when_capacity_ok
+    assert window._allow_paid_term_work("补充术语修复") is True
+E   AssertionError: assert False is True
+E    +  where False = _allow_paid_term_work('补充术语修复')
+E    +    where _allow_paid_term_work = <src.ui.main_window.MainWindow object at 0x000001A522855940>._allow_paid_term_work
+=========================== short test summary info ===========================
+FAILED tests/test_term_followup_repairs_2026_12_05.py::test_rules_only_group_inverse_releases_real_lease[True]
+FAILED tests/test_term_followup_repairs_2026_12_05.py::test_annotation_preview_reports_individual_languages
+FAILED tests/test_term_followup_repairs_2026_12_05.py::test_explicit_book_term_uses_selected_row_language
+FAILED tests/test_term_followup_repairs_2026_12_05.py::test_candidate_intent_is_visible_and_retry_reuses_operation
+FAILED tests/test_term_followup_repairs_2026_12_05.py::test_inherited_ui_dispatches_only_chosen_rules_rows_and_actual_languages
+FAILED tests/test_term_review_repairs_2026_12_05.py::test_deferred_rule_repair_cannot_reauthorize_after_stop
+FAILED tests/test_term_review_repairs_2026_12_05.py::test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[False-undo_term_sync_group]
+FAILED tests/test_term_review_repairs_2026_12_05.py::test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[False-redo_term_sync_group]
+FAILED tests/test_term_review_repairs_2026_12_05.py::test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[False-recover_pending_term_inverse]
+FAILED tests/test_term_review_repairs_2026_12_05.py::test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[True-undo_term_sync_group]
+FAILED tests/test_term_review_repairs_2026_12_05.py::test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[True-redo_term_sync_group]
+FAILED tests/test_term_review_repairs_2026_12_05.py::test_group_inverse_does_not_mutate_before_write_lease_or_task_terminal[True-recover_pending_term_inverse]
+FAILED tests/test_build_feature_and_queue_ui.py::test_paid_term_work_blocked_at_conservative_capacity
+FAILED tests/test_build_feature_and_queue_ui.py::test_paid_term_work_blocked_at_reject_capacity
+FAILED tests/test_build_feature_and_queue_ui.py::test_paid_term_work_allowed_when_capacity_ok
+15 failed, 67 passed in 12.20s

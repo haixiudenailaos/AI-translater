@@ -1,0 +1,13 @@
+{
+  "ok": true,
+  "rows": 3105,
+  "nonempty_targets": 2,
+  "repaired_target_persisted": true,
+  "correct_target_persisted": true,
+  "scan_fingerprint_persisted": true,
+  "scan_skipped": true,
+  "api_requests": [],
+  "api_still_uninitialized": true,
+  "pending_save_token": "",
+  "recovery_error": ""
+}

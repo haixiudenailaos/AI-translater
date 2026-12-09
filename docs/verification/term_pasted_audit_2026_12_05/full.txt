@@ -1,0 +1,97 @@
+........................................................................ [  2%]
+........................................................................ [  5%]
+........................................................................ [  8%]
+........................................................................ [ 10%]
+........................................................................ [ 13%]
+........................................................................ [ 16%]
+...........................FF.................F...........FFF.F..F...... [ 18%]
+........................................................................ [ 21%]
+........................................................................ [ 24%]
+........................................................................ [ 27%]
+..............................................................F......... [ 29%]
+........................................................................ [ 32%]
+........................................................................ [ 35%]
+........................................................................ [ 37%]
+........................................................................ [ 40%]
+........................................................................ [ 43%]
+........................................................................ [ 45%]
+........................................................................ [ 48%]
+........................................................................ [ 51%]
+........................................................................ [ 54%]
+........................................................................ [ 56%]
+........................................................................ [ 59%]
+........................................................................ [ 62%]
+........................................................................ [ 64%]
+........................................................................ [ 67%]
+........................................................................ [ 70%]
+........................................................................ [ 72%]
+........................................................................ [ 75%]
+........................................................................ [ 78%]
+........................................................................ [ 81%]
+........................................................................ [ 83%]
+........................................................................ [ 86%]
+........................................................................ [ 89%]
+........................................................................ [ 91%]
+........................................................................ [ 94%]
+........................................................................ [ 97%]
+........................................................................ [ 99%]
+.                                                                        [100%]
+================================== FAILURES ===================================
+_________ test_batch_confirmation_persists_each_candidates_own_target _________
+tests\test_entity_glossary_review_fixes.py:298: in test_batch_confirmation_persists_each_candidates_own_target
+    assert {r.source: r.target for r in saved.confirmed_rules()} == {
+                                        ^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'NoneType' object has no attribute 'confirmed_rules'
+_______ test_single_confirmation_still_uses_the_manually_entered_target _______
+tests\test_entity_glossary_review_fixes.py:308: in test_single_confirmation_still_uses_the_manually_entered_target
+    assert window.book_store.load().confirmed_rules()[0].target == " ÷∂Ø“Î∑®"
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'NoneType' object has no attribute 'confirmed_rules'
+_ TestSuggestionLanguageScoping.test_window_confirm_with_cross_language_suggestion_requires_manual_target _
+tests\test_entity_glossary_review_fixes_round2.py:354: in test_window_confirm_with_cross_language_suggestion_requires_manual_target
+    assert showwarning.called
+E   AssertionError: assert False
+E    +  where False = <Mock id='1331508728160'>.called
+_ TestConfirmEntityBinding.test_confirm_binds_to_suggested_entity_with_reading_evidence _
+tests\test_entity_glossary_review_fixes_round2.py:550: in test_confirm_binds_to_suggested_entity_with_reading_evidence
+    assert len(saved.entities) == 1
+               ^^^^^^^^^^^^^^
+E   AttributeError: 'NoneType' object has no attribute 'entities'
+_ TestConfirmEntityBinding.test_confirm_can_decline_binding_and_group_by_source _
+tests\test_entity_glossary_review_fixes_round2.py:579: in test_confirm_can_decline_binding_and_group_by_source
+    entity = saved.entities[0]
+             ^^^^^^^^^^^^^^
+E   AttributeError: 'NoneType' object has no attribute 'entities'
+_ TestConfirmEntityBinding.test_confirm_new_entity_marker_creates_entity_with_hint_and_reading _
+tests\test_entity_glossary_review_fixes_round2.py:603: in test_confirm_new_entity_marker_creates_entity_with_hint_and_reading
+    entity = saved.entities[0]
+             ^^^^^^^^^^^^^^
+E   AttributeError: 'NoneType' object has no attribute 'entities'
+_ TestConfirmEntityBinding.test_stale_entity_reference_falls_back_to_source_grouping _
+tests\test_entity_glossary_review_fixes_round2.py:642: in test_stale_entity_reference_falls_back_to_source_grouping
+    assert saved.entities[0].label == "Alice"
+           ^^^^^^^^^^^^^^
+E   AttributeError: 'NoneType' object has no attribute 'entities'
+_____ test_manual_other_language_confirmation_does_not_adopt_stale_entity _____
+tests\test_entity_glossary_review_fixes_round2.py:679: in test_manual_other_language_confirmation_does_not_adopt_stale_entity
+    assert saved.find_entity("e_9").rules == ()
+           ^^^^^^^^^^^^^^^^^
+E   AttributeError: 'NoneType' object has no attribute 'find_entity'
+________ test_closing_glossary_refreshes_notice_only_for_its_top_level ________
+tests\test_glossary_performance_and_fallback.py:306: in test_closing_glossary_refreshes_notice_only_for_its_top_level
+    MainWindow.open_glossary(window)
+src\ui\main_window.py:6200: in open_glossary
+    glossary.feature_availability = self.feature_availability
+                                    ^^^^^^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'types.SimpleNamespace' object has no attribute 'feature_availability'
+=========================== short test summary info ===========================
+FAILED tests/test_entity_glossary_review_fixes.py::test_batch_confirmation_persists_each_candidates_own_target
+FAILED tests/test_entity_glossary_review_fixes.py::test_single_confirmation_still_uses_the_manually_entered_target
+FAILED tests/test_entity_glossary_review_fixes_round2.py::TestSuggestionLanguageScoping::test_window_confirm_with_cross_language_suggestion_requires_manual_target
+FAILED tests/test_entity_glossary_review_fixes_round2.py::TestConfirmEntityBinding::test_confirm_binds_to_suggested_entity_with_reading_evidence
+FAILED tests/test_entity_glossary_review_fixes_round2.py::TestConfirmEntityBinding::test_confirm_can_decline_binding_and_group_by_source
+FAILED tests/test_entity_glossary_review_fixes_round2.py::TestConfirmEntityBinding::test_confirm_new_entity_marker_creates_entity_with_hint_and_reading
+FAILED tests/test_entity_glossary_review_fixes_round2.py::TestConfirmEntityBinding::test_stale_entity_reference_falls_back_to_source_grouping
+FAILED tests/test_entity_glossary_review_fixes_round2.py::test_manual_other_language_confirmation_does_not_adopt_stale_entity
+FAILED tests/test_glossary_performance_and_fallback.py::test_closing_glossary_refreshes_notice_only_for_its_top_level
+9 failed, 2656 passed in 307.29s (0:05:07)

@@ -1,0 +1,5 @@
+{
+  "performance_overrun_returns_normally": true,
+  "legacy_comparison_preserved": true,
+  "correctness_assertion_propagates": true
+}

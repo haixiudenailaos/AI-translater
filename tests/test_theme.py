@@ -148,6 +148,12 @@ class TestNamedFonts:
         assert font_obj is not None
         assert font_obj.cget("size") == 11
 
+    def test_default_named_font_uses_actual_platform_family(self, tk_root):
+        configure_named_fonts("TkDefaultFont", 10)
+        assert tkfont.nametofont(FONT_APP).actual("family") == tkfont.nametofont(
+            "TkDefaultFont"
+        ).actual("family")
+
     def test_update_font_size_propagates_to_named_fonts(self, tk_root):
         """改字号后 named font 同步更新，依赖它的 widget 全局生效。"""
         configure_named_fonts("TkDefaultFont", 10)

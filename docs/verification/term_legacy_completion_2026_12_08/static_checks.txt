@@ -1,0 +1,6 @@
+python -m ruff check src main.py tests docs/benchmarks
+All checks passed!
+python -m ruff format --check src main.py tests docs/benchmarks
+321 files already formatted
+git diff --check
+Exit code: 0 (Git line-ending conversion notices only)

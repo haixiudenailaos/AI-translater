@@ -1,0 +1,15 @@
+......................F                                                  [100%]
+================================== FAILURES ===================================
+____________ test_manual_application_keeps_remaining_page_pending _____________
+tests\test_term_contract_repairs.py:546: in test_manual_application_keeps_remaining_page_pending
+    win._finish_term_consistency_plan(book[1].load(), plan, apply_manual=True)
+src\ui\main_window.py:64: in run
+    return method(self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src\ui\main_window.py:5752: in _finish_term_consistency_plan
+    parent=self.root,
+           ^^^^^^^^^
+E   AttributeError: 'MainWindow' object has no attribute 'root'
+=========================== short test summary info ===========================
+FAILED tests/test_term_contract_repairs.py::test_manual_application_keeps_remaining_page_pending
+1 failed, 22 passed in 15.45s

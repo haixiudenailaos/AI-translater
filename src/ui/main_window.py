@@ -50,9 +50,10 @@ from .image_translation_handler import ImageTranslationHandler
 from .lazy_service import LazyService
 from .onboarding import OnboardingController, OnboardingPanel
 from .table_editor import TableCellEditor
-from .theme import COLORS, accent_button_options, apply_theme
+from .theme import COLORS, FONT_APP_BOLD, accent_button_options, apply_theme
 from .translation_controller import TranslationController
 from .translation_table_adapter import TranslationTableAdapter
+from .wrapping_row import WrappingRow
 
 logger = get_logger(__name__)
 
@@ -204,6 +205,10 @@ class MainWindow:
         self._term_cache_worker = None
         self._term_consistency_state_var = tk.BooleanVar(value=False)
         self._manual_patch_permission_var = tk.BooleanVar(value=False)
+        self._term_status_text = tk.StringVar(value="已关闭")
+        self._term_availability_text = tk.StringVar()
+        self._auto_glossary = None
+        self._automatic_flow = None
         # §4.1.1：主窗口实际写入时的书籍写占用（实际输出/状态资源）。
         self._book_write_lease = None
         self._book_lease_context_id = None
@@ -511,6 +516,33 @@ class MainWindow:
         self.save_status_label.pack(side=tk.RIGHT, padx=(0, 12))
         self.model_label = ttk.Label(right_frame, text="", width=24, anchor=tk.E)
         self.model_label.pack(side=tk.RIGHT, padx=(0, 12))
+        self._create_term_toolbar(toolbar_frame)
+
+    def _create_term_toolbar(self, parent):
+        """Keep the mode and its details entry adjacent above the work area."""
+        self.term_consistency_btn = None
+        availability = getattr(self, "feature_availability", None)
+        if availability is None or not availability.term_consistency_visible:
+            return
+        self.term_toolbar = ttk.Frame(parent, padding=(0, 8, 0, 0))
+        self.term_toolbar.grid(row=1, column=0, columnspan=3, sticky=tk.EW)
+        self.term_consistency_btn = ttk.Checkbutton(
+            self.term_toolbar,
+            text="AI自动保持术语一致",
+            style="Control.TCheckbutton",
+            variable=self._term_consistency_state_var,
+            command=self._on_term_consistency_toggled,
+            takefocus=True,
+        )
+        self.term_consistency_btn.pack(side=tk.LEFT)
+        self.auto_glossary_btn = ttk.Button(
+            self.term_toolbar,
+            text="自动术语表",
+            style="Control.TButton",
+            command=self.open_auto_glossary,
+            takefocus=True,
+        )
+        self.auto_glossary_btn.pack(side=tk.LEFT, padx=(12, 0))
 
     def create_menu(self):
         menu_bar = tk.Menu(self.root)
@@ -619,7 +651,7 @@ class MainWindow:
             tools_menu.add_separator()
             tools_menu.add_command(label="恢复新版备份…", command=self.restore_book_backup)
             tools_menu.add_command(
-                label="关联已有书籍…", command=self.file_importer.associate_existing_book
+                label="关联已有书籍…", command=lambda: self.file_importer.associate_existing_book()
             )
             tools_menu.add_command(
                 label="作为外部修改导入…", command=self.import_external_book_changes
@@ -670,10 +702,10 @@ class MainWindow:
             side=tk.RIGHT, padx=(0, 4)
         )
 
-        self.empty_state = ttk.Frame(work_frame, padding=28)
-        ttk.Label(
-            self.empty_state, text="导入内容后即可开始翻译", font=("TkDefaultFont", 12, "bold")
-        ).pack(pady=(10, 16))
+        self.empty_state = ttk.Frame(work_frame, padding=12)
+        ttk.Label(self.empty_state, text="导入内容后即可开始翻译", font=FONT_APP_BOLD).pack(
+            pady=(4, 8)
+        )
         empty_actions = ttk.Frame(self.empty_state)
         empty_actions.pack()
         ttk.Button(
@@ -685,7 +717,7 @@ class MainWindow:
         ttk.Button(empty_actions, text="打开最近项目", command=self.open_recent_project).pack(
             side=tk.LEFT, padx=4
         )
-        self.empty_state.pack(fill=tk.X, pady=(12, 20))
+        self.empty_state.pack(fill=tk.X, pady=(4, 8))
 
         table_container = ttk.Frame(work_frame)
         table_container.pack(fill=tk.BOTH, expand=True)
@@ -761,127 +793,84 @@ class MainWindow:
         apply_theme(style, font_family=font_family, font_size=font_size)
 
     def create_control_panel(self, parent):
-        control_frame = ttk.Frame(parent)
-        control_frame.pack(fill=tk.X, pady=(0, 5))
+        self.control_panel = control_frame = ttk.Frame(parent, padding=(0, 8, 0, 4))
+        control_frame.pack(fill=tk.X)
 
-        action_row = ttk.Frame(control_frame)
-        action_row.pack(fill=tk.X, pady=(0, 6))
+        self.translation_action_row = action_row = WrappingRow(control_frame)
+        action_row.pack(fill=tk.X, pady=(0, 8))
+        action_row.add(ttk.Label(action_row, text="文本翻译", style="Control.Title.TLabel"))
 
-        left_control = ttk.Frame(action_row)
-        left_control.pack(side=tk.LEFT)
-        ttk.Label(left_control, text="文本翻译").pack(side=tk.LEFT, padx=(0, 8))
-
-        self.start_translation_btn = ttk.Button(
-            left_control,
+        self.start_translation_btn = tk.Button(
+            action_row,
             text="开始翻译",
-            width=14,
+            font=FONT_APP_BOLD,
+            padx=12,
+            pady=5,
+            relief=tk.FLAT,
+            borderwidth=1,
+            highlightthickness=2,
+            highlightbackground=COLORS["surface"],
+            highlightcolor=COLORS["focus_ring"],
+            disabledforeground=COLORS["muted"],
+            **accent_button_options(),
             state=tk.DISABLED,
             command=self._run_primary_action,
         )
-        self.start_translation_btn.pack(side=tk.LEFT, padx=(0, 8))
+        action_row.add(self.start_translation_btn)
         # 主翻译入口会随上下文切换文案；保留旧属性名供控制器兼容使用。
         self.translate_btn = self.start_translation_btn
         self.retranslate_btn = ttk.Button(
-            left_control,
+            action_row,
             text="重新翻译",
-            width=10,
+            style="Control.TButton",
             state=tk.DISABLED,
             command=self._retranslate_all,
         )
-        self.retranslate_btn.pack(side=tk.LEFT, padx=(0, 8))
+        action_row.add(self.retranslate_btn)
         self.continue_btn = ttk.Button(
-            left_control, text="继续翻译", width=10, command=self._continue_translation
+            action_row, text="继续翻译", style="Control.TButton", command=self._continue_translation
         )
-        self.continue_btn.pack(side=tk.LEFT, padx=(0, 8))
+        action_row.add(self.continue_btn)
         self.stop_btn = ttk.Button(
-            left_control,
+            action_row,
             text="停止",
-            width=8,
+            style="Control.TButton",
             state=tk.DISABLED,
             command=self._stop_translation_with_lease,
         )
-        self.stop_btn.pack(side=tk.LEFT)
+        action_row.add(self.stop_btn)
 
-        # P1-10：超长上下文翻译与主按钮同排；空间不足时由下面的第二行承载
-        # （见 create_control_panel 结尾的自适应换行）。
         self.long_context_btn = ttk.Button(
-            left_control,
+            action_row,
             text="超长上下文翻译",
-            width=14,
+            style="Control.TButton",
             state=tk.DISABLED,
             command=self._start_long_context_translation,
         )
-        self.long_context_btn.pack(side=tk.LEFT, padx=(8, 0))
+        action_row.add(self.long_context_btn)
 
         self.small_model_mode_btn = ttk.Checkbutton(
-            left_control,
+            action_row,
             text="小模型（逐行）",
+            style="Control.TCheckbutton",
             variable=self._small_model_mode_var,
             command=self._on_small_model_mode_changed,
         )
-        self.small_model_mode_btn.pack(side=tk.LEFT, padx=(12, 0))
-
-        # 术语一致性：明确的选中状态，属于翻译选项而不是译后一次性动作。
-        self.term_consistency_btn = None
-        if getattr(self, "feature_availability", None) is not None and (
-            self.feature_availability.term_consistency_visible
-        ):
-            self.term_consistency_btn = ttk.Checkbutton(
-                left_control,
-                text="术语一致性",
-                variable=self._term_consistency_state_var,
-                command=self._on_term_consistency_toggled,
-            )
-            self.term_consistency_btn.pack(side=tk.LEFT, padx=(12, 0))
-            ttk.Label(
-                control_frame,
-                text="启用后，必要的术语重译会调用 API 并产生费用；可随时停止同步。",
-                wraplength=720,
-            ).pack(fill=tk.X, pady=(4, 0))
-            self.manual_patch_permission_btn = ttk.Checkbutton(
-                left_control,
-                text="允许自动修补人工行片段",
-                variable=self._manual_patch_permission_var,
-                command=self._on_manual_patch_permission_toggled,
-            )
-            self.manual_patch_permission_btn.pack(side=tk.LEFT, padx=(6, 0))
-            self._term_status_text = tk.StringVar(value="已关闭")
-            term_status_row = ttk.Frame(control_frame)
-            term_status_row.pack(fill=tk.X, pady=(4, 0))
-            ttk.Label(term_status_row, textvariable=self._term_status_text, wraplength=720).pack(
-                side=tk.LEFT, fill=tk.X, expand=True
-            )
-            ttk.Button(term_status_row, text="停止同步", command=self.stop_term_sync).pack(
-                side=tk.LEFT, padx=3
-            )
-            ttk.Button(
-                term_status_row, text="查看待处理", command=self.show_pending_term_work
-            ).pack(side=tk.LEFT, padx=3)
-            ttk.Button(
-                term_status_row,
-                text="重试选中行",
-                command=self.retry_selected_term_repairs,
-                state=tk.NORMAL
-                if self.feature_availability.allows_translation_repair
-                else tk.DISABLED,
-            ).pack(side=tk.LEFT, padx=3)
-            if self.feature_availability.preview_notice:
-                self.term_consistency_btn.configure(text="术语一致性（预览）")
+        action_row.add(self.small_model_mode_btn)
 
         right_control = ttk.Frame(action_row)
-        right_control.pack(side=tk.RIGHT)
-        ttk.Label(right_control, text="文件与图片").pack(side=tk.LEFT, padx=(0, 8))
+        action_row.add(right_control)
         self.ai_image_translate_btn = ttk.Button(
             right_control,
             text="图片翻译...",
-            width=12,
+            style="Control.TButton",
             command=lambda: self.image_handler.start_image_translation(),
         )
         self.ai_image_translate_btn.pack(side=tk.LEFT, padx=(0, 8))
         self.export_epub_btn = ttk.Button(
             right_control,
             text="导出 EPUB",
-            width=11,
+            style="Control.TButton",
             command=lambda: self.translation_controller.export_epub_file(),
         )
         self.export_epub_btn.pack(side=tk.LEFT, padx=(0, 8))
@@ -904,9 +893,9 @@ class MainWindow:
             command=lambda: self.translation_controller.export_bilingual_epub_file(),
         )
         self._bilingual_epub_action_index = self.more_actions_menu.index("end")
-        ttk.Menubutton(right_control, text="更多操作", menu=self.more_actions_menu).pack(
-            side=tk.LEFT
-        )
+        ttk.Menubutton(
+            right_control, text="更多操作", menu=self.more_actions_menu, style="Control.TMenubutton"
+        ).pack(side=tk.LEFT)
 
         progress_row = ttk.Frame(control_frame)
         progress_row.pack(fill=tk.X)
@@ -921,6 +910,102 @@ class MainWindow:
         ttk.Label(progress_row, text="图片进度").pack(side=tk.LEFT, padx=(0, 8))
         self.image_progress_label = ttk.Label(progress_row, text="待机", width=12)
         self.image_progress_label.pack(side=tk.LEFT)
+
+    def _create_term_settings_panel(self, parent):
+        """Build advanced options only inside the automatic-glossary window."""
+        self.term_sync_panel = card = ttk.Frame(
+            parent, style="Term.TFrame", padding=12, relief=tk.SOLID, borderwidth=1
+        )
+        card.pack(fill=tk.X, pady=(0, 8))
+        header = WrappingRow(card, style="Term.TFrame")
+        header.pack(fill=tk.X)
+        header.add(ttk.Label(header, text="自动保持术语一致", style="Term.Title.TLabel"))
+        self.term_details_toggle = header.add(
+            ttk.Checkbutton(
+                header,
+                text="启用术语一致性（预览）"
+                if self.feature_availability.preview_notice
+                else "启用术语一致性",
+                style="Term.Toggle.TCheckbutton",
+                variable=self._term_consistency_state_var,
+                command=self._on_term_consistency_toggled,
+                takefocus=True,
+            )
+        )
+        self.manual_patch_permission_btn = header.add(
+            ttk.Checkbutton(
+                header,
+                text="允许自动修补人工行片段",
+                style="Term.TCheckbutton",
+                variable=self._manual_patch_permission_var,
+                command=self._on_manual_patch_permission_toggled,
+                takefocus=True,
+            )
+        )
+        self.term_status_label = ttk.Label(
+            card, textvariable=self._term_status_text, style="Term.TLabel", wraplength=600
+        )
+        self.term_status_label.pack(fill=tk.X, pady=(4, 0))
+        self.term_availability_label = ttk.Label(
+            card,
+            textvariable=self._term_availability_text,
+            style="Term.Hint.TLabel",
+            wraplength=600,
+        )
+        self.term_availability_label.pack(fill=tk.X, pady=(4, 0))
+        self.term_action_row = actions = WrappingRow(card, style="Term.TFrame")
+        actions.pack(fill=tk.X, pady=(8, 0))
+        self.term_pending_btn = actions.add(
+            ttk.Button(
+                actions,
+                text="查看待处理",
+                style="Control.TButton",
+                command=self.show_pending_term_work,
+            )
+        )
+        self.term_retry_btn = actions.add(
+            ttk.Button(
+                actions,
+                text="重试选中行",
+                style="Control.TButton",
+                command=self.retry_selected_term_repairs,
+            )
+        )
+        self.term_history_btn = actions.add(
+            ttk.Button(
+                actions,
+                text="同步历史",
+                style="Control.TButton",
+                command=self.show_term_sync_history,
+            )
+        )
+        self.term_stop_btn = actions.add(
+            ttk.Button(
+                actions, text="停止同步", style="Control.TButton", command=self.stop_term_sync
+            )
+        )
+        self.term_cost_label = ttk.Label(
+            card,
+            text="必要的术语重译会调用 API 并产生费用；可随时停止同步。",
+            style="Term.Hint.TLabel",
+            wraplength=600,
+        )
+        self.term_cost_label.pack(fill=tk.X, pady=(8, 0))
+        ttk.Label(
+            parent,
+            text="导入前仅作预选，导入后按本书保存。重试前请先在主界面选择需要处理的译文行。",
+            style="Term.Hint.TLabel",
+            wraplength=600,
+            padding=12,
+        ).pack(fill=tk.X)
+        card.bind("<Configure>", self._resize_term_sync_panel, add="+")
+        self._update_term_control_states()
+
+    def _resize_term_sync_panel(self, event):
+        # Wrap long pause/error messages inside the card instead of growing the window.
+        width = max(120, event.width - 28)
+        for label in (self.term_status_label, self.term_availability_label, self.term_cost_label):
+            label.configure(wraplength=width)
 
     def create_status_bar(self, parent):
         status_frame = ttk.Frame(parent)
@@ -2026,6 +2111,8 @@ class MainWindow:
         )
 
     def _run_preflight(self, action: str) -> bool:
+        if self._automatic_term_flow().defer_translation(action):
+            return False
         project = self._build_runtime_project()
         if action == "retranslate":
             # 重译预检必须按全部非空原文估算，而不是把现有译文视为已完成。
@@ -2246,6 +2333,9 @@ class MainWindow:
 
     def _stop_translation_with_lease(self) -> None:
         """停止后不再有写入；立即让出占用，队列可继续。"""
+        flow = getattr(self, "_automatic_flow", None)
+        if flow is not None:
+            flow.pending_action = None
         self.translation_controller.stop_translation()
         self._release_book_write_if_idle()
 
@@ -2386,7 +2476,7 @@ class MainWindow:
         self._update_term_control_states()
 
     def _update_term_control_states(self) -> None:
-        """Recompute mode-control availability without touching the book file."""
+        """Allow preselection before import and explain temporary restrictions inline."""
         button = getattr(self, "term_consistency_btn", None)
         if button is None:
             return
@@ -2396,11 +2486,63 @@ class MainWindow:
             or getattr(controller, "is_cancelling", False)
         )
         has_document = bool(getattr(getattr(self, "_document", None), "row_count", 0))
-        state = tk.NORMAL if has_document and not frozen else tk.DISABLED
-        button.configure(state=state)
+        button.configure(state=tk.DISABLED if frozen else tk.NORMAL)
+        details_toggle = getattr(self, "term_details_toggle", None)
+        if details_toggle is not None:
+            details_toggle.configure(state=tk.DISABLED if frozen else tk.NORMAL)
+        mode_var = getattr(self, "_term_consistency_state_var", None)
+        enabled = bool(mode_var.get()) if mode_var is not None else False
+        availability = getattr(self, "feature_availability", None)
         permission_button = getattr(self, "manual_patch_permission_btn", None)
         if permission_button is not None:
-            permission_button.configure(state=state)
+            permission_button.configure(
+                state=tk.NORMAL
+                if has_document
+                and enabled
+                and not frozen
+                and availability is not None
+                and availability.allows_manual_learning
+                else tk.DISABLED
+            )
+        for name in ("term_pending_btn", "term_history_btn"):
+            action = getattr(self, name, None)
+            if action is not None:
+                action.configure(state=tk.NORMAL if has_document else tk.DISABLED)
+        retry = getattr(self, "term_retry_btn", None)
+        if retry is not None:
+            retry.configure(
+                state=tk.NORMAL
+                if has_document
+                and enabled
+                and not frozen
+                and availability is not None
+                and availability.allows_translation_repair
+                else tk.DISABLED
+            )
+        stop = getattr(self, "term_stop_btn", None)
+        if stop is not None:
+            stop.configure(
+                state=tk.NORMAL
+                if has_document and enabled and not getattr(self, "_term_sync_paused", False)
+                else tk.DISABLED
+            )
+        hint = getattr(self, "_term_availability_text", None)
+        if hint is not None:
+            if frozen:
+                text = "正文任务运行中，停止翻译后可更改开关与人工行修补权限。"
+            elif not has_document:
+                text = (
+                    "已预选：导入书籍后自动识别、填充并同步。"
+                    if enabled
+                    else "可在导入前预选；导入书籍后可查看待处理项与同步历史。"
+                )
+            elif not enabled:
+                text = "勾选后自动识别原文术语、生成目标语言译名并同步。"
+            else:
+                text = "本书术语自动维护中；可随时查看术语表，人工行修补权限单独设置。"
+            if availability is not None and availability.preview_notice:
+                text = availability.preview_notice + "。" + text
+            hint.set(text)
 
     def _set_term_ui_state(self, phase: str, detail: str = "") -> None:
         from ..application.term_consistency_ui_state import TermConsistencyUiState, pause_detail
@@ -2426,6 +2568,10 @@ class MainWindow:
         variable = getattr(self, "_term_status_text", None)
         if variable is not None:
             variable.set(state.text)
+        flow = getattr(self, "_automatic_flow", None)
+        if flow is not None:
+            flow.sync_state_changed(state)
+        self._update_term_control_states()
 
     def _remember_term_state(self, state) -> None:
         self._term_persisted_state = (self._current_book_context(), self._document, state)
@@ -3015,7 +3161,7 @@ class MainWindow:
             session = getattr(getattr(self, "file_importer", None), "session", None)
             if session is not None:
                 session.mark_clean()
-            # 正文正常保存后自动做一次免费本地术语补检（不自动付费）。
+            # 自动术语模式在保存后继续一致性流程；其他会话保留本地补检。
             availability = getattr(self, "feature_availability", None)
             if availability is not None and availability.allows_translation_repair:
                 self.root.after(120, self._auto_term_local_sync)
@@ -3296,6 +3442,9 @@ class MainWindow:
 
     def _on_book_context_ready(self, session, context) -> None:
         """会话提交后绑定书籍上下文、保存协调器与消费缓冲。"""
+        flow = getattr(self, "_automatic_flow", None)
+        if flow is not None:
+            flow.cancel()
         # 切书/重新导入：旧书的写占用必须先释放，避免锁住已不使用的输出。
         self._release_book_write_lease()
         self._book_context = context
@@ -3407,9 +3556,7 @@ class MainWindow:
         if autosave is not None:
             autosave.set_metadata_hook(coordinator)
             autosave.set_usage_provider(self._build_usage_delta)
-        if getattr(context, "newly_created", False) and getattr(
-            self, "_term_mode_preselection", False
-        ):
+        if getattr(self, "_term_mode_preselection", False):
             from dataclasses import replace
 
             from ..application.book_state_mutation import BookStateMutation
@@ -3442,11 +3589,15 @@ class MainWindow:
         if store is None:
             return
         book = store.load()
-        if book is None or not book.consistency.enabled or not book.consistency.has_unfinished_sync:
+        if book is None or not book.consistency.enabled:
             return
         self._term_sync_paused = bool(
-            book.consistency.pause_reason or book.consistency.capacity_paused
+            sync_pause_reason(book.consistency.pause_reason, "") or book.consistency.capacity_paused
         )
+        flow = self._automatic_term_flow()
+        flow.start()
+        if flow.phase in {"running", "ready"} or not book.consistency.has_unfinished_sync:
+            return
         self._set_term_ui_state("partial")
         availability = getattr(self, "feature_availability", None)
         if (
@@ -3990,9 +4141,12 @@ class MainWindow:
             if self._document.row_count == 0:
                 self._term_mode_preselection = enabled
                 self.update_status(
-                    "已预选术语一致性；导入书籍后确认本书设置。"
+                    "已预选术语一致性；导入书籍后自动识别、填充并同步。"
                     if enabled
                     else "已取消术语一致性预选。"
+                )
+                self._set_term_ui_state(
+                    "ready" if enabled else "disabled", "导入新书后生效" if enabled else ""
                 )
                 return
             self.update_status("当前正文尚未登记书籍身份，请重新导入后启用术语一致性。")
@@ -4040,15 +4194,15 @@ class MainWindow:
             sync = getattr(self, "_term_consistency_coordinator", None)
             if sync is not None:
                 sync.resume()
-            self.update_status("术语一致性已启用；翻译时将注入本书规则，可随时补充修复。")
+            self.update_status("术语一致性已启用；正在自动识别、填充并同步本书术语。")
             if not self.feature_availability.allows_translation_repair:
                 self.update_status(self.feature_availability.preview_notice or "术语一致性已启用")
-            elif any(line.strip() for line in self._document.target_lines()):
-                # 已有译文：启用后自动安排一次合并补检，无需重复确认框。
-                self.root.after(80, self._on_book_rules_changed)
         else:
             self.update_status("术语一致性已关闭；已保存的规则和待办会保留。")
         self._refresh_term_consistency_control()
+
+        if enabled:
+            self._automatic_term_flow().start()
 
     @_term_feature_required(manual=True)
     def _on_manual_patch_permission_toggled(self) -> None:
@@ -4762,6 +4916,9 @@ class MainWindow:
 
     def _invalidate_term_sync_work(self) -> None:
         """Revoke scheduled plans and actual requests before an inverse can change state."""
+        flow = getattr(self, "_automatic_flow", None)
+        if flow is not None:
+            flow.cancel()
         patch_cancel = getattr(self, "_term_patch_cancel", None)
         if patch_cancel is not None:
             patch_cancel.set()
@@ -5920,7 +6077,7 @@ class MainWindow:
             or getattr(self, "_term_scoped_runs", {})
         ):
             return
-        """正文保存成功后自动做一次免费本地补检；不弹确认、不自动付费。"""
+        """保存后继续本书自动一致性；未完成自动建表的旧会话只本地检查。"""
         if getattr(self, "_term_sync_paused", False) or getattr(self, "_term_observation", None):
             return
         if getattr(self, "_auto_term_running", False) or getattr(
@@ -5933,6 +6090,9 @@ class MainWindow:
         store = self._book_glossary_store_for_state()
         document = store.load() if store is not None else None
         if document is None or not document.consistency.enabled:
+            return
+        flow = getattr(self, "_automatic_flow", None)
+        if flow is not None and flow.job is not None:
             return
         if getattr(self.translation_controller, "is_translating", False):
             return
@@ -5950,6 +6110,7 @@ class MainWindow:
                 )
             self._start_term_consistency_repair(
                 auto=True,
+                allow_auto_paid=bool(document.automatic_glossary_scans),
                 check_only=scoped
                 or getattr(self, "_metadata_check_only", None)
                 == (self._document, self._document.version),
@@ -5977,6 +6138,9 @@ class MainWindow:
     def _on_book_rules_changed(self) -> None:
         """显式规则编辑授权本次同步；重开与普通保存仍只免费检查。"""
         self._auto_term_document_version = -1
+        flow = getattr(self, "_automatic_flow", None)
+        if flow is not None and flow.job is not None:
+            return
         context = self._current_book_context()
         epoch = getattr(self, "_term_sync_epoch", 0)
 
@@ -7856,6 +8020,31 @@ class MainWindow:
             logger.warning("候选分析请求函数构建失败: %s", exc)
             return None
 
+    def _automatic_glossary_request_fn(self):
+        """Use the configured model with the captured glossary language protocol."""
+        if not self.config_manager.is_api_configured():
+            return None
+        engine = self.translator.get()
+        if getattr(engine, "api", None) is None:
+            # 自动术语识别可能在首次翻译之前运行，引擎尚未构建客户端。
+            engine.ensure_api()
+        complete = getattr(getattr(engine, "api", None), "complete_auxiliary", None)
+        if not callable(complete):
+            return None
+
+        def request(prompt: str, system_prompt: str):
+            return complete(prompt, system_prompt=system_prompt, temperature=0.2)
+
+        return request
+
+    def _automatic_term_flow(self):
+        flow = getattr(self, "_automatic_flow", None)
+        if flow is None:
+            from .automatic_glossary_flow import AutomaticGlossaryFlow
+
+            flow = self._automatic_flow = AutomaticGlossaryFlow(self)
+        return flow
+
     def _ensure_global_glossary_readable(self) -> None:
         error = getattr(getattr(self, "config_manager", None), "glossary_load_error", "")
         if error:
@@ -8057,7 +8246,39 @@ class MainWindow:
             return
         handler()
 
-    def open_glossary(self):
+    def open_auto_glossary(self):
+        """Open one automatic-glossary window with editable rules and settings."""
+        existing = getattr(self, "_auto_glossary", None)
+        if existing is not None and existing.window.winfo_exists():
+            existing.window.lift()
+            existing.window.focus_set()
+            return
+        self.open_glossary(automatic=True)
+
+    def _clear_term_settings_controls(self, event):
+        glossary = getattr(self, "_auto_glossary", None)
+        if glossary is None or event.widget is not glossary.window:
+            return
+        self._auto_glossary = None
+        for name in (
+            "term_sync_panel",
+            "term_details_toggle",
+            "manual_patch_permission_btn",
+            "term_status_label",
+            "term_availability_label",
+            "term_cost_label",
+            "term_pending_btn",
+            "term_retry_btn",
+            "term_history_btn",
+            "term_stop_btn",
+            "term_action_row",
+        ):
+            setattr(self, name, None)
+        button = getattr(self, "auto_glossary_btn", None)
+        if button is not None and not getattr(self, "_closed", False):
+            button.after_idle(button.focus_force)
+
+    def open_glossary(self, *, automatic=False):
         from .glossary_window import GlossaryWindow
 
         # 实体术语方案 §11：第三位置参数为本书作用域存储（None = 仅全局）。
@@ -8065,12 +8286,17 @@ class MainWindow:
         store_getter = getattr(self, "_current_book_glossary_store", None)
         book_store: Any = store_getter() if callable(store_getter) else None
         context_provider = getattr(self, "_book_scan_context", None)
+        options = {"settings_builder": self._create_term_settings_panel} if automatic else {}
         glossary = GlossaryWindow(
             self.root,
             self.config_manager,
             book_store,
             context_provider if callable(context_provider) else None,
+            **options,
         )
+        if automatic:
+            self._auto_glossary = glossary
+            glossary.window.bind("<Destroy>", self._clear_term_settings_controls, add="+")
         # AI 候选分析（§7/§13）：默认关闭；勾选后才经 provider 拿到模型请求函数。
         # getattr 回退兼容最小构造的测试替身。
         ai_provider = getattr(self, "_candidate_ai_request_fn", None)
@@ -8095,6 +8321,16 @@ class MainWindow:
         glossary.book_write_guard = lambda: MainWindow._ensure_term_storage_writable(self)
         glossary.book_rule_rows_provider = getattr(self, "_term_rule_rows", None)
         glossary.book_rules_changed = getattr(self, "_on_book_rules_changed", None)
+        if automatic:
+            glossary.automatic_request_provider = self._automatic_glossary_request_fn
+            flow = self._automatic_term_flow()
+            glossary.automatic_start = lambda: flow.start(force=True)
+            glossary.automatic_stop = self.stop_term_sync
+            glossary.automatic_maybe_start = lambda: (
+                flow.refresh_details() if flow.ready() else flow.start()
+            )
+            flow.refresh_details()
+            glossary.window.after_idle(glossary.maybe_generate_automatic_terms)
 
         def refresh_language_notice(event):
             if event.widget is glossary.window and not self._closed:
@@ -8255,6 +8491,10 @@ class MainWindow:
         configured = self.config_manager.is_api_configured()
         self._apply_api_status(configured)
         self.translator.call_if_initialized("refresh_api")
+        flow = getattr(self, "_automatic_flow", None)
+        if flow is not None:
+            flow.cancel()
+            flow.start()
 
     def _start_api_status_load(self):
         def _load_status():
@@ -8339,6 +8579,9 @@ class MainWindow:
           仅用于完整性，按 ``"proceed"`` 处理。
         """
         self._closed = True
+        flow = getattr(self, "_automatic_flow", None)
+        if flow is not None:
+            flow.cancel()
         retry_id = getattr(self, "_book_lease_retry_after_id", None)
         if retry_id is not None:
             try:

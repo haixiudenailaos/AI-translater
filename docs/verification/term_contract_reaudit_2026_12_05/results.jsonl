@@ -1,0 +1,4 @@
+{"probe": "annotation_redo", "result": {"old_redo_survived_new_annotation": true, "old_redo_applied_rows": 1}}
+{"probe": "epub_fork_history", "result": {"normal_fork_error": "[WinError 32] 另一个程序正在使用此文件，进程无法访问。: 'C:\\\\Users\\\\Administrator\\\\AppData\\\\Local\\\\Temp\\\\term-contract-review-r3e63y_j\\\\copy\\\\book_runtime.sqlite3'", "history_probe_isolated_connection_defect": true, "new_book_identity": true, "old_group_selectable": true, "old_group_restored_rules_in_new_book": 1, "new_book_target_after_old_undo": "Old"}}
+{"probe": "ui_candidate_adoption", "result": {"mode_enabled": false, "adopted_target": "New", "pending_count": 0, "retired_targets": [], "binding_candidate_id": "", "binding_operation_id": "", "binding_origin": "legacy", "candidate_receipt_present": true}}
+{"probe": "annotation_large", "result": {"error": "未完成或被待办引用的同步历史已达50MiB，请先完成或恢复任务；不能删除凭证。", "seconds": 1.769857300001604, "annotated_rows": 0}}

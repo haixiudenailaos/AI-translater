@@ -1,0 +1,127 @@
+........................................................................ [  2%]
+........................................................................ [  5%]
+........................................................................ [  7%]
+........................................................................ [ 10%]
+........................................................................ [ 12%]
+........................................................................ [ 15%]
+........................................................................ [ 17%]
+........................................................................ [ 20%]
+........................................................................ [ 22%]
+........................................................................ [ 25%]
+........................................................................ [ 27%]
+........................................................................ [ 30%]
+........................................................................ [ 32%]
+........................................................................ [ 35%]
+........................................................................ [ 37%]
+........................................................................ [ 40%]
+........................................................................ [ 42%]
+........................................................................ [ 45%]
+........................................................................ [ 47%]
+........................................................................ [ 50%]
+........................................................................ [ 52%]
+........................................................................ [ 55%]
+........................................................................ [ 57%]
+........................................................................ [ 60%]
+........................................................................ [ 62%]
+........................................................................ [ 65%]
+......F................................................................. [ 67%]
+......................F................................................. [ 70%]
+........................................................................ [ 72%]
+........................................................................ [ 75%]
+........................................................................ [ 77%]
+........................................................................ [ 80%]
+........................................................................ [ 82%]
+........................................................................ [ 85%]
+........................................................................ [ 87%]
+........................................................................ [ 90%]
+........................................................................ [ 92%]
+........................................................................ [ 95%]
+........................................................................ [ 97%]
+............................................................             [100%]
+================================== FAILURES ===================================
+_____________ test_manual_proposals_apply_only_after_confirmation _____________
+
+book = (BookContext(book_id='2efbcb95d9d948a7b5b61e089197929d', kind='clipboard', directory=WindowsPath('C:/Users/Administrat...e object at 0x000001F26BAD0AD0>, <src.infrastructure.book_runtime_store.BookRuntimeStore object at 0x000001F27144EC30>)
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001F271437850>
+
+    def test_manual_proposals_apply_only_after_confirmation(book, monkeypatch):
+        """§5.4：人工行默认待应用；确认后只改确定术语片段。"""
+        win = window(book)
+        from tests.test_term_guidance_repairs_2026_12_06 import PumpRoot
+    
+        win.root = PumpRoot(win._document)
+        win._refresh_rows_after_group_restore = Mock()
+        win._record_term_check = Mock()
+        win._document.annotate_target_language(0, "en")
+        document = book[1].load()
+        plan = _manual_plan(win, book)
+    
+        monkeypatch.setattr("src.ui.main_window.messagebox.askyesno", lambda *a, **k: False)
+        win._finish_term_consistency_plan(document, plan, apply_manual=True)
+        assert win._document.row(0).target == "Old arrived."
+    
+        monkeypatch.setattr("src.ui.main_window.messagebox.askyesno", lambda *a, **k: True)
+        win._finish_term_consistency_plan(book[1].load(), plan, apply_manual=True)
+        win.root.pump_until(lambda: not getattr(win, "_term_patch_active", False))
+>       assert win._document.row(0).target == "New arrived."
+E       AssertionError: assert 'Old arrived.' == 'New arrived.'
+E         
+E         - New arrived.
+E         ? ^^^
+E         + Old arrived.
+E         ? ^^^
+
+tests\test_term_consistency_acceptance_repairs.py:870: AssertionError
+____________ test_manual_application_keeps_remaining_page_pending _____________
+
+book = (BookContext(book_id='b07148b32c484e22aeac437990f51be4', kind='clipboard', directory=WindowsPath('C:/Users/Administrat...bject at 0x000001F26BBFB250>, <src.application.book_save_coordinator.BookSaveCoordinator object at 0x000001F26DC6B3E0>)
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001F26BA5D080>
+
+    def test_manual_application_keeps_remaining_page_pending(book, monkeypatch):
+        from tests.test_term_guidance_repairs_2026_12_06 import PumpRoot
+    
+        win = window(book)
+        win._document.replace(["Alice"] * 150, ["Old"] * 150)
+        for i in range(150):
+            win._document.annotate_target_language(i, "en")
+            win._document.row(i).manually_edited = True
+        book[1].save(
+            merge_term_change(
+                book[1].load(), source="Alice", target="New", language="en", origin="user_edit"
+            )
+        )
+        rows = [
+            PlanRow(
+                i,
+                win._document.row(i).row_id,
+                "Alice",
+                "Old",
+                True,
+                "en",
+                win._document.row(i).metadata_revision,
+            )
+            for i in range(150)
+        ]
+        plan = build_term_consistency_plan(
+            book_id=book[0].book_id,
+            language="en",
+            rows=rows,
+            rules=[GlossaryRule("Alice", "New", "en")],
+            retired_targets={("Alice", "en"): ("Old",)},
+        )
+        win._acquire_book_write_lease = Mock(return_value=True)
+        win.root = PumpRoot(win._document)
+        win._refresh_rows_after_group_restore = Mock()
+        win._record_term_check = Mock(return_value=True)
+        monkeypatch.setattr("src.ui.main_window.messagebox.askyesno", lambda *a, **kw: True)
+        win._finish_term_consistency_plan(book[1].load(), plan, apply_manual=True)
+        win.root.pump_until(lambda: not getattr(win, "_term_patch_active", False))
+>       recorded = win._record_term_check.call_args.args[1]
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       AttributeError: 'NoneType' object has no attribute 'args'
+
+tests\test_term_contract_repairs.py:645: AttributeError
+=========================== short test summary info ===========================
+FAILED tests/test_term_consistency_acceptance_repairs.py::test_manual_proposals_apply_only_after_confirmation
+FAILED tests/test_term_contract_repairs.py::test_manual_application_keeps_remaining_page_pending
+2 failed, 2866 passed in 509.48s (0:08:29)

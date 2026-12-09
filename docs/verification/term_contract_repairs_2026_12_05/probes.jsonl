@@ -1,0 +1,4 @@
+{"probe": "annotation_redo", "result": {"old_redo_survived_new_annotation": false, "old_redo_applied_rows": 0}}
+{"probe": "epub_fork_history", "result": {"normal_fork_error": "", "history_probe_isolated_connection_defect": true, "new_book_identity": true, "old_group_selectable": false, "old_group_restored_rules_in_new_book": 0, "new_book_target_after_old_undo": "New"}}
+{"probe": "ui_candidate_adoption", "result": {"mode_enabled": false, "adopted_target": "New", "pending_count": 1, "retired_targets": [], "binding_candidate_id": "candidate-one", "binding_operation_id": "c7209c9eabfd4a679f63c7b0ae4d5d6d", "binding_origin": "candidate_adoption", "candidate_receipt_present": true}}
+{"probe": "annotation_large", "result": {"rows": 100000, "seconds": 5.455195000002277}}

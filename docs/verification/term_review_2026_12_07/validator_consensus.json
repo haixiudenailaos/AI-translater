@@ -1,0 +1,27 @@
+{
+  "validators": [
+    "validate_review_a",
+    "validate_review_b"
+  ],
+  "agreement": "2/2 on all findings",
+  "results": [
+    {
+      "issue_id": 1,
+      "exists": true,
+      "severity": "P1",
+      "reason": "Restore replaces the active database and makes the same reserved automatic attempt available again."
+    },
+    {
+      "issue_id": 2,
+      "exists": true,
+      "severity": "P2",
+      "reason": "Superseded batches with zero row usage remain roots; repeated GC retains independent full snapshots."
+    },
+    {
+      "issue_id": 3,
+      "exists": true,
+      "severity": "P2",
+      "reason": "Manual learning omits inherited match_mode when creating a local language binding; WORD becomes AUTO."
+    }
+  ]
+}

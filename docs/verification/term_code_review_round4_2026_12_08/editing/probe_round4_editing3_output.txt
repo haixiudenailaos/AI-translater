@@ -1,0 +1,10 @@
+[G2.later_edit] applied=0 conflicts=1 rules=1 failed=0 target='爱丽丝她自己来了。' rule='艾丽斯'
+[G3.later_rule] applied=0 conflicts=1 rules=0 failed=1 target='爱丽丝来了。' rule='爱丽丝2'
+[G4.metadata_changed] applied=0 conflicts=1 target='爱丽丝来了。' lang='zh-hant'
+[L5.only_alice_changed] confident=[('Alice', '艾丽斯', '爱丽丝')] ambiguous=[]
+[L5.alice_plus_unrelated_tail] confident=[('Alice', '艾丽斯', '爱丽丝')] ambiguous=[('', '', '，然后离开了')]
+[L5.alice_plus_space] confident=[] ambiguous=[('Alice', '艾丽斯', '爱丽丝 ')]
+[L5.alice_plus_punct] confident=[] ambiguous=[('Alice', '艾丽斯', '爱丽丝，')]
+[L5.alice_plus_suffix_after_bob] confident=[('Alice', '艾丽斯', '爱丽丝')] ambiguous=[('', '', '先生')]
+[L5.alice_plus_prefix_before_bob] confident=[('Alice', '艾丽斯', '爱丽丝')] ambiguous=[('', '', '小')]
+[L5.only_alice_plus_trailing_sentence] confident=[('Alice', '艾丽斯', '爱丽丝')] ambiguous=[('', '', '她走了。')]

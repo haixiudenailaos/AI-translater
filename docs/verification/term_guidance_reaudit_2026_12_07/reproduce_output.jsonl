@@ -1,0 +1,4 @@
+{"case": "candidate_runtime_fallback", "rule_published": true, "guard_called": false, "pending": 0, "receipt": null, "errors": 0}
+{"case": "inverse_resets_budget", "available_before": false, "available_after": true, "target": "新错译", "edit_revision": 3, "original_receipts": 2}
+{"case": "readoption_keeps_forward_policy", "local_rule": "新译", "protected": [0], "patches": 0, "retranslation": []}
+{"case": "unbounded_autosave_freeze", "rows_per_callback": [100000, 100000, 100000, 100000, 100000], "milliseconds": [52.737, 89.112, 47.331, 52.764, 48.674], "median_ms": 52.737, "generation": 1}

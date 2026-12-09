@@ -1,0 +1,54 @@
+{
+  "final_split_tests": {
+    "final_new_tests.txt": {
+      "passed": 28,
+      "seconds": 10.2
+    },
+    "final_test_autosave_coordinator.txt": {
+      "passed": 28,
+      "seconds": 0.72
+    },
+    "final_test_retranslation.txt": {
+      "passed": 3,
+      "seconds": 0.28
+    },
+    "final_test_term_consistency_phase1.txt": {
+      "passed": 21,
+      "seconds": 2.78
+    },
+    "final_test_term_review_all_fixes.txt": {
+      "passed": 16,
+      "seconds": 6.51
+    },
+    "final_test_term_storage_recovery.txt": {
+      "passed": 9,
+      "seconds": 2.67
+    }
+  },
+  "final_split_tests_total_passed": 105,
+  "full_suite_before_final_narrow_changes": {
+    "passed": 2901,
+    "seconds": 421.83
+  },
+  "pyright": {
+    "filesAnalyzed": 143,
+    "errorCount": 0,
+    "warningCount": 0,
+    "informationCount": 0,
+    "timeInSec": 20.303
+  },
+  "ruff_check_and_format": "passed",
+  "benchmark": {
+    "scope": "100000 rows / 1000 rules / 10000 dispatches / storage batch 200; no per-commit body writes; GC page query version; direct coordinator benchmark",
+    "initial_median_s": 56.063,
+    "history_median_s": 16.257,
+    "incremental_worst_p95_ms": 59.033,
+    "peak_working_set_max_mib": 125.305,
+    "all_budget_pass": true,
+    "pre_optimization_samples_retained": true,
+    "autosave_scope_release_followup": "validated with final regression tests; this direct benchmark does not enter the Tk autosave scope"
+  },
+  "native_combined_test_abort": "0x80000003; retained, not counted as pass; cause not diagnosed; final affected modules each pass in independent processes",
+  "real_gui_and_online_api_acceptance": "not performed",
+  "release_capability": "STORAGE_PREVIEW unchanged"
+}

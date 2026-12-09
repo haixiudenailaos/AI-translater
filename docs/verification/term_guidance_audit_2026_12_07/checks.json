@@ -1,0 +1,26 @@
+[
+  {
+    "check": "ruff_check",
+    "status": "fulfilled",
+    "exit_code": 0,
+    "output": "All checks passed!\n"
+  },
+  {
+    "check": "ruff_format_check",
+    "status": "fulfilled",
+    "exit_code": 0,
+    "output": "318 files already formatted\n"
+  },
+  {
+    "check": "git_diff_check",
+    "status": "fulfilled",
+    "exit_code": 0,
+    "output": "warning: in the working copy of 'src/application/candidate_ai_analysis.py', LF will be replaced by CRLF the next time Git touches it\nwarning: in the working copy of 'src/application/glossary_matching.py', LF will be replaced by CRLF the next time Git touches it\nwarning: in the working copy of 'src/domain/book_glossary.py', LF will be replaced by CRLF the next time Git touches it\nwarning: in the working copy of 'tests/test_glossary_final_review.py', LF will be replaced by CRLF the next time Git touches it\n"
+  },
+  {
+    "check": "reproduction",
+    "status": "fulfilled",
+    "exit_code": 0,
+    "output": "{\"case\": \"old_batch_releases_new_policy\", \"policy_before\": 1, \"policy_after\": 0, \"saved\": true, \"next_patches\": 1, \"next_retranslate\": [], \"history_complete\": true, \"history_unknown\": []}\r\n{\"case\": \"rule_aba_undo\", \"rule_equal_after_later_edits\": true, \"original_entity_revision\": 2, \"later_entity_revision\": 4, \"restored_rules\": 1, \"failed_rules\": 0, \"final_target\": \"A\"}\r\n"
+  }
+]

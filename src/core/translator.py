@@ -446,6 +446,14 @@ class TranslatorEngine:
             # 默认使用 SiliconFlow
             self.api = SiliconFlowAPI(api_config)
 
+    def ensure_api(self) -> None:
+        """按需初始化 API 客户端。
+
+        自动术语识别等辅助任务可能在首次翻译之前运行；此时引擎尚未构建
+        ``api``，需要显式初始化，不能直接判定“当前 API 不支持”。
+        """
+        self._ensure_api()
+
     def _ensure_api(self):
         """惰性初始化API客户端"""
         if self.api is None:

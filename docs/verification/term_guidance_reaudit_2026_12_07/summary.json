@@ -1,0 +1,55 @@
+{
+  "policy": "performance_observation_only_2026_12_07",
+  "runs": 3,
+  "initial_seconds": [
+    59.925,
+    61.804,
+    61.258
+  ],
+  "initial_median_seconds": 61.258,
+  "history_seconds": [
+    17.172,
+    17.332,
+    16.856
+  ],
+  "history_median_seconds": 17.172,
+  "history_parse_median_seconds": 14.477,
+  "incremental_p95_worst_ms": 57.203,
+  "incremental_max_ms": 81.933,
+  "peak_working_set_max_mib": 125.215,
+  "all_history_complete": true,
+  "nodes_checked": [
+    10000,
+    10000,
+    10000
+  ],
+  "main_db_mib": [
+    74.455,
+    74.455,
+    74.455
+  ],
+  "physical_wal_mib": [
+    58.996,
+    58.996,
+    58.996
+  ],
+  "python": "3.14.5",
+  "sqlite": "3.50.4",
+  "validation": {
+    "issue_1": {
+      "confirmed": 2,
+      "severity": "P1"
+    },
+    "issue_2": {
+      "confirmed": 2,
+      "severity": "P1"
+    },
+    "issue_3": {
+      "confirmed": 2,
+      "severity": "P2"
+    },
+    "autosave_freeze": {
+      "classification": "performance_observation_only"
+    }
+  }
+}

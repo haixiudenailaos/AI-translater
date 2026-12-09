@@ -15,10 +15,11 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import cast
+from typing import ContextManager, cast
 
 from ..infrastructure.atomic_file import write_json_atomic
 
@@ -29,6 +30,18 @@ MANIFEST_SCHEMA_VERSION = 1
 MIN_READER_VERSION = 1
 #: 清单硬上限；超过时拒绝发布，而不是静默写入巨型数组。
 MAX_MANIFEST_BYTES = 64 * 1024
+
+
+def _read_text_retry(path: Path) -> str:
+    """Read text, retrying the transient Windows sharing error of atomic replace."""
+    for attempt in range(4):
+        try:
+            return path.read_text(encoding="utf-8")
+        except PermissionError:
+            if attempt == 3:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+    raise AssertionError("unreachable")
 
 
 class UnsupportedDocumentStateVersion(ValueError):
@@ -161,7 +174,9 @@ class DocumentStateStore:
         if not self.path.exists():
             return None
         try:
-            raw: object = json.loads(self.path.read_text(encoding="utf-8"))
+            # 原子替换期间 Windows 读者可能短暂拿到 PermissionError；
+            # 与写入方的重试对称，避免把瞬态占用误判为清单损坏。
+            raw: object = json.loads(_read_text_retry(self.path))
             if not isinstance(raw, dict):
                 raise ValueError("清单顶层结构无效")
             return DocumentStateManifest.from_dict(cast(dict[str, object], raw))
@@ -175,21 +190,33 @@ class DocumentStateStore:
             return None
 
     def publish_manifest(self, manifest: DocumentStateManifest) -> DocumentStateManifest:
-        """发布完成清单；超过 64 KiB 直接拒绝。"""
+        """发布完成清单；超过 64 KiB 直接拒绝。
+
+        调用方若需要“读取-比较-写回”的原子性（例如保存准备与格式发布
+        同时更新本清单），应在 :meth:`lock` 内完成整个读改写；只写一次的
+        调用由本方法自身加锁，避免与同进程其他发布者交错。
+        """
         from .format_receipts import read_publication
 
-        receipt = read_publication(self.path.parent)
-        if receipt:
-            manifest = replace(manifest, **receipt)
-        manifest = replace(manifest, updated_at=manifest.updated_at or _utc_now())
-        if manifest.size_bytes > MAX_MANIFEST_BYTES:
-            raise ManifestTooLargeError(
-                f"document_state.json 超过 {MAX_MANIFEST_BYTES} 字节上限，拒绝写入"
-            )
-        write_json_atomic(self.path, manifest.to_dict())
+        with self.lock():
+            receipt = read_publication(self.path.parent)
+            if receipt:
+                manifest = replace(manifest, **receipt)
+            manifest = replace(manifest, updated_at=manifest.updated_at or _utc_now())
+            if manifest.size_bytes > MAX_MANIFEST_BYTES:
+                raise ManifestTooLargeError(
+                    f"document_state.json 超过 {MAX_MANIFEST_BYTES} 字节上限，拒绝写入"
+                )
+            write_json_atomic(self.path, manifest.to_dict())
         self.corrupt_error = ""
         self.unsupported_error = ""
         return manifest
+
+    def lock(self) -> ContextManager[bool]:
+        """同一清单的进程内读改写锁；可重入，供跨模块组合事务使用。"""
+        from .glossary_activity import book_lock
+
+        return book_lock(self.path)
 
     def mark_pending(self, manifest: DocumentStateManifest, token: str) -> DocumentStateManifest:
         """正文写入前登记 pending 凭证，作为跨文件中断依据。"""

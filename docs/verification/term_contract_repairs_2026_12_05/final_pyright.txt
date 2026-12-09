@@ -1,0 +1,7 @@
+c:\Users\Administrator\Desktop\AI-translater-1.6\src\domain\term_candidate.py
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\domain\term_candidate.py:810:13 - error: Type of "append" is partially unknown
+    Type of "append" is "(object: Unknown, /) -> None" (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\domain\term_candidate.py:811:47 - error: Argument type is partially unknown
+    Argument corresponds to parameter "iterable" in function "__new__"
+    Argument type is "list[Unknown]" (reportUnknownArgumentType)
+2 errors, 0 warnings, 0 informations

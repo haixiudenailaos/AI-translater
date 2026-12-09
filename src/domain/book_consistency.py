@@ -69,10 +69,17 @@ _SYNC_PAUSE_REASONS = frozenset(
     }
 )
 
+#: 保存失败诊断是**可恢复**的工作流原因：一次成功的正文+元数据保存或
+#: 一次完整免费检查即可证明故障已消除，不应让书籍永久停留在暂停状态。
+_SYNC_PAUSE_REASON_PREFIXES = ("未写入正文：", "正文已保存，术语元数据未保存：")
+
 
 def sync_pause_reason(current: str, proposed: str) -> str:
     """Update a workflow reason without clearing another operation's diagnostic."""
-    return current if current and current not in _SYNC_PAUSE_REASONS else proposed
+    if not current:
+        return proposed
+    replaceable = current in _SYNC_PAUSE_REASONS or current.startswith(_SYNC_PAUSE_REASON_PREFIXES)
+    return proposed if replaceable else current
 
 
 def classify_capacity(total_bytes: int) -> str:

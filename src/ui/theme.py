@@ -45,6 +45,8 @@ COLORS = {
     "success": "#15803D",
     "warning": "#B45309",
     "focus_ring": "#0F766E",
+    "term_surface": "#F0F8F6",
+    "term_border": "#B8D8D1",
     "row_odd": "#FFFFFF",
     "row_even": "#F7F7F7",
     "selected_bg": "#0F766E",
@@ -77,16 +79,15 @@ _font_registry: dict[str, tkfont.Font] = {}
 
 
 def _resolve_family(config_family: str | None) -> str:
-    """解析字体族：空值或“微软雅黑”回退到 ``TkDefaultFont``。
-
-    P2-2：硬编码“微软雅黑”在缺失字体系统上会回退到方框字符，且与 Emoji
-    混排会改变行高。统一通过 named font 派生，让回退只发生在一处。
-    """
-    if not config_family:
-        return _DEFAULT_FONT_FAMILY
-    family = config_family.strip()
+    """Resolve a Tk named font to its actual platform family before copying it."""
+    family = (config_family or "").strip()
     if not family or family.lower() == "default":
-        return _DEFAULT_FONT_FAMILY
+        family = _DEFAULT_FONT_FAMILY
+    try:
+        if family in tkfont.names():
+            return tkfont.nametofont(family).actual("family")
+    except (tk.TclError, RuntimeError):
+        pass
     return family
 
 
@@ -173,6 +174,33 @@ def apply_theme(style: ttk.Style, *, font_family: str | None = None, font_size: 
         background=[("selected", COLORS["selected_bg"])],
         foreground=[("selected", COLORS["selected_fg"])],
     )
+
+    # Scoped desktop control styles retain native focus and checkbox indicators.
+    style.configure("Control.TButton", padding=(10, 5))
+    style.configure("Control.TMenubutton", padding=(10, 5))
+    style.configure("Control.TCheckbutton", padding=(4, 5))
+    style.configure("Control.Title.TLabel", font=FONT_APP_BOLD)
+    style.configure(
+        "Term.TFrame",
+        background=COLORS["term_surface"],
+        bordercolor=COLORS["term_border"],
+    )
+    style.configure("Term.TLabel", background=COLORS["term_surface"], foreground=COLORS["text"])
+    style.configure(
+        "Term.Title.TLabel",
+        background=COLORS["term_surface"],
+        foreground=COLORS["accent_pressed"],
+        font=FONT_APP_BOLD,
+    )
+    style.configure(
+        "Term.Hint.TLabel", background=COLORS["term_surface"], foreground=COLORS["muted"]
+    )
+    for name, font in (
+        ("Term.TCheckbutton", FONT_APP),
+        ("Term.Toggle.TCheckbutton", FONT_APP_BOLD),
+    ):
+        style.configure(name, padding=(6, 5), background=COLORS["term_surface"], font=font)
+        style.map(name, background=[("active", COLORS["term_surface"])])
 
 
 def update_font_size(font_family: str | None, font_size: int) -> None:

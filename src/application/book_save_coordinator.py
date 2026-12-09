@@ -302,46 +302,50 @@ class BookSaveCoordinator:
         """正文写入前登记 pending 凭证；失败阻止本次增强保存。"""
         if self.recovery_error:
             raise BookRecoveryError(self.recovery_error)
-        published = self.state_store.load()
-        if published is None:
-            raise BookRecoveryError(
-                self.state_store.unsupported_error
-                or self.state_store.corrupt_error
-                or "书籍清单缺失，无法登记保存凭证"
+        # 读取、比较与写回必须是同一临界区：术语/格式发布会并发更新同一个
+        # document_state.json 的发布字段，若读取旧清单后整体写回，会覆盖
+        # 刚登记的 pending_save_token，导致后续保存被误判为“外部变化”。
+        with self.state_store.lock():
+            published = self.state_store.load()
+            if published is None:
+                raise BookRecoveryError(
+                    self.state_store.unsupported_error
+                    or self.state_store.corrupt_error
+                    or "书籍清单缺失，无法登记保存凭证"
+                )
+            previous = self._manifest
+            if previous is None or any(
+                getattr(previous, field) != getattr(published, field)
+                for field in (
+                    "book_id",
+                    "database_uuid",
+                    "save_token",
+                    "pending_save_token",
+                    "digest_root",
+                    "generation",
+                )
+            ):
+                raise BookRecoveryError("书籍清单已在外部变化，请重新打开核验后保存")
+            # The small JSON only names this durable SQLite intent. Hashes bind staged
+            # metadata to the body without duplicating long source/target strings.
+            self.runtime.put_prepare_token(
+                f"save-intent-{save_token}",
+                "save_intent",
+                {
+                    "output_digest": _text_sha("\n".join(target_lines))
+                    if target_lines is not None
+                    else "",
+                    "rows": [asdict(_row_metadata(item, 0)) for item in row_payload],
+                    "rows_known": target_lines is not None,
+                },
             )
-        previous = self._manifest
-        if previous is None or any(
-            getattr(previous, field) != getattr(published, field)
-            for field in (
-                "book_id",
-                "database_uuid",
-                "save_token",
-                "pending_save_token",
-                "digest_root",
-                "generation",
-            )
-        ):
-            raise BookRecoveryError("书籍清单已在外部变化，请重新打开核验后保存")
-        # The small JSON only names this durable SQLite intent. Hashes bind staged
-        # metadata to the body without duplicating long source/target strings.
-        self.runtime.put_prepare_token(
-            f"save-intent-{save_token}",
-            "save_intent",
-            {
-                "output_digest": _text_sha("\n".join(target_lines))
-                if target_lines is not None
-                else "",
-                "rows": [asdict(_row_metadata(item, 0)) for item in row_payload],
-                "rows_known": target_lines is not None,
-            },
-        )
-        try:
-            self._manifest = self.state_store.mark_pending(published, save_token)
-        except Exception:
-            latest = self.state_store.load()
-            if latest is not None and latest.pending_save_token != save_token:
-                self.runtime.delete_prepare_token(f"save-intent-{save_token}")
-            raise
+            try:
+                self._manifest = self.state_store.mark_pending(published, save_token)
+            except Exception:
+                latest = self.state_store.load()
+                if latest is not None and latest.pending_save_token != save_token:
+                    self.runtime.delete_prepare_token(f"save-intent-{save_token}")
+                raise
         if published.pending_save_token and published.pending_save_token != save_token:
             self.runtime.delete_prepare_token(f"save-intent-{published.pending_save_token}")
 
@@ -351,15 +355,18 @@ class BookSaveCoordinator:
 
         if self.recovery_warning:
             return False
-        latest = self.state_store.load()
-        if (
-            latest is None
-            or latest != self._manifest
-            or latest.pending_save_token != save_token
-            or self.runtime.save_commit_row(save_token) is not None
-        ):
-            return False
-        self._manifest = self.state_store.publish_manifest(replace(latest, pending_save_token=""))
+        with self.state_store.lock():
+            latest = self.state_store.load()
+            if (
+                latest is None
+                or latest != self._manifest
+                or latest.pending_save_token != save_token
+                or self.runtime.save_commit_row(save_token) is not None
+            ):
+                return False
+            self._manifest = self.state_store.publish_manifest(
+                replace(latest, pending_save_token="")
+            )
         self.runtime.delete_prepare_token(f"save-intent-{save_token}")
         return True
 

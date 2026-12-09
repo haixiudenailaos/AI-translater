@@ -1,0 +1,30 @@
+{
+  "validator_a": [
+    {
+      "issue_id": 1,
+      "exists": true,
+      "severity": "P2",
+      "reasoning": "独立复现保护1变0，完整历史计划生成1条补丁；普通模式不设置规则过期拒绝守卫，旧批次路径可达。"
+    },
+    {
+      "issue_id": 2,
+      "exists": true,
+      "severity": "P2",
+      "reasoning": "生产人工学习来源与后续词表编辑一致；规则回环后字典相等、实体修订递增，旧组撤销仍覆盖后来选择。"
+    }
+  ],
+  "validator_b": [
+    {
+      "issue_id": 1,
+      "exists": true,
+      "severity": "P2",
+      "reasoning": "独立复现policy_before=1、policy_after=0、history_complete=true、history_unknown=[]及1条补丁；核对395、412–413、1285、1323行排除普通模式规则守卫反证。"
+    },
+    {
+      "issue_id": 2,
+      "exists": true,
+      "severity": "P2",
+      "reasoning": "独立复现实体修订2变4而旧组恢复1条规则、失败0条，最终A；即时文档CAS不能识别此前ABA，主窗口没有额外规则版本守卫。"
+    }
+  ]
+}

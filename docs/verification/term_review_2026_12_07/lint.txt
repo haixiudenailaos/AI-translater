@@ -1,0 +1,2 @@
+ruff check src main.py: All checks passed!
+ruff format --check src main.py: 155 files already formatted

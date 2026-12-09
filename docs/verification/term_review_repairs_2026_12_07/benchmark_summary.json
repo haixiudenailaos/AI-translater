@@ -1,0 +1,10 @@
+{
+  "scope": "100000 rows / 1000 rules / 10000 dispatches / storage batch 200; no per-commit body writes; GC page query version; direct coordinator benchmark",
+  "initial_median_s": 56.063,
+  "history_median_s": 16.257,
+  "incremental_worst_p95_ms": 59.033,
+  "peak_working_set_max_mib": 125.305,
+  "all_budget_pass": true,
+  "pre_optimization_samples_retained": true,
+  "autosave_scope_release_followup": "validated with final regression tests; this direct benchmark does not enter the Tk autosave scope"
+}

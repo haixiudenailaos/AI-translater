@@ -1,0 +1,133 @@
+........................................................................ [  2%]
+........................................................................ [  4%]
+........................................................................ [  7%]
+........................................................................ [  9%]
+........................................................................ [ 12%]
+........................................................................ [ 14%]
+........................................................................ [ 16%]
+........................................................................ [ 19%]
+........................................................................ [ 21%]
+........................................................................ [ 24%]
+........................................................................ [ 26%]
+........................................................................ [ 28%]
+........................................................................ [ 31%]
+........................................................................ [ 33%]
+........................................................................ [ 36%]
+........................................................................ [ 38%]
+........................................................................ [ 40%]
+........................................................................ [ 43%]
+........................................................................ [ 45%]
+........................................................................ [ 48%]
+........................................................................ [ 50%]
+........................................................................ [ 53%]
+..................................................F..................... [ 55%]
+........................................................................ [ 57%]
+........................................................................ [ 60%]
+........................................................................ [ 62%]
+........................................................................ [ 65%]
+........................................................................ [ 67%]
+........................................................................ [ 69%]
+........................................................................ [ 72%]
+............................................F........................... [ 74%]
+........................................................................ [ 77%]
+........................................................................ [ 79%]
+........................................................................ [ 81%]
+........................................................................ [ 84%]
+........................................................................ [ 86%]
+........................................................................ [ 89%]
+........................................................................ [ 91%]
+........................................................................ [ 93%]
+........................................................................ [ 96%]
+........................................................................ [ 98%]
+....................................                                     [100%]
+================================== FAILURES ===================================
+_ SettingsWindowValidationTests.test_test_connection_does_not_persist_config __
+
+self = <tests.test_settings_form_validation.SettingsWindowValidationTests testMethod=test_test_connection_does_not_persist_config>
+
+    def setUp(self):
+>       self.root = tk.Tk()
+                    ^^^^^^^
+
+tests\test_settings_form_validation.py:316: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <tkinter.Tk object .>, screenName = None, baseName = '__main__'
+className = 'Tk', useTk = True, sync = False, use = None
+
+    def __init__(self, screenName=None, baseName=None, className='Tk',
+                 useTk=True, sync=False, use=None):
+        """Return a new top level widget on screen SCREENNAME. A new Tcl interpreter will
+        be created. BASENAME will be used for the identification of the profile file (see
+        readprofile).
+        It is constructed from sys.argv[0] without extensions if None is given. CLASSNAME
+        is the name of the widget class."""
+        self.master = None
+        self.children = {}
+        self._tkloaded = False
+        # to avoid recursions in the getattr code in case of failure, we
+        # ensure that self.tk is always _something_.
+        self.tk = None
+        if baseName is None:
+            import os
+            baseName = os.path.basename(sys.argv[0])
+            baseName, ext = os.path.splitext(baseName)
+            if ext not in ('.py', '.pyc'):
+                baseName = baseName + ext
+        interactive = False
+>       self.tk = _tkinter.create(screenName, baseName, className, interactive, wantobjects, useTk, sync, use)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       _tkinter.TclError: Can't find a usable tk.tcl in the following directories: 
+E           C:/Users/Administrator/AppData/Local/Programs/Python/Python314/tcl/tcl8.6/tk8.6 C:/Users/Administrator/AppData/Local/Programs/Python/Python314/tcl/tk8.6 C:/Users/Administrator/AppData/Local/Programs/Python/lib/tk8.6 C:/Users/Administrator/AppData/Local/Programs/Python/lib/tk8.6 C:/Users/Administrator/AppData/Local/Programs/lib/tk8.6 C:/Users/Administrator/AppData/Local/Programs/Python/library
+E       
+E       C:/Users/Administrator/AppData/Local/Programs/Python/Python314/tcl/tk8.6/tk.tcl: couldn't read file "C:/Users/Administrator/AppData/Local/Programs/Python/Python314/tcl/tk8.6/tk.tcl": no such file or directory
+E       couldn't read file "C:/Users/Administrator/AppData/Local/Programs/Python/Python314/tcl/tk8.6/tk.tcl": no such file or directory
+E           while executing
+E       "source -encoding utf-8 C:/Users/Administrator/AppData/Local/Programs/Python/Python314/tcl/tk8.6/tk.tcl"
+E           ("uplevel" body line 1)
+E           invoked from within
+E       "uplevel #0 [list source -encoding utf-8 $file]"
+E       
+E       
+E       This probably means that tk wasn't installed properly.
+
+..\..\AppData\Local\Programs\Python\Python314\Lib\tkinter\__init__.py:2484: TclError
+___ test_reopen_and_history_window_do_not_expand_100k_committed_annotation ____
+
+large_history = TermSyncHistory(directory=WindowsPath('C:/Users/Administrator/AppData/Local/Temp/pytest-of-Administrator/pytest-51/tes...8323d56e6943f635d533fc6f5004873791750367'], 'rows_count': 100000, 'rows_bytes': 667185}], _loaded=True, _load_error='')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001717FCF0EC0>
+
+    def test_reopen_and_history_window_do_not_expand_100k_committed_annotation(
+        large_history, monkeypatch
+    ):
+        expand = Mock(side_effect=AssertionError("committed annotation expanded"))
+        monkeypatch.setattr(TermSyncHistory, "_expand_entry", expand)
+        assert recover_language_annotations(TranslationDocument(), large_history, Mock()) == 0
+        window = TermHistoryWindow.__new__(TermHistoryWindow)
+        window.history = large_history
+        window.tree = Mock()
+        window.tree.selection.return_value = ()
+        window.tree.get_children.return_value = ()
+        window._selection_changed = Mock()
+>       window.refresh()
+
+tests\test_term_reopen_resume_repairs.py:76: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <src.ui.term_history_window.TermHistoryWindow object at 0x000001717EFE6350>
+
+    def refresh(self):
+>       self.retention_status.configure(
+        ^^^^^^^^^^^^^^^^^^^^^
+            text=(
+                self.history.annotation_expiration_notice()
+                or "已完成历史按最近20组、30天及50MiB预算保留；过期后不可撤销。"
+            )
+        )
+E       AttributeError: 'TermHistoryWindow' object has no attribute 'retention_status'
+
+src\ui\term_history_window.py:63: AttributeError
+=========================== short test summary info ===========================
+FAILED tests/test_settings_form_validation.py::SettingsWindowValidationTests::test_test_connection_does_not_persist_config
+FAILED tests/test_term_reopen_resume_repairs.py::test_reopen_and_history_window_do_not_expand_100k_committed_annotation
+2 failed, 2986 passed in 465.33s (0:07:45)

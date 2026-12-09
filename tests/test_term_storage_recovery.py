@@ -289,3 +289,81 @@ def test_legacy_object_streams_rows_and_fingerprint_after_array(tmp_path, monkey
     )
     assert legacy_usage_fingerprint(legacy) == "verified"
     assert [row["index"] for row in iter_legacy_usage_rows(legacy)] == list(range(2000))
+
+def test_format_publication_cannot_revert_pending_save_token(tmp_path, monkeypatch):
+    """术语/格式发布与保存准备并发时不得覆盖刚登记的 pending 凭证。
+
+    两个写入者都会读改写 document_state.json；若发布方在读取旧清单后整体
+    写回，保存方刚写入的 pending_save_token 会被清空，下一次保存会被误判为
+    “书籍清单已在外部变化”。
+    """
+    import threading
+
+    from src.application.format_receipts import _publish_manifest_receipt
+
+    context = _context(tmp_path)
+    store = DocumentStateStore(context.state_path)
+    read_done = threading.Event()
+    release = threading.Event()
+    original_load = DocumentStateStore.load
+
+    def slow_load(self):
+        manifest = original_load(self)
+        if threading.current_thread().name == "publisher":
+            read_done.set()
+            assert release.wait(5)
+        return manifest
+
+    monkeypatch.setattr(DocumentStateStore, "load", slow_load)
+    errors = []
+
+    def publish():
+        try:
+            _publish_manifest_receipt(
+                context.directory,
+                {
+                    "published_format": "book_glossary.json",
+                    "published_schema": 2,
+                    "published_digest": "digest",
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def prepare():
+        with store.lock():
+            latest = store.load()
+            assert latest is not None
+            store.mark_pending(latest, "pending-token")
+
+    publisher = threading.Thread(target=publish, name="publisher")
+    saver = threading.Thread(target=prepare, name="save")
+    publisher.start()
+    assert read_done.wait(5)
+    saver.start()
+    release.set()
+    publisher.join(5)
+    saver.join(5)
+
+    assert not errors
+    assert not publisher.is_alive() and not saver.is_alive()
+    final = store.load()
+    assert final is not None
+    assert final.pending_save_token == "pending-token"
+    assert final.published_format == "book_glossary.json"
+
+def test_save_failure_pause_reason_is_recoverable_but_capacity_is_not():
+    """保存失败诊断可被成功保存/完整检查清除；容量与计费诊断必须保留。"""
+    from src.domain.book_consistency import sync_pause_reason
+
+    save_failure = (
+        "未写入正文：无法登记术语保存凭证，请修复后重试："
+        "书籍清单已在外部变化，请重新打开核验后保存"
+    )
+    assert sync_pause_reason(save_failure, "") == ""
+    metadata_failure = "正文已保存，术语元数据未保存：运行库不可用"
+    assert sync_pause_reason(metadata_failure, "") == ""
+    capacity = "本书术语数据约 400 MiB（保守级 384 MiB）：已暂停付费重译，仅执行免费本地复检与待办登记。"
+    assert sync_pause_reason(capacity, "") == capacity
+    assert sync_pause_reason("interrupted", "已启用，暂无可用规则") == "已启用，暂无可用规则"
+    assert sync_pause_reason("", "已启用，暂无可用规则") == "已启用，暂无可用规则"

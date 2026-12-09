@@ -1,0 +1,88 @@
+{
+  "date": "2026-12-09",
+  "pipeline_completed": true,
+  "acceptance_passed": false,
+  "rows": 3105,
+  "translated_rows": 3105,
+  "terms": 282,
+  "term_row_pairs": 2060,
+  "confirmed_pairs": 2053,
+  "remaining_missing_pairs": 7,
+  "automatic_repair_rows_attempted": 14,
+  "remaining_issues": [
+    {
+      "issue": "Japanese substring false positives",
+      "count": 5,
+      "indices_zero_based": [
+        273,
+        276,
+        1518,
+        1526,
+        2658
+      ]
+    },
+    {
+      "issue": "Name target differs from binding",
+      "count": 1,
+      "indices_zero_based": [
+        2481
+      ]
+    },
+    {
+      "issue": "Natural target variant not accepted",
+      "count": 1,
+      "indices_zero_based": [
+        867
+      ]
+    }
+  ],
+  "rule_change": {
+    "ok": true,
+    "source_term": "八奈見",
+    "old_target": "八奈见",
+    "new_target": "术语测试译名",
+    "rows_checked": 3105,
+    "expected_patched_rows": 317,
+    "manual_index": 18,
+    "manual_preserved": true,
+    "mismatches": [],
+    "api_requests": [],
+    "storage_error": "",
+    "ui_phase": "partial"
+  },
+  "rule_change_changed_rows": 317,
+  "reopen": {
+    "ok": true,
+    "rows": 3105,
+    "translated_rows": 3105,
+    "row_content_and_metadata_preserved": true,
+    "scan_skipped": true,
+    "api_requests": [],
+    "api_still_uninitialized": true,
+    "pending_save_token": "",
+    "recovery_error": "",
+    "source_unchanged": true
+  },
+  "images_preserved": true,
+  "images": 72,
+  "export_missing_targets": [],
+  "source_unchanged": true,
+  "source_sha256": "3450c59e2c3ce6222c706b111b718127e2b1ffd70ee03736586177634fecc055",
+  "successful_run_request_modes": {
+    "full": 156,
+    "term_recheck": 1
+  },
+  "successful_run_auxiliary_requests": 16,
+  "pytest": {
+    "passed": 3115,
+    "skipped": 1,
+    "seconds": 535.49
+  },
+  "ruff": "passed",
+  "pyright": {
+    "files": 147,
+    "errors": 0,
+    "warnings": 0
+  },
+  "full_run_data": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\glossary-full-book-bjay7_kq"
+}

@@ -13,6 +13,36 @@ from src.core.concurrent_manager import ConcurrentTranslationManager
 from src.core.epub_processor import EpubImportCancelled, EpubImportPartialError, EPUBProcessor
 
 
+@pytest.mark.parametrize("encoding", ["gbk", "ascii"])
+def test_import_images_does_not_depend_on_stdout_encoding(
+    tmp_app_paths, make_epub, monkeypatch, encoding
+):
+    import io
+
+    from src.infrastructure.mapping_repository import resolve_mapping_file
+
+    image_data = b"image bytes"
+    epub_path = make_epub(
+        chapters=[("chapter", ["text"])],
+        images=[("Images/page.png", image_data)],
+    )
+    output = io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors="strict")
+    with monkeypatch.context() as patch:
+        patch.setattr("sys.stdout", output)
+        result = EPUBProcessor(app_paths=tmp_app_paths).import_epub(
+            str(epub_path), extract_images=True
+        )
+    mapping_dir = Path(result["mapping_dir"])
+    images = json.loads(
+        resolve_mapping_file(mapping_dir, "images.json").read_text(encoding="utf-8")
+    )["image_mappings"]
+    assert (mapping_dir / images["Images/page.png"]["local_path"]).read_bytes() == image_data
+    content = json.loads(
+        resolve_mapping_file(mapping_dir, "content_mapping.json").read_text(encoding="utf-8")
+    )["content_mappings"]
+    assert any(row["original_text"] == "text" for row in content.values())
+
+
 def test_missing_cache_manifest_triggers_full_reimport(tmp_app_paths, make_epub):
     """Batch-C：import_cache_manifest.json 缺失时强制全量重解析。"""
     image_data = base64.b64decode(

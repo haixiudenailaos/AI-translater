@@ -1,0 +1,12 @@
+[L1.two_replacements] proposals=[('Alice', '艾丽斯', '爱丽丝', 'confident'), ('Bob', '鲍勃', '波勃', 'confident')] ambiguous=[]
+[L2.one_changed_other_touched] proposals=[] ambiguous_count=3
+[L3.repeated_term] proposals=[] ambiguous_count=2
+[G0.setup] target='爱丽丝来了。' edit_rev=1 meta_rev=0
+[G1.undo_ok] applied=1 conflicts=0 rules=1 failed_rules=0 target_after='艾丽斯来了。' manual=True
+[G2.undo_after_later_edit] applied=0 conflicts=1 target_after='爱丽丝她自己来了。'
+[G3.undo_after_later_rule] applied=0 conflicts=0 rules=0 failed_rules=1 target_after='艾丽斯来了。'
+[G3.rule_after] rule target='爱丽丝2'
+[M1.manual_without_permission] RuntimeError: 人工行修补权限已撤销，请重新检查
+[M2.manual_with_explicit_confirm] prepared OK
+[M3.manual_with_book_permission] RuntimeError: 上次术语片段准备记录尚待核验，请重新打开本书恢复后再检查
+[M4.mode_disabled] RuntimeError: 术语一致性已关闭，正文未改写

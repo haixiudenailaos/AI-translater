@@ -26,7 +26,6 @@ from src.core.translator import TranslatorEngine
 
 class FakeApi:
     """最小化的 API 替身，记录调用次数并按预设返回流式响应。"""
-
     def __init__(
         self, response_text: str = "", raise_exc: Exception = None, return_none: bool = False
     ):
@@ -853,3 +852,25 @@ class TestApiRefreshDuringRun:
         assert engine._run_active is False
         assert engine._api_refresh_pending is False
         assert calls == [True]
+
+
+def test_ensure_api_builds_client_before_first_auxiliary_task():
+    """自动术语识别可能在首次翻译前运行，必须按需构建 API 客户端。"""
+    engine = _make_engine()
+    built = FakeApi()
+    calls = []
+
+    def init_api():
+        calls.append(True)
+        engine.api = built
+
+    engine._init_api = init_api
+    assert engine.api is None
+
+    engine.ensure_api()
+
+    assert calls == [True]
+    assert engine.api is built
+    engine.ensure_api()
+    assert calls == [True]
+    assert engine.api is built

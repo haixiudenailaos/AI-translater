@@ -1,0 +1,106 @@
+c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\candidate_store.py
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\candidate_store.py:179:54 - error: Type of "get" is partially unknown
+    Type of "get" is "Overload[(key: Unknown, default: None = None, /) -> (Unknown | None), (key: Unknown, default: Unknown, /) -> Unknown, (key: Unknown, default: _T@get, /) -> (Unknown | _T@get)]" (reportUnknownMemberType)
+c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:79:29 - error: Type of parameter "document" is unknown (reportUnknownParameterType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:79:29 - error: Type annotation is missing for parameter "document" (reportMissingParameterType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:79:39 - error: Type of parameter "entry" is unknown (reportUnknownParameterType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:79:39 - error: Type annotation is missing for parameter "entry" (reportMissingParameterType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:79:46 - error: Type of parameter "store" is partially unknown
+    Parameter type is "Unknown | None" (reportUnknownParameterType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:79:46 - error: Type annotation is missing for parameter "store" (reportMissingParameterType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:79:58 - error: Type of parameter "history" is partially unknown
+    Parameter type is "Unknown | None" (reportUnknownParameterType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:79:58 - error: Type annotation is missing for parameter "history" (reportMissingParameterType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:83:5 - error: Type of "book" is partially unknown
+    Type of "book" is "Unknown | None" (reportUnknownVariableType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:83:12 - error: Type of "load" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:84:5 - error: Type of "blocked" is partially unknown
+    Type of "blocked" is "set[Unknown]" (reportUnknownVariableType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:85:15 - error: Type of "source" is unknown (reportUnknownVariableType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:85:23 - error: Type of "language" is unknown (reportUnknownVariableType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:85:33 - error: Type of "_before" is unknown (reportUnknownVariableType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:85:42 - error: Type of "after" is unknown (reportUnknownVariableType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:85:62 - error: Type of "rule_changes" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:85:62 - error: Argument type is unknown
+    Argument corresponds to parameter "iterable" in function "__new__" (reportUnknownArgumentType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:86:33 - error: Type of "entities" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:86:33 - error: Argument type is unknown
+    Argument corresponds to parameter "entities" in function "find_alias_rule" (reportUnknownArgumentType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:86:48 - error: Argument type is unknown
+    Argument corresponds to parameter "source" in function "find_alias_rule" (reportUnknownArgumentType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:86:56 - error: Argument type is unknown
+    Argument corresponds to parameter "language" in function "find_alias_rule" (reportUnknownArgumentType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:88:9 - error: Type of "expected" is partially unknown
+    Type of "expected" is "Unknown | None" (reportUnknownVariableType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:88:20 - error: Type of "rule_after" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:88:55 - error: Type of "rule_after" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:88:55 - error: Argument type is unknown
+    Argument corresponds to parameter "obj" in function "len" (reportUnknownArgumentType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:94:13 - error: Type of "add" is partially unknown
+    Type of "add" is "(element: Unknown, /) -> None" (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:95:5 - error: Type of "rows" is partially unknown
+    Type of "rows" is "dict[Unknown, Unknown]" (reportUnknownVariableType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:95:13 - error: Type of "row" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:95:13 - error: Type of "row_id" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:95:37 - error: Type of "row" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:95:68 - error: Type of "row_count" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:95:68 - error: Argument type is unknown
+    Argument corresponds to parameter "stop" in function "__new__" (reportUnknownArgumentType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:97:9 - error: Type of "change" is unknown (reportUnknownVariableType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:97:21 - error: Type of "edited_rows" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:97:41 - error: Type of "propagated_rows" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:98:9 - error: Type of "row" is partially unknown
+    Type of "row" is "Unknown | None" (reportUnknownVariableType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:98:15 - error: Type of "get" is partially unknown
+    Type of "get" is "Overload[(key: Unknown, default: None = None, /) -> (Unknown | None), (key: Unknown, default: Unknown, /) -> Unknown, (key: Unknown, default: _T@get, /) -> (Unknown | _T@get)]" (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:98:24 - error: Type of "row_id" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:98:24 - error: Argument type is unknown
+    Argument corresponds to parameter "key" in function "get" (reportUnknownArgumentType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:100:30 - error: Type of "rule_keys" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:100:71 - error: Type of "rule_keys" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:100:71 - error: Argument type is unknown
+    Argument corresponds to parameter "s" in function "intersection" (reportUnknownArgumentType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:105:13 - error: Type of "cell_undone" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:106:17 - error: Type of "cell_revision" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:106:41 - error: Type of "edit_revision" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:107:17 - error: Type of "target" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:107:31 - error: Type of "before_target" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:108:17 - error: Type of "metadata_revision" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:108:42 - error: Type of "before_revision" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:111:9 - error: Type of "exact" is unknown (reportUnknownVariableType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:111:17 - error: Type of "target" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:111:31 - error: Type of "after_target" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:112:13 - error: Type of "after_edit_revision" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:112:47 - error: Type of "edit_revision" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:112:68 - error: Type of "after_edit_revision" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:114:9 - error: Type of "rebased" is partially unknown
+    Type of "rebased" is "Unknown | bool" (reportUnknownVariableType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:117:17 - error: Type of "can_rebase_row" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:117:48 - error: Type of "target" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:117:60 - error: Type of "edit_revision" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:118:33 - error: Argument type is unknown
+    Argument corresponds to parameter "change" in function "_rebase_inverse" (reportUnknownArgumentType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:118:41 - error: Type of "target" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:118:41 - error: Argument type is unknown
+    Argument corresponds to parameter "current" in function "_rebase_inverse" (reportUnknownArgumentType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:122:16 - error: Type of "metadata_revision" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:122:41 - error: Type of "after_revision" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:123:17 - error: Type of "after_language" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:123:43 - error: Type of "target_language" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:123:66 - error: Type of "after_language" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:124:16 - error: Type of "before_target" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:124:40 - error: Type of "after_target" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:128:21 - error: Type of "edited_rows" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:128:21 - error: Argument type is unknown
+    Argument corresponds to parameter "obj" in function "len" (reportUnknownArgumentType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:128:51 - error: Type of "propagated_rows" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:128:51 - error: Argument type is unknown
+    Argument corresponds to parameter "obj" in function "len" (reportUnknownArgumentType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:129:19 - error: Type of "rule_changes" is unknown (reportUnknownMemberType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:129:19 - error: Argument type is unknown
+    Argument corresponds to parameter "obj" in function "len" (reportUnknownArgumentType)
+  c:\Users\Administrator\Desktop\AI-translater-1.6\src\application\term_group_undo.py:129:70 - error: Argument type is partially unknown
+    Argument corresponds to parameter "obj" in function "len"
+    Argument type is "set[Unknown]" (reportUnknownArgumentType)
+77 errors, 0 warnings, 0 informations

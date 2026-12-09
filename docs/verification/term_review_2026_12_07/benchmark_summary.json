@@ -1,0 +1,8 @@
+{
+  "runs": 3,
+  "initial_median_s": 54.16,
+  "history_median_s": 15.706,
+  "incremental_worst_p95_ms": 63.863,
+  "os_peak_max_mib": 125.512,
+  "all_script_budgets_pass": true
+}

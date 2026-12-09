@@ -1,0 +1,62 @@
+[
+  {
+    "source": "term_runtime_repair_final_200_2026_12_04.jsonl",
+    "runs": 3,
+    "rules": 1000,
+    "storage_batch_rows": 200,
+    "initial_median_s": 56.36,
+    "history_median_s": 17.595,
+    "worst_incremental_p95_ms": 85.232,
+    "worst_peak_process_mib": 120.043,
+    "gc_max_wall_ms": 49.519,
+    "gates": {
+      "initial_or_forced_save_p95": true,
+      "complete_history": true,
+      "incremental_100_p95": true,
+      "peak_process_memory": true,
+      "main_db": true,
+      "wal": true,
+      "snapshot_shape": true
+    }
+  },
+  {
+    "source": "term_runtime_repair_final_100_rules_2026_12_04.jsonl",
+    "runs": 3,
+    "rules": 100,
+    "storage_batch_rows": 200,
+    "initial_median_s": 42.621,
+    "history_median_s": 8.79,
+    "worst_incremental_p95_ms": 62.482,
+    "worst_peak_process_mib": 114.691,
+    "gc_max_wall_ms": 60.224,
+    "gates": {
+      "initial_or_forced_save_p95": true,
+      "complete_history": true,
+      "incremental_100_p95": true,
+      "peak_process_memory": true,
+      "main_db": true,
+      "wal": true,
+      "snapshot_shape": true
+    }
+  },
+  {
+    "source": "term_runtime_repair_final_10_body_2026_12_04.jsonl",
+    "runs": 1,
+    "rules": 1000,
+    "storage_batch_rows": 10,
+    "initial_median_s": 433.555,
+    "history_median_s": 17.344,
+    "worst_incremental_p95_ms": 48.9,
+    "worst_peak_process_mib": 120.039,
+    "gc_max_wall_ms": 52.863,
+    "gates": {
+      "initial_or_forced_save_p95": true,
+      "complete_history": true,
+      "incremental_100_p95": true,
+      "peak_process_memory": true,
+      "main_db": true,
+      "wal": true,
+      "snapshot_shape": true
+    }
+  }
+]

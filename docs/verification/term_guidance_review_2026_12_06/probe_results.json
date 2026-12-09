@@ -1,0 +1,29 @@
+{
+  "format_rollback": {
+    "normal_save_receipt_updated": false,
+    "schema_rollback_reopen_accepted": true,
+    "completed_generation_verified": true,
+    "book_id_after_toggle": "",
+    "pending_after_toggle": 0
+  },
+  "cached_cancellation": {
+    "cancel_checks": 0,
+    "returned_complete_despite_cancel": true,
+    "retranslation_rows": 100000,
+    "cancelled_call_seconds": 2.341686
+  },
+  "superseded_adoption_receipt": {
+    "both_adoptions_committed": true,
+    "reconciled": 0,
+    "remaining_receipts": 1
+  },
+  "patch_callback": {
+    "rows": 10000,
+    "synchronous_seconds": 0.430844,
+    "result": {
+      "applied": 10000,
+      "skipped": 0,
+      "conflicts": 0
+    }
+  }
+}

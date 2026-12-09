@@ -1,0 +1,125 @@
+{
+  "output": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\glossary-review-c2wm8fvk",
+  "epub": "C:\\Users\\Administrator\\Desktop\\負けヒロインが多すぎる！ ＳＳＳ (ガガガ文庫).epub",
+  "scan_phase": "ready",
+  "scan_message": "原文 ja → 译文 zh · 已自动填充 248 条并保存 · 译后检查中",
+  "api_calls": [
+    {
+      "kind": "detect",
+      "sequence": 0,
+      "seconds": 0.0
+    },
+    {
+      "kind": "extract",
+      "sequence": 1,
+      "seconds": 0.0
+    },
+    {
+      "kind": "extract",
+      "sequence": 2,
+      "seconds": 0.0
+    },
+    {
+      "kind": "extract",
+      "sequence": 3,
+      "seconds": 0.0
+    },
+    {
+      "kind": "extract",
+      "sequence": 4,
+      "seconds": 0.0
+    },
+    {
+      "kind": "extract",
+      "sequence": 5,
+      "seconds": 0.0
+    },
+    {
+      "kind": "extract",
+      "sequence": 6,
+      "seconds": 0.0
+    },
+    {
+      "kind": "extract",
+      "sequence": 7,
+      "seconds": 0.0
+    },
+    {
+      "kind": "extract",
+      "sequence": 8,
+      "seconds": 0.0
+    },
+    {
+      "kind": "extract",
+      "sequence": 9,
+      "seconds": 0.0
+    },
+    {
+      "kind": "extract",
+      "sequence": 10,
+      "seconds": 0.0
+    },
+    {
+      "kind": "extract",
+      "sequence": 11,
+      "seconds": 0.0
+    },
+    {
+      "kind": "extract",
+      "sequence": 12,
+      "seconds": 0.0
+    },
+    {
+      "kind": "extract",
+      "sequence": 13,
+      "seconds": 0.0
+    },
+    {
+      "kind": "extract",
+      "sequence": 14,
+      "seconds": 0.0
+    },
+    {
+      "kind": "extract",
+      "sequence": 15,
+      "seconds": 0.0
+    }
+  ],
+  "scan_responses_replayed": true,
+  "stream_enabled": true,
+  "rules": 248,
+  "scans": {
+    "zh": "6be57efc3a0770a835c07aaacd6f81ea54647e3dc92448eb581a6636f6ff30b8"
+  },
+  "reloaded_scan_skipped": true,
+  "plan_summary": {
+    "rows_checked": 3105,
+    "patches": 0,
+    "manual_patch_proposals": 0,
+    "retranslation_indices": 1,
+    "review_items": 0,
+    "untranslated_indices": 3103,
+    "language_skipped_indices": 0,
+    "language_unknown_indices": 0,
+    "exception_indices": 0,
+    "protected_indices": 0,
+    "historical_indices": 0,
+    "history_unknown_indices": 0
+  },
+  "retranslation": [
+    1842
+  ],
+  "correct_index": 1273,
+  "wrong_index": 1842,
+  "expected": "八奈见杏菜",
+  "after_wrong": "今天是八奈见杏菜的16岁生日。",
+  "correct_untouched": true,
+  "repaired": true,
+  "ui_phase": "synced",
+  "ui_text": "已同步",
+  "storage_error": "",
+  "translation_requests": [
+    "term_recheck"
+  ],
+  "ok": true
+}

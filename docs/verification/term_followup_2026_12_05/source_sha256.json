@@ -1,0 +1,28 @@
+{
+  "python": "3.14.5",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "sqlite": "3.50.4",
+  "files": {
+    "src/application/autosave.py": "5487aaf723ba8f3130e7532d99ac3df2e310576421eb0321b09e99b88b50350e",
+    "src/application/book_format_migration.py": "1068a1b0ae69731d9a27c647e75a94125cbb2fd03b07ad27bf52ee0e7b06ff07",
+    "src/application/book_registry.py": "60e3673fd434359a62b52d7f44987f8a1f1906e6a2c539c776372f0a2b11fb29",
+    "src/application/book_save_coordinator.py": "e7045ee234bb9e6f65a76fd1bde8897e98c6e5405cc229c27657d79465f7cf05",
+    "src/application/glossary_activity.py": "7d819fd537b8829b7ec2d5dd2f5fb98d3936865f6b4065600ff02c6e1b01bb14",
+    "src/application/glossary_runtime.py": "57d0f7da63863152a83c78f9f762acc323fb70939ec42af641fbe2e556955bae",
+    "src/application/glossary_usage_store.py": "d8886d3ee1e33bacca3aea84d75561ff5183f6a5e3da618745098e895bc66132",
+    "src/application/storage_settings.py": "2fdb71c03656ababc2c1a3b4384e850c252f494b4c603ee84aa7d72e895594a2",
+    "src/application/term_consistency.py": "eee1bb027a9d82a25f57ae296bfb30d18906ef15927b24fb67522a34a213c518",
+    "src/application/term_history_plan.py": "d9d7cfb0a1260cb788a4cfd69aaec38c65c446e32a8773458fe03c26f572566b",
+    "src/application/term_scoped_check.py": "579f9ea5537ec1ca7dd6f6949b14d5068798c077eb50402d50aec729da9c1bfc",
+    "src/application/term_sync_history.py": "03326f9fb4e43fcc164ff40067b462918408efdef48c5d94ab85902fb74aded7",
+    "src/infrastructure/book_runtime_store.py": "285e9867fd617e1bd338daed38475115ae536203e0c2bae077cbdce48c562a67",
+    "src/infrastructure/mapping_repository.py": "bcee8e1b649b767cd35ed2edd2a13d807e49a722a7857b408aebfc0d5397fedb",
+    "src/infrastructure/storage_migration.py": "19573f129e2f53bafe35f6b04102715c0cab20063ab43682b656b22a29def5db",
+    "src/ui/main_window.py": "3f0e46e894cdbb8549a9a81b094460856ecfea5bed6de18ddbb51ef1156d6631",
+    "src/ui/glossary_window.py": "83acfb816baae6d2d7eff92540a5720040e769b5070b8aaa04c20ec480889c08",
+    "src/ui/translation_controller.py": "93470e0d61af8e48c4342bc9c8d467541ef40db4b96b3ea93c484432be569991",
+    "docs/benchmarks/term_runtime_production_benchmark_2026_12_03.py": "1271bb79f48de17ba271592f20ca2712a13dd23fc4c6e9b1b1b52ebfbdc43fc6",
+    "docs/benchmarks/term_runtime_gate_suite_2026_12_05.py": "477d7aac92510995c2c8a20111fcb88c2a3559f6221d04fe2f9b128370ac7960",
+    "tests/test_term_followup_repairs_2026_12_05.py": "a68c4a087fb290db686f8d653c686533717ce450f0af5a2f69fb8e6e59583ffa"
+  }
+}

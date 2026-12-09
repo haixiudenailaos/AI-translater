@@ -1,0 +1,14 @@
+{
+  "rows": 100000,
+  "record_annotation_ms": 2431.606,
+  "reopen_recovery_ms": 12.97,
+  "history_headers_ms": 0.652,
+  "annotation_heads_ms": 0.459,
+  "latest_small_undo_after_large_ms": 10.096,
+  "blocks_expanded_for_reopen_list_heads": 0,
+  "recovered": 0,
+  "listed_rows": 100000,
+  "undo_heads": 1,
+  "selected_operation": "latest",
+  "reopen_200ms_gate": true
+}

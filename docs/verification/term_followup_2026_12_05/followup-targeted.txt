@@ -1,0 +1,17 @@
+........................................................................ [ 51%]
+...F................................................................     [100%]
+================================== FAILURES ===================================
+__________ test_ui_automatic_check_after_annotation_is_preview_only ___________
+tests\test_translation_language_annotation.py:283: in test_ui_automatic_check_after_annotation_is_preview_only
+    window._start_term_consistency_repair.assert_called_once_with(auto=True, check_only=True)
+..\..\AppData\Local\Programs\Python\Python314\Lib\unittest\mock.py:998: in assert_called_once_with
+    return self.assert_called_with(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+..\..\AppData\Local\Programs\Python\Python314\Lib\unittest\mock.py:986: in assert_called_with
+    raise AssertionError(_error_message()) from cause
+E   AssertionError: expected call not found.
+E   Expected: mock(auto=True, check_only=True)
+E     Actual: mock(auto=True, check_only=True, selected_row_ids=None)
+=========================== short test summary info ===========================
+FAILED tests/test_translation_language_annotation.py::test_ui_automatic_check_after_annotation_is_preview_only
+1 failed, 139 passed in 25.37s

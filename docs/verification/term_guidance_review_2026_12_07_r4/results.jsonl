@@ -1,0 +1,3 @@
+{"case": "batch_adoption_after_ai_refresh", "accepted_stale_input": true, "current_suggestion": "爱丽丝", "published_target": "艾丽斯", "candidate_status": "confirmed", "confirmed_languages": ["zh"]}
+{"case": "empty_effective_rules", "is_fully_synced": true, "status": "已完成全文术语同步。已修补 0 行；待应用人工片段 0 行；待核 0 项；语言未知 0 行；用户保留例外 0 行；仅向后生效 0 行。", "ui_phase": "synced"}
+{"case": "explicit_save_and_yield_when_autosave_disabled", "succeeded": false, "save_requested": false, "lease_release_requested": false, "document_dirty": true, "status": "本书尚未保存成功，写入权限未让出；请重试保存。"}

@@ -1719,6 +1719,19 @@ class TranslationController:
             )
             return
 
+        if getattr(self, "_current_mode", None) == "term_recheck":
+            # Term repair authorizes only its frozen sparse row set. Full-book
+            # missing translation would start unrelated paid work after success.
+            if result.status == TranslationStatus.PARTIAL:
+                self.progress_var.set(min(99.0, self.progress_var.get()))
+                self.status_updater(
+                    f"术语补修部分完成（{len(result.failed_indices)} 行失败），请复检后重试"
+                )
+            else:
+                self.progress_var.set(100)
+                self.status_updater("术语补修翻译完成，正在核验一致性")
+            return
+
         # 成功或部分成功：存在未可信完成的行时不得显示最终的 100%。
         if result.status == TranslationStatus.PARTIAL:
             source_lines, target_lines = self.get_table_data()

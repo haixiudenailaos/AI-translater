@@ -1,0 +1,4 @@
+{"contract_violation": true, "full_history_complete": true, "full_outputs": ["New"], "input": "Old smiled.", "issue": 1, "retired_targets": ["Old smiled."], "ui_scoped_outputs": ["New"]}
+{"applied": true, "contract_violation": true, "issue": 2, "observed_ref": "", "pending_count": 0, "requires_full_check": false}
+{"changes": [{"applied": true, "change": "deletion", "changed_rules": 0, "differences": []}, {"applied": true, "change": "variants", "changed_rules": 0, "differences": []}], "contract_violation": true, "issue": 3, "retained_variants": ["Ally"]}
+{"candidate_files": 0, "contract_violation": true, "exported_files": ["0123456789abcdef.book_glossary.json", "0123456789abcdef.json", "external.txt", "0123456789abcdef_\u8bd1\u6587.txt"], "issue": 4, "source_candidates_unchanged": true}

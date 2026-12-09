@@ -258,6 +258,10 @@ class MainWindowLayoutTests(unittest.TestCase):
             def pack(self, **kwargs):
                 self.pack_options = kwargs
 
+            def add(self, widget):
+                widget.pack(side=tk.LEFT)
+                return widget
+
         class Menu:
             def __init__(self, *_args, **_kwargs):
                 self.entries = []
@@ -291,7 +295,9 @@ class MainWindowLayoutTests(unittest.TestCase):
 
         with (
             patch("src.ui.main_window.ttk.Frame", side_effect=make_widget),
+            patch("src.ui.main_window.WrappingRow", side_effect=make_widget),
             patch("src.ui.main_window.ttk.Button", side_effect=make_button),
+            patch("src.ui.main_window.tk.Button", side_effect=make_button),
             patch("src.ui.main_window.ttk.Checkbutton", side_effect=make_widget),
             patch("src.ui.main_window.ttk.Menubutton", side_effect=make_widget),
             patch("src.ui.main_window.ttk.Label", side_effect=make_widget),

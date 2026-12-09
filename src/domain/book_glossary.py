@@ -260,6 +260,8 @@ class BookGlossaryDocument:
     consistency: ConsistencyState = field(default_factory=ConsistencyState)
     #: Diagnostics only; never part of the execution digest.
     migration_warnings: tuple[str, ...] = field(default=())
+    #: Completed full-book AI scans, keyed by target language (including empty results).
+    automatic_glossary_scans: tuple[tuple[str, str], ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -270,6 +272,7 @@ class BookGlossaryDocument:
             "consistency": self.consistency.to_dict(),
             # 诊断信息：副本/升级提示跨保存与状态提交保留，直到用户看到为止。
             "migration_warnings": list(self.migration_warnings),
+            "automatic_glossary_scans": dict(self.automatic_glossary_scans),
         }
 
     @classmethod
@@ -307,6 +310,14 @@ class BookGlossaryDocument:
                 *warnings,
                 *dict.fromkeys(str(item) for item in cast(list[object], raw_warnings) if str(item)),
             )
+        raw_scans = data.get("automatic_glossary_scans", {})
+        if not isinstance(raw_scans, Mapping):
+            raise ValueError("automatic_glossary_scans 必须是对象")
+        scans: list[tuple[str, str]] = []
+        for language, fingerprint in cast(Mapping[object, object], raw_scans).items():
+            if not isinstance(language, str) or not isinstance(fingerprint, str):
+                raise ValueError("自动术语识别记录无效")
+            scans.append((language, fingerprint))
         document = cls(
             book_id=book_id,
             revision=int(revision),
@@ -314,6 +325,7 @@ class BookGlossaryDocument:
             schema_version=BOOK_GLOSSARY_SCHEMA_VERSION,
             consistency=consistency,
             migration_warnings=warnings,
+            automatic_glossary_scans=tuple(scans),
         )
         document.validate_unique_bindings()
         return document
