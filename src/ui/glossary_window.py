@@ -44,8 +44,8 @@ from ..domain.term_candidate import (
 )
 from ..infrastructure.book_runtime_store import BookRuntimeStore
 from ..utils.file_handler import write_json_atomic
+from .glossary_status import GlossaryStatusCard
 from .theme import COLORS
-from .wrapping_row import WrappingRow
 
 _MODE_LABELS = {"自动": "auto", "连续文字": "continuous", "独立词": "word", "词形复核": "inflected"}
 _MODE_NAMES = {value: key for key, value in _MODE_LABELS.items()}
@@ -116,13 +116,8 @@ class GlossaryWindow:
         # 创建术语库窗口
         self.window = tk.Toplevel(parent)
         self.window.title("自动术语表" if settings_builder is not None else "术语库管理")
-        self.window.geometry("900x650")
-        self.window.minsize(850, 600)
         self.window.transient(parent)
         self.window.grab_set()
-
-        # 居中显示
-        self.center_window()
 
         # P1-7：使用 deepcopy 创建工作副本，避免用户编辑直接修改
         # ConfigManager 的内部状态。所有修改操作在工作副本上进行，保存时原子提交。
@@ -150,6 +145,7 @@ class GlossaryWindow:
             messagebox.showwarning("术语库迁移提示", load_warning)
 
         self.setup_ui()
+        self.center_window()
         self.load_terms()
         if self.book_store is not None:
             self.load_candidates()
@@ -172,11 +168,24 @@ class GlossaryWindow:
             pass
 
     def center_window(self):
-        """窗口居中显示"""
+        """Open with room for the table, while fitting smaller laptop displays."""
         self.window.update_idletasks()
-        x = max(0, (self.window.winfo_screenwidth() - 900) // 2)
-        y = max(0, (self.window.winfo_screenheight() - 650) // 2)
-        self.window.geometry(f"900x650+{x}+{y}")
+        screen_width = self.window.winfo_screenwidth()
+        screen_height = self.window.winfo_screenheight()
+        width = min(1120, screen_width - 64)
+        height = min(860, screen_height - 96)
+        row_height = int(ttk.Style(self.window).lookup("Treeview", "rowheight") or 28)
+        reserved_height = (
+            self.content_panes.winfo_rooty()
+            - self.window.winfo_rooty()
+            + self.footer_buttons.winfo_reqheight()
+            + 32
+        )
+        minimum_height = max(600, reserved_height + 3 * row_height + 80 + 88)
+        self.window.minsize(min(850, width), min(minimum_height, height))
+        x = max(0, (screen_width - width) // 2)
+        y = max(0, (screen_height - height) // 2 - 16)
+        self.window.geometry(f"{width}x{height}+{x}+{y}")
 
     def setup_ui(self):
         """设置界面"""
@@ -185,17 +194,20 @@ class GlossaryWindow:
         container.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
         automatic = getattr(self, "_settings_builder", None) is not None
         if automatic:
-            ttk.Label(container, text="自动术语表", font="AppFontLarge").pack(
-                anchor=tk.W, pady=(0, 4)
-            )
-            ttk.Label(
-                container,
-                text="AI按本书主要语言识别原文，译名使用设置中的目标语言。识别会调用 API。"
+            header = ttk.Frame(container)
+            header.pack(fill=tk.X, pady=(0, 8))
+            ttk.Label(header, text="自动术语表", font="AppFontLarge").pack(side=tk.LEFT)
+            hint = ttk.Label(
+                header,
+                text="AI识别原文并生成目标语言译名 · 识别会调用 API"
                 if self.book_store is not None
-                else "尚未导入书籍：可先查看全局术语，并在「一致性设置」中预选自动同步。",
+                else "导入前可查看全局术语，并预选自动同步。",
                 foreground=COLORS["muted"],
-                wraplength=800,
-            ).pack(anchor=tk.W, pady=(0, 12))
+                font="AppFontSmall",
+                wraplength=600,
+            )
+            hint.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(16, 0))
+            hint.bind("<Configure>", lambda event: hint.configure(wraplength=max(100, event.width)))
 
         # 实体术语方案 §11：术语与候选分页；候选页仅本书作用域可用。
         self.notebook = ttk.Notebook(container)
@@ -230,9 +242,14 @@ class GlossaryWindow:
         self.scope_hint_label = ttk.Label(
             scope_frame,
             text="本书规则的修改对后续派发的批次生效；运行中的批次保持已取版本。",
-            foreground="#666666",
+            foreground=COLORS["muted"],
+            wraplength=600,
         )
-        self.scope_hint_label.pack(side=tk.LEFT, padx=(0, 10))
+        self.scope_hint_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.scope_hint_label.bind(
+            "<Configure>",
+            lambda event: self.scope_hint_label.configure(wraplength=max(100, event.width)),
+        )
 
         # 工具栏
         self.create_toolbar(main_frame)
@@ -245,12 +262,85 @@ class GlossaryWindow:
         if automatic and self.book_store is not None:
             self._create_automatic_controls(main_frame)
 
-        # 先为编辑和保存操作保留空间，列表使用剩余高度并独立滚动。
+        # Keep save actions visible; the editor can scroll instead of squeezing
+        # a populated table down to its headings on short/high-DPI displays.
         footer = ttk.Frame(main_frame)
-        footer.pack(side=tk.BOTTOM, fill=tk.X)
-        self.create_edit_area(footer)
+        footer.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
         self.create_buttons(footer)
-        self.create_term_list(main_frame)
+        self.content_panes = tk.PanedWindow(
+            main_frame,
+            orient=tk.VERTICAL,
+            sashwidth=8,
+            sashrelief=tk.RAISED,
+            background=COLORS["surface_muted"],
+            borderwidth=0,
+            opaqueresize=True,
+        )
+        self.content_panes.pack(fill=tk.BOTH, expand=True)
+        list_host = ttk.Frame(self.content_panes)
+        editor_host = ttk.Frame(self.content_panes)
+        row_height = int(ttk.Style(self.window).lookup("Treeview", "rowheight") or 28)
+        self.content_panes.add(list_host, minsize=3 * row_height + 80, stretch="always")
+        self.content_panes.add(editor_host, minsize=80, stretch="never")
+        self.content_panes.bind(
+            "<Configure>",
+            lambda event: self.content_panes.paneconfigure(
+                list_host, minsize=min(3 * row_height + 80, max(80, event.height - 88))
+            ),
+        )
+        self.create_term_list(list_host)
+        self._create_scrollable_editor(editor_host)
+
+    def _create_scrollable_editor(self, parent):
+        self.editor_canvas = canvas = tk.Canvas(
+            parent,
+            background=COLORS["surface"],
+            borderwidth=0,
+            highlightthickness=0,
+            yscrollincrement=1,
+        )
+        scrollbar = ttk.Scrollbar(parent, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        content = ttk.Frame(canvas)
+        item = canvas.create_window((0, 0), window=content, anchor=tk.NW)
+        self.create_edit_area(content)
+
+        def update_region(_event=None):
+            canvas.configure(scrollregion=canvas.bbox("all"), height=content.winfo_reqheight())
+
+        content.bind("<Configure>", update_region)
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(item, width=event.width))
+
+        def scroll(event):
+            if content.winfo_height() > canvas.winfo_height():
+                canvas.yview_scroll(-int(event.delta / 120) * 36, "units")
+                return "break"
+
+        def reveal(event):
+            widget = event.widget
+            top = widget.winfo_rooty() - content.winfo_rooty()
+            bottom = top + widget.winfo_height()
+            visible_top = canvas.canvasy(0)
+            visible_bottom = visible_top + canvas.winfo_height()
+            if top < visible_top:
+                canvas.yview_moveto(top / max(1, content.winfo_height()))
+            elif bottom > visible_bottom:
+                canvas.yview_moveto(
+                    (bottom - canvas.winfo_height()) / max(1, content.winfo_height())
+                )
+
+        def bind_children(widget):
+            widget.bind("<MouseWheel>", scroll, add="+")
+            widget.bind("<FocusIn>", reveal, add="+")
+            for child in widget.winfo_children():
+                bind_children(child)
+
+        bind_children(content)
+        canvas.bind("<MouseWheel>", scroll)
+        canvas.bind("<Prior>", lambda _event: canvas.yview_scroll(-1, "pages"))
+        canvas.bind("<Next>", lambda _event: canvas.yview_scroll(1, "pages"))
 
     def create_toolbar(self, parent):
         """创建工具栏"""
@@ -287,7 +377,9 @@ class GlossaryWindow:
     def create_term_list(self, parent):
         """创建术语列表"""
         list_frame = ttk.LabelFrame(parent, text="术语列表", padding=5)
-        list_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+        list_frame.pack(fill=tk.BOTH, expand=True)
+        list_frame.rowconfigure(0, weight=1)
+        list_frame.columnconfigure(0, weight=1)
 
         # 创建Treeview
         columns = ("source", "target", "category", "target_language", "target_match_mode", "status")
@@ -313,8 +405,13 @@ class GlossaryWindow:
         tree_scroll = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.term_tree.yview)
         self.term_tree.configure(yscrollcommand=tree_scroll.set)
 
-        self.term_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        tree_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        horizontal_scroll = ttk.Scrollbar(
+            list_frame, orient=tk.HORIZONTAL, command=self.term_tree.xview
+        )
+        self.term_tree.configure(xscrollcommand=horizontal_scroll.set)
+        self.term_tree.grid(row=0, column=0, sticky=tk.NSEW)
+        tree_scroll.grid(row=0, column=1, sticky=tk.NS)
+        horizontal_scroll.grid(row=1, column=0, sticky=tk.EW)
 
         # 绑定选择事件
         self.term_tree.bind("<<TreeviewSelect>>", self.on_term_select)
@@ -426,27 +523,38 @@ class GlossaryWindow:
             self.book_status_label.pack(side=tk.LEFT, padx=(8, 0))
 
     def _create_automatic_controls(self, parent) -> None:
-        row = WrappingRow(parent)
-        row.pack(fill=tk.X, pady=(0, 6))
-        self.automatic_generate_button = row.add(
-            ttk.Button(
-                row,
-                text="AI识别并填充",
-                command=self.start_automatic_terms,
-            )
+        self.automatic_status_card = GlossaryStatusCard(parent)
+        self.automatic_status_card.pack(fill=tk.X, pady=(0, 8))
+        row = self.automatic_status_card.actions
+        self.automatic_generate_button = ttk.Button(
+            row,
+            text="AI识别并填充",
+            command=self.start_automatic_terms,
         )
-        self.automatic_stop_button = row.add(
-            ttk.Button(
-                row,
-                text="停止识别",
-                command=self.stop_automatic_terms,
-                state=tk.DISABLED,
-            )
+        self.automatic_generate_button.pack(side=tk.LEFT, padx=(0, 8))
+        self.automatic_stop_button = ttk.Button(
+            row,
+            text="停止识别",
+            command=self.stop_automatic_terms,
+            state=tk.DISABLED,
         )
+        self.automatic_stop_button.pack(side=tk.LEFT)
         self.automatic_status = tk.StringVar(
             value=f"原文：AI识别本书主要语言 → 译文：{self._current_target_language()}（按设置）"
         )
-        row.add(ttk.Label(row, textvariable=self.automatic_status, wraplength=460))
+        self.automatic_status.trace_add(
+            "write",
+            lambda *_args: self.automatic_status_card.message_label.configure(
+                text=self.automatic_status.get()
+            ),
+        )
+        self.automatic_status_card.set_state(self.automatic_status.get(), "idle")
+
+    def _set_automatic_status(self, message: str, phase: str) -> None:
+        self.automatic_status.set(message)
+        card = getattr(self, "automatic_status_card", None)
+        if card is not None:
+            card.set_state(message, phase)
 
     def maybe_generate_automatic_terms(self) -> None:
         """An enabled, empty book table fills on opening; existing tables stay intact."""
@@ -474,10 +582,12 @@ class GlossaryWindow:
         if self._automatic_thread is not None or self.book_store is None:
             return
         if not self.feature_availability.allows_manual_learning:
-            self.automatic_status.set("当前发行版本未开放 AI 自动术语填充。")
+            self._set_automatic_status("当前发行版本未开放 AI 自动术语填充。", "error")
             return
         if not self._in_book_scope:
-            self.automatic_status.set("请切换到「本书」作用域，自动识别结果按书籍保存。")
+            self._set_automatic_status(
+                "请切换到「本书」作用域，自动识别结果按书籍保存。", "waiting"
+            )
             return
         try:
             context = self._read_scan_context()
@@ -504,13 +614,13 @@ class GlossaryWindow:
                 if rule["target_language"] == language
             )
         except Exception as exc:  # noqa: BLE001 - visible, retryable failure
-            self.automatic_status.set(str(exc))
+            self._set_automatic_status(str(exc), "error")
             return
         self._automatic_cancel.clear()
         self.automatic_generate_button.configure(state=tk.DISABLED)
         self.scope_combo.configure(state=tk.DISABLED)
         self.automatic_stop_button.configure(state=tk.NORMAL)
-        self.automatic_status.set("正在识别本书主要语言；AI 请求会使用已配置的 API。")
+        self._set_automatic_status("正在识别本书主要语言；AI 请求会使用已配置的 API。", "running")
 
         events = self._automatic_events
         cancel = self._automatic_cancel
@@ -551,21 +661,23 @@ class GlossaryWindow:
             except Empty:
                 break
             if kind == "progress":
-                self.automatic_status.set(payload)
+                self._set_automatic_status(payload, "running")
                 continue
             self._automatic_thread = None
             self.automatic_generate_button.configure(state=tk.NORMAL)
             self.scope_combo.configure(state="readonly")
             self.automatic_stop_button.configure(state=tk.DISABLED)
             if kind == "error":
-                self.automatic_status.set(payload)
+                self._set_automatic_status(
+                    payload, "stopped" if self._automatic_cancel.is_set() else "error"
+                )
             else:
                 fingerprint, result = payload
                 try:
                     self._finish_automatic_terms(fingerprint, result)
                 except Exception as exc:  # noqa: BLE001
                     logger.exception("自动术语表保存失败")
-                    self.automatic_status.set(f"保存失败：{str(exc)[:180]}")
+                    self._set_automatic_status(f"保存失败：{str(exc)[:180]}", "error")
         if self._automatic_thread is not None:
             self._automatic_poll_id = self.window.after(50, self._poll_automatic_terms)
 
@@ -573,21 +685,22 @@ class GlossaryWindow:
         from ..application.automatic_glossary import merge_generated_glossary
 
         if self._automatic_cancel.is_set():
-            self.automatic_status.set("已停止识别，术语表保持不变。")
+            self._set_automatic_status("已停止识别，术语表保持不变。", "stopped")
             return
         if self._current_target_language() != result.target_language:
-            self.automatic_status.set("目标语言已变更，本次结果未写入；请重新识别。")
+            self._set_automatic_status("目标语言已变更，本次结果未写入；请重新识别。", "waiting")
             return
         if self._read_scan_context().fingerprint != fingerprint:
-            self.automatic_status.set("书籍原文已变更，本次结果未写入；请重新识别。")
+            self._set_automatic_status("书籍原文已变更，本次结果未写入；请重新识别。", "waiting")
             return
         if not self._apply_book_change(lambda doc: merge_generated_glossary(doc, result)):
-            self.automatic_status.set("AI 识别完成，但保存失败；请检查提示后重试。")
+            self._set_automatic_status("AI 识别完成，但保存失败；请检查提示后重试。", "error")
             return
         self.target_language_var.set(result.target_language)
         self.load_terms()
-        self.automatic_status.set(
-            f"原文 {result.source_language} → 译文 {result.target_language} · 已自动填充 {len(result.terms)} 条并保存"
+        self._set_automatic_status(
+            f"原文 {result.source_language} → 译文 {result.target_language} · 已自动填充 {len(result.terms)} 条并保存",
+            "ready",
         )
 
     def _book_status_text(self) -> str:
@@ -1896,9 +2009,7 @@ class GlossaryWindow:
             if hasattr(self, "language_notice_label"):
                 self.language_notice_label.config(text=scope_note)
             if hasattr(self, "scope_hint_label"):
-                self.scope_hint_label.config(
-                    text="本书规则的修改对后续派发的批次生效；运行中的批次保持已取版本。"
-                )
+                self.scope_hint_label.config(text="修改对后续批次生效；运行中批次保留原规则。")
         else:
             terms = self.glossary_data.get("terms", [])
             if hasattr(self, "language_notice_label"):
@@ -1913,6 +2024,21 @@ class GlossaryWindow:
                 )
             if hasattr(self, "scope_hint_label"):
                 self.scope_hint_label.config(text="全局词表对所有翻译任务生效。")
+        if getattr(self, "_settings_builder", None) is not None and hasattr(self, "content_panes"):
+            # The scope selector already identifies a healthy book table. Keep
+            # warnings visible, without spending another row on duplicate scope text.
+            if (
+                self._in_book_scope
+                and self.book_store is not None
+                and not self.book_store.corrupt_error
+            ):
+                self.language_notice_label.pack_forget()
+            elif not self.language_notice_label.winfo_manager():
+                self.language_notice_label.pack(
+                    fill=tk.X,
+                    pady=(0, 6),
+                    before=getattr(self, "automatic_status_card", self.content_panes),
+                )
         if getattr(self, "_settings_builder", None) is not None:
             terms = [term for term in terms if term["target_language"] == self._default_language]
         self._term_index = [

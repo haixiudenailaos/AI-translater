@@ -46,6 +46,7 @@ from ..domain.project import TranslationProject
 from ..domain.translation import TranslationOptions
 from ..utils.logger import get_logger
 from .file_importer import FileImporter
+from .glossary_status import GlossaryStatusCard
 from .image_translation_handler import ImageTranslationHandler
 from .lazy_service import LazyService
 from .onboarding import OnboardingController, OnboardingPanel
@@ -547,6 +548,9 @@ class MainWindow:
             takefocus=True,
         )
         self.auto_glossary_btn.pack(side=tk.LEFT, padx=(12, 0))
+        self.automatic_glossary_card = GlossaryStatusCard(parent)
+        self.automatic_glossary_card.grid(row=2, column=0, columnspan=3, sticky=tk.EW, pady=(8, 0))
+        self.automatic_glossary_card.grid_remove()
 
     def create_menu(self):
         menu_bar = tk.Menu(self.root)

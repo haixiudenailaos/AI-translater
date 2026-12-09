@@ -15,6 +15,7 @@ nested_dirs_epub），不依赖 Tkinter。
 
 import json
 from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 
@@ -45,6 +46,17 @@ def _load_content_mapping(mapping_dir: Path) -> dict:
 def _publish_content_mapping(mapping_dir: Path, payload: dict) -> None:
     """Publish test changes through the same generation contract as production."""
     publish_mapping_file_update(mapping_dir, "content_mapping.json", payload)
+
+
+def _repack_epub(source: Path, destination: Path, transform=None) -> None:
+    with ZipFile(source) as original, ZipFile(destination, "w") as rewritten:
+        for member in reversed(original.infolist()):
+            content = original.read(member)
+            if transform is not None:
+                content = transform(member.filename, content)
+            member.date_time = (2026, 12, 9, 12, 0, 0)
+            member.compress_type = ZIP_DEFLATED
+            rewritten.writestr(member, content)
 
 
 # ── R2-BUG-001：字符串 spine ID 解析 ─────────────────
@@ -264,10 +276,14 @@ class TestExportFingerprint:
         result = proc.import_epub(str(simple_epub), extract_images=False)
 
         # 修改源 EPUB 文件内容
-        original_data = simple_epub.read_bytes()
-        modified_data = original_data + b"\x00" * 100  # 追加字节改变内容
         modified_path = tmp_path / "modified_source.epub"
-        modified_path.write_bytes(modified_data)
+        _repack_epub(
+            simple_epub,
+            modified_path,
+            lambda name, content: content.replace(
+                "これはテストです。".encode(), "原文已修改。".encode()
+            ),
+        )
 
         # 更新 mapping 中的 original_file 指向修改后的文件
         data = _load_content_mapping(result["mapping_dir"])
@@ -297,6 +313,76 @@ class TestExportFingerprint:
         stored_hash = data["project_info"].get("source_content_hash")
         assert stored_hash
         assert len(stored_hash) == 64  # SHA256 hex 长度
+        assert len(data["project_info"]["source_archive_content_hash"]) == 64
+
+    @pytest.mark.parametrize("legacy", [False, True])
+    @pytest.mark.parametrize("source_fixture", ["simple_epub", "image_epub"])
+    def test_repacked_source_exports_saved_translation(
+        self, tmp_app_paths, tmp_path, legacy, source_fixture, request
+    ):
+        simple_epub = request.getfixturevalue(source_fixture)
+        proc = _make_processor(tmp_app_paths)
+        result = proc.import_epub(str(simple_epub), extract_images=True)
+        data = _load_content_mapping(result["mapping_dir"])
+        for record in data["content_mappings"].values():
+            record["translated_text"] = f"已保存译文{record['line_number']}"
+        if legacy:
+            data["project_info"].pop("source_archive_content_hash")
+        repacked = tmp_path / "repacked.epub"
+        _repack_epub(simple_epub, repacked)
+        data["project_info"]["original_file"] = str(repacked)
+        _publish_content_mapping(result["mapping_dir"], data)
+
+        output = tmp_path / "translated.epub"
+        proc.export_epub(result["mapping_dir"], str(output))
+        with ZipFile(output) as archive:
+            exported = b"".join(archive.read(name) for name in archive.namelist())
+        for record in data["content_mappings"].values():
+            assert record["translated_text"].encode() in exported
+        assert _load_content_mapping(result["mapping_dir"])["project_info"] == data["project_info"]
+
+    @pytest.mark.parametrize("change", ["text", "missing_chapter", "spine", "image", "style"])
+    @pytest.mark.parametrize("legacy", [False, True])
+    def test_content_changes_still_rejected(
+        self, tmp_app_paths, image_epub, tmp_path, change, legacy
+    ):
+        if change == "style":
+            from ebooklib import epub
+
+            book = epub.read_epub(str(image_epub))
+            book.add_item(
+                epub.EpubItem(
+                    uid="style", file_name="style.css", media_type="text/css", content=b"p {}"
+                )
+            )
+            epub.write_epub(str(image_epub), book)
+        proc = _make_processor(tmp_app_paths)
+        result = proc.import_epub(str(image_epub), extract_images=True)
+        data = _load_content_mapping(result["mapping_dir"])
+        if legacy:
+            data["project_info"].pop("source_archive_content_hash")
+        modified = tmp_path / "changed.epub"
+
+        def transform(name, content):
+            if name.endswith(".xhtml") and change == "text":
+                return content.replace("画像テスト。".encode(), "原文已修改。".encode())
+            if name.endswith(".xhtml") and change == "missing_chapter":
+                return content.replace(b"<p>", b"<div>").replace(b"</p>", b"</div>")
+            if name.endswith(".opf") and change == "spine":
+                return content.replace(b"<itemref ", b'<itemref linear="no" ')
+            if name.endswith(".png") and change == "image":
+                return content + b"changed"
+            if name.endswith(".css") and change == "style":
+                return content + b"\np { color: red; }"
+            return content
+
+        _repack_epub(image_epub, modified, transform)
+        data["project_info"]["original_file"] = str(modified)
+        _publish_content_mapping(result["mapping_dir"], data)
+        output = tmp_path / "rejected.epub"
+        with pytest.raises(EpubFingerprintMismatchError):
+            proc.export_epub(result["mapping_dir"], str(output))
+        assert not output.exists()
 
 
 # ── R2-BUG-007：保留 EPUB 内联格式 ───────────────────

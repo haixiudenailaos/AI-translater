@@ -50,6 +50,9 @@ from ..infrastructure.document_order import (
     normalize_chapter_id as _normalize_chapter_id_impl,
 )
 from ..infrastructure.exporter import (
+    compute_archive_content_hash,
+)
+from ..infrastructure.exporter import (
     compute_file_hash as _compute_file_hash_impl,
 )
 from ..infrastructure.exporter import (
@@ -855,6 +858,7 @@ class EPUBProcessor:
             "source_content_hash": self._compute_file_hash(epub_path_obj)
             if epub_path_obj.exists()
             else "",
+            "source_archive_content_hash": compute_archive_content_hash(epub_path_obj),
             "created_at": datetime.datetime.now().isoformat(),
             "updated_at": datetime.datetime.now().isoformat(),
         }

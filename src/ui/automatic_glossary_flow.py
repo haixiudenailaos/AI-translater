@@ -47,6 +47,13 @@ class AutomaticGlossaryFlow:
         self.refresh_details()
 
     def refresh_details(self, *, reload=False):
+        card = getattr(self.owner, "automatic_glossary_card", None)
+        if card is not None:
+            card.set_state(self.message, self.phase)
+            if self.phase == "idle":
+                card.grid_remove()
+            else:
+                card.grid()
         glossary = getattr(self.owner, "_auto_glossary", None)
         if (
             glossary is None
@@ -55,6 +62,9 @@ class AutomaticGlossaryFlow:
         ):
             return
         glossary.automatic_status.set(self.message)
+        card = getattr(glossary, "automatic_status_card", None)
+        if card is not None:
+            card.set_state(self.message, self.phase)
         glossary.automatic_generate_button.configure(state="disabled" if self.job else "normal")
         glossary.automatic_stop_button.configure(state="normal" if self.job else "disabled")
         glossary.scope_combo.configure(state="disabled" if self.job else "readonly")

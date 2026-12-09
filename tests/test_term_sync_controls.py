@@ -244,18 +244,25 @@ def test_details_contains_editable_glossary_and_settings_and_reopens_cleanly(ter
 
 
 @pytest.mark.parametrize(
-    "width,height,font_size", [(850, 600, 10), (900, 650, 10), (1000, 800, 14)]
+    "width,height,font_size", [(850, 600, 10), (900, 650, 10), (1000, 800, 14), (850, 600, 14)]
 )
-def test_glossary_editor_and_save_controls_remain_visible(term_window, width, height, font_size):
+@pytest.mark.parametrize("with_book", [False, True])
+def test_glossary_editor_and_save_controls_remain_visible(
+    term_window, width, height, font_size, with_book
+):
     window = term_window
     apply_theme(ttk.Style(window.root), font_size=font_size)
+    if with_book:
+        _import_book(window)
     window.open_auto_glossary()
     glossary = window._auto_glossary
     dialog = glossary.window
+    window.root.update()
+    assert dialog.winfo_width() <= dialog.winfo_screenwidth() - 64
+    assert dialog.winfo_height() <= dialog.winfo_screenheight() - 96
     dialog.geometry(f"{width}x{height}")
     window.root.update()
-    controls = [glossary.term_tree, glossary.edit_frame, glossary.footer_buttons]
-    controls.extend(glossary.edit_frame.winfo_children())
+    controls = [glossary.term_tree, glossary.editor_canvas, glossary.footer_buttons]
     controls.extend(glossary.footer_buttons.winfo_children())
     for control in controls:
         assert control.winfo_ismapped(), control
@@ -263,11 +270,29 @@ def test_glossary_editor_and_save_controls_remain_visible(term_window, width, he
         y = control.winfo_rooty() - dialog.winfo_rooty()
         assert 0 <= x < x + control.winfo_width() <= dialog.winfo_width(), control
         assert 0 <= y < y + control.winfo_height() <= dialog.winfo_height(), control
-    assert glossary.term_tree.winfo_height() >= 60
+    row_height = int(ttk.Style(window.root).lookup("Treeview", "rowheight"))
+    # A high-DPI laptop can have less than 700 logical pixels of usable height.
+    # Keep at least two complete large-font rows there, and three otherwise.
+    rows = 2 if font_size >= 14 and dialog.winfo_height() < 700 else 3
+    assert glossary.term_tree.winfo_height() >= rows * row_height + 24
     assert (
         glossary.term_tree.winfo_rooty() + glossary.term_tree.winfo_height()
-        <= glossary.edit_frame.winfo_rooty()
+        <= glossary.editor_canvas.winfo_rooty()
     )
+    # On a short display the editor scrolls; Tab/focus must reveal every field
+    # and action without shrinking the list or moving the save controls.
+    for control in glossary.edit_frame.winfo_children():
+        fields = control.winfo_children() if isinstance(control, ttk.Frame) else [control]
+        for field in fields:
+            if not isinstance(field, ttk.Entry | ttk.Combobox | ttk.Button):
+                continue
+            if str(field.cget("state")) == "disabled":
+                continue
+            field.focus_force()
+            window.root.update()
+            top = field.winfo_rooty() - glossary.editor_canvas.winfo_rooty()
+            assert top >= 0
+            assert top + field.winfo_height() <= glossary.editor_canvas.winfo_height()
 
 
 def _import_book(window):
@@ -428,6 +453,9 @@ def test_outer_checkbox_runs_whole_glossary_flow_without_opening_details(term_wi
     assert len(calls) == 2
     repairs.assert_called_once()
     assert window._auto_glossary is None
+    assert window.automatic_glossary_card.winfo_ismapped()
+    assert window.automatic_glossary_card.title_label.cget("text") == "术语表已就绪"
+    assert str(window.automatic_glossary_card.progress.cget("mode")) == "determinate"
 
 
 def test_closing_details_does_not_cancel_automatic_work(term_window, monkeypatch):
@@ -439,10 +467,18 @@ def test_closing_details_does_not_cancel_automatic_work(term_window, monkeypatch
         _pump_until(window, lambda: bool(calls))
         window.open_auto_glossary()
         window.root.update()
+        for card in (
+            window.automatic_glossary_card,
+            window._auto_glossary.automatic_status_card,
+        ):
+            assert card.winfo_ismapped()
+            assert card.title_label.cget("text") == "正在预处理术语表"
+            assert str(card.progress.cget("mode")) == "indeterminate"
         window._auto_glossary._on_close()
         assert not window._automatic_term_flow().job.cancel.is_set()
         gate.set()
         _pump_until(window, lambda: window._automatic_term_flow().phase == "ready")
+        assert str(window.automatic_glossary_card.progress.cget("mode")) == "determinate"
         assert window._book_context.glossary_store().load().entities
         repairs.assert_called_once()
     finally:
@@ -543,6 +579,8 @@ def test_failed_ai_scan_preserves_rules_and_can_retry_by_checkbox(term_window, m
     _import_book(window)
     flow = window._automatic_term_flow()
     _pump_until(window, lambda: flow.phase == "error")
+    assert window.automatic_glossary_card.title_label.cget("text") == "术语表处理失败"
+    assert str(window.automatic_glossary_card.progress.cget("mode")) == "determinate"
     book = window._book_context.glossary_store().load()
     assert not book.automatic_glossary_scans
     assert not book.entities

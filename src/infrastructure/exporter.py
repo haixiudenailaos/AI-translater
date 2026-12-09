@@ -43,7 +43,12 @@ from ..domain.errors import BilingualEpubExportError, EpubFingerprintMismatchErr
 from ..utils.logger import get_logger
 from .bilingual_renderer import BILINGUAL_CSS, build_pair_id, render_bilingual_document
 from .bilingual_validation import validate_bilingual_epub
-from .document_order import get_item_name, iter_spine_documents, normalize_chapter_id
+from .document_order import (
+    get_item_media_type,
+    get_item_name,
+    iter_spine_documents,
+    normalize_chapter_id,
+)
 from .image_rewriter import (
     add_translated_images,
     get_document_content,
@@ -86,6 +91,28 @@ def compute_file_hash(path: Path) -> str:
         for chunk in iter(lambda: f.read(8192), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def compute_archive_content_hash(path: Path) -> str:
+    """Hash EPUB member names and bytes, ignoring ZIP timestamps and compression."""
+    digest = hashlib.sha256()
+    with ZipFile(path) as archive:
+        members = sorted(
+            (member for member in archive.infolist() if not member.is_dir()),
+            key=lambda member: member.filename,
+        )
+        names = [member.filename for member in members]
+        if len(set(names)) != len(names):
+            raise ValueError("EPUB 包含重复的 ZIP 条目，无法校验内容")
+        for member in members:
+            name = member.filename.encode("utf-8")
+            digest.update(len(name).to_bytes(8, "big"))
+            digest.update(name)
+            digest.update(member.file_size.to_bytes(8, "big"))
+            with archive.open(member) as stream:
+                for chunk in iter(lambda: stream.read(65536), b""):
+                    digest.update(chunk)
+    return digest.hexdigest()
 
 
 def export_epub(
@@ -165,11 +192,13 @@ def export_epub(
     if not original_file or not Path(original_file).exists():
         raise Exception("original_file不存在，无法基于原结构导出EPUB")
 
-    # R2-BUG-006：导出前验证源 EPUB 内容哈希
-    _verify_source_fingerprint(project_info, Path(original_file))
-
     # 加载原书以保留结构
     book = read_epub(str(original_file))
+    _verify_source_fingerprint(
+        project_info,
+        Path(original_file),
+        verify_legacy_content=lambda: _legacy_source_matches_mapping(book, mapping_dir_p, items),
+    )
     _configure_single_page_pagination(book, project_info, Path(original_file))
 
     stylesheet_name = ""
@@ -497,15 +526,28 @@ def _add_itemref_pagination_properties(match) -> str:
     return f"<itemref{attrs}{slash}>"
 
 
-def _verify_source_fingerprint(project_info: dict, source_path: Path) -> None:
+def _verify_source_fingerprint(
+    project_info: dict,
+    source_path: Path,
+    *,
+    verify_legacy_content: Callable[[], bool] | None = None,
+) -> None:
     """验证源 EPUB 文件指纹（R2-BUG-006）。
 
-    优先使用内容哈希校验，旧数据无哈希时回退到 size+mtime。
+    文件字节变化时复核包内内容；旧项目使用保存的原文、结构及资源复核。
     """
     stored_hash = project_info.get("source_content_hash")
     if stored_hash:
         current_hash = compute_file_hash(source_path)
         if current_hash != stored_hash:
+            archive_hash = project_info.get("source_archive_content_hash")
+            if archive_hash:
+                if compute_archive_content_hash(source_path) == archive_hash:
+                    logger.info("源 EPUB 打包信息变化，包内内容未变化，继续导出")
+                    return
+            elif verify_legacy_content is not None and verify_legacy_content():
+                logger.info("旧项目源 EPUB 字节变化，原文、结构及已保存资源复核通过，继续导出")
+                return
             raise EpubFingerprintMismatchError(
                 expected=stored_hash,
                 actual=current_hash,
@@ -523,6 +565,85 @@ def _verify_source_fingerprint(project_info: dict, source_path: Path) -> None:
             )
         elif stored_mtime and stored_mtime != src_stat.st_mtime:
             logger.info("源 EPUB 修改时间已变化但大小一致，继续导出")
+
+
+def _legacy_source_matches_mapping(book, mapping_dir: Path, items: dict) -> bool:
+    """Recover old projects only when every mapped paragraph and saved resource agrees.
+
+    Legacy mappings have no archive hash, so their recorded source text, chapter
+    order, manifest, metadata, styles and original image checksums are the available
+    evidence. Never rewrite the stored fingerprint just to make an export pass.
+    """
+    if not items:
+        return False
+    try:
+        records = sorted(items.values(), key=lambda record: record["line_number"])
+        by_chapter = _index_records_by_chapter(records)
+        beautiful_soup = getattr(importlib.import_module("bs4"), _BEAUTIFUL_SOUP_ATTRIBUTE)
+        matched = []
+        for document in iter_spine_documents(book):
+            chapter = normalize_chapter_id(get_item_name(document))
+            chapter_records = by_chapter.get(chapter, [])
+            soup = beautiful_soup(get_document_content(document).decode("utf-8"), "html.parser")
+            blocks = _collect_text_blocks(soup)
+            _validate_chapter_records(chapter, blocks, chapter_records)
+            if any(
+                node.get_text().strip() != record["original_text"].strip()
+                for node, record in zip(blocks, chapter_records, strict=True)
+            ):
+                return False
+            matched.extend(chapter_records)
+        if matched != records:
+            return False
+
+        format_info = json.loads(
+            resolve_mapping_file(mapping_dir, "format_info.json").read_text(encoding="utf-8")
+        )
+        all_items = list(book.get_items())
+        manifest = {
+            get_item_name(item): {
+                "media_type": get_item_media_type(item),
+                "properties": getattr(item, "properties", None),
+            }
+            for item in all_items
+            if get_item_name(item)
+        }
+        if not manifest or manifest != format_info.get("manifest_items"):
+            return False
+        spine_ids = [entry[0] if isinstance(entry, tuple) else entry for entry in book.spine]
+        spine_names = [get_item_name(book.get_item_with_id(item_id)) for item_id in spine_ids]
+        stored_spine = format_info.get("spine_order")
+        if not stored_spine or stored_spine not in (
+            [normalize_chapter_id(item_id) for item_id in spine_ids],
+            [normalize_chapter_id(name) for name in spine_names],
+        ):
+            return False
+        for tag, value in format_info.get("metadata", {}).items():
+            current = book.get_metadata("DC", tag)
+            if not current or current[0][0] != value:
+                return False
+        styles = {
+            get_item_name(item): item.get_content().decode("utf-8", errors="ignore")
+            for item in all_items
+            if get_item_media_type(item) == "text/css"
+        }
+        if styles != format_info.get("css_styles", {}):
+            return False
+        images = json.loads(
+            resolve_mapping_file(mapping_dir, "images.json").read_text(encoding="utf-8")
+        ).get("image_mappings", {})
+        for item in all_items:
+            if not get_item_media_type(item).startswith("image/"):
+                continue
+            saved = images.get(get_item_name(item), {})
+            if not saved.get("checksum") or (
+                hashlib.md5(item.get_content()).hexdigest() != saved["checksum"]
+            ):
+                return False
+        return True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, SegmentCountMismatchError):
+        logger.info("旧项目源 EPUB 内容复核未通过", exc_info=True)
+        return False
 
 
 def _replace_text_preserving_inline(soup, node, translation: str) -> None:
