@@ -154,6 +154,10 @@ def test_inherited_repair_still_uses_verified_term_history(book):
 
 def test_external_replacement_atomically_records_old_value_pending_and_baseline(book, tmp_path):
     context, runtime = book
+    # 用例验证未启用时的外部替换行为，显式关闭默认开启的本书模式。
+    store = context.glossary_store()
+    document = store.load()
+    store.save(replace(document, consistency=replace(document.consistency, enabled=False)))
     before = save_rule(context, runtime)
     external = external_file(tmp_path, (BookAliasRule("Alice", "New", "en"),))
     result = BookFormatMigration(context).import_external_changes(

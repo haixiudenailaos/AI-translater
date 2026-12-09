@@ -332,6 +332,12 @@ def test_explicit_book_term_inherits_effective_rule_and_queues_when_disabled(
     book, monkeypatch, inherited_language, scope
 ):
     context, saver = book
+    # 用例验证“未启用一致性时仍排队”，显式关闭默认开启的本书模式。
+    store = context.glossary_store()
+    book_document = store.load()
+    store.save(
+        replace(book_document, consistency=replace(book_document.consistency, enabled=False))
+    )
     window = MainWindow.__new__(MainWindow)
     window._term_action_allowed = lambda **kwargs: True
     window._release_book_write_if_idle = Mock()

@@ -455,6 +455,10 @@ def test_annotation_preview_reports_individual_languages(monkeypatch):
 def test_explicit_book_term_uses_selected_row_language(context, monkeypatch):
     from src.application.book_state_mutation import find_alias_rule
 
+    # 用例只验证选中行语言绑定；关闭默认开启的本书模式，避免触发自动同步。
+    store = context.glossary_store()
+    document = store.load()
+    store.save(replace(document, consistency=replace(document.consistency, enabled=False)))
     window = MainWindow.__new__(MainWindow)
     window.config_manager = SimpleNamespace(get_glossary=lambda: {"terms": []})
     window.feature_availability = FeatureAvailability(FeatureLevel.FULL)

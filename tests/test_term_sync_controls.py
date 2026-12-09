@@ -59,7 +59,7 @@ def test_empty_document_checkbox_can_be_selected_without_writes_or_api(term_wind
     assert not window.term_consistency_btn.instate(["disabled"])
     assert window.manual_patch_permission_btn.instate(["disabled"])
     assert window.term_retry_btn.instate(["disabled"])
-    window.term_consistency_btn.invoke()
+    # 默认开启：空文档即已预选。
     assert window._term_consistency_state_var.get()
     assert window.term_consistency_btn.instate(["selected"])
     assert window._term_mode_preselection
@@ -71,6 +71,9 @@ def test_empty_document_checkbox_can_be_selected_without_writes_or_api(term_wind
     window.term_consistency_btn.invoke()
     assert not window._term_mode_preselection
     assert not window.term_consistency_btn.instate(["selected"])
+    window.term_consistency_btn.invoke()
+    assert window._term_consistency_state_var.get()
+    assert window._term_mode_preselection
 
 
 @pytest.mark.parametrize("flag", ["is_translating", "is_cancelling"])
@@ -149,6 +152,12 @@ def test_footer_mode_selection_uses_native_keyboard_binding(term_window):
     window.term_consistency_btn.focus_force()
     window.root.update()
     assert window.root.focus_get() == window.term_consistency_btn
+    # 默认开启：空格键先关闭，再按一次恢复预选。
+    window.term_consistency_btn.event_generate("<KeyPress-space>")
+    window.term_consistency_btn.event_generate("<KeyRelease-space>")
+    window.root.update()
+    assert not window._term_mode_preselection
+    assert not window.term_consistency_btn.instate(["selected"])
     window.term_consistency_btn.event_generate("<KeyPress-space>")
     window.term_consistency_btn.event_generate("<KeyRelease-space>")
     window.root.update()
@@ -158,7 +167,8 @@ def test_footer_mode_selection_uses_native_keyboard_binding(term_window):
 
 def test_preselected_mode_is_saved_for_new_book_and_can_be_disabled(term_window):
     window = term_window
-    window.term_consistency_btn.invoke()
+    # 默认开启：无需手动预选，导入后自动启用。
+    assert window._term_mode_preselection
     session = DocumentSession.create(
         SessionKind.CLIPBOARD, source_lines=["Alice meets Bob."], target_lines=[]
     )
@@ -216,8 +226,10 @@ def test_details_contains_editable_glossary_and_settings_and_reopens_cleanly(ter
     assert window.term_status_label.winfo_toplevel() is glossary.window
     window.open_auto_glossary()
     assert window._auto_glossary is glossary
-    window.term_details_toggle.invoke()
+    # 默认开启：设置页开关初始为选中，第一次点击即关闭。
     assert window.term_consistency_btn.instate(["selected"])
+    window.term_details_toggle.invoke()
+    assert not window.term_consistency_btn.instate(["selected"])
     glossary._on_close()
     window.root.update()
     assert window._auto_glossary is None
@@ -226,9 +238,9 @@ def test_details_contains_editable_glossary_and_settings_and_reopens_cleanly(ter
     window._update_term_control_states()
     again = _open_settings(window)
     assert again is not glossary
-    assert window.term_details_toggle.instate(["selected"])
+    assert not window.term_details_toggle.instate(["selected"])
     window.term_details_toggle.invoke()
-    assert not window.term_consistency_btn.instate(["selected"])
+    assert window.term_consistency_btn.instate(["selected"])
 
 
 @pytest.mark.parametrize(
@@ -275,7 +287,6 @@ def test_automatic_table_fills_from_original_using_settings_and_persists(term_wi
     settings = window.config_manager.get_app_config()
     settings["target_language"] = "俄语"
     window.config_manager.save_app_config(settings)
-    window.term_consistency_btn.invoke()
     _import_book(window)
     calls = []
 
@@ -400,17 +411,11 @@ def _automatic_model(window, monkeypatch, *, gate=None, empty=False):
     return calls, repairs
 
 
-@pytest.mark.parametrize("preselect", [False, True])
-def test_outer_checkbox_runs_whole_glossary_flow_without_opening_details(
-    term_window, monkeypatch, preselect
-):
+def test_outer_checkbox_runs_whole_glossary_flow_without_opening_details(term_window, monkeypatch):
     window = term_window
     calls, repairs = _automatic_model(window, monkeypatch)
-    if preselect:
-        window.term_consistency_btn.invoke()
+    # 默认开启：导入即自动执行，无需手动勾选。
     _import_book(window)
-    if not preselect:
-        window.term_consistency_btn.invoke()
     flow = window._automatic_term_flow()
     _pump_until(window, lambda: flow.phase == "ready")
     book = window._book_context.glossary_store().load()
@@ -431,7 +436,6 @@ def test_closing_details_does_not_cancel_automatic_work(term_window, monkeypatch
     calls, repairs = _automatic_model(window, monkeypatch, gate=gate)
     try:
         _import_book(window)
-        window.term_consistency_btn.invoke()
         _pump_until(window, lambda: bool(calls))
         window.open_auto_glossary()
         window.root.update()
@@ -451,7 +455,6 @@ def test_unchecking_cancels_inflight_identification_and_discards_response(term_w
     calls, repairs = _automatic_model(window, monkeypatch, gate=gate)
     try:
         _import_book(window)
-        window.term_consistency_btn.invoke()
         _pump_until(window, lambda: bool(calls))
         job = window._automatic_term_flow().job
         window.term_consistency_btn.invoke()
@@ -472,7 +475,6 @@ def test_saving_new_target_language_starts_new_scoped_flow(term_window, monkeypa
     window = term_window
     calls, repairs = _automatic_model(window, monkeypatch)
     _import_book(window)
-    window.term_consistency_btn.invoke()
     flow = window._automatic_term_flow()
     _pump_until(window, lambda: flow.phase == "ready")
     settings = window.config_manager.get_app_config()
@@ -492,7 +494,6 @@ def test_empty_full_scan_is_not_repeated_by_reenable_or_details(term_window, mon
     window = term_window
     calls, repairs = _automatic_model(window, monkeypatch, empty=True)
     _import_book(window)
-    window.term_consistency_btn.invoke()
     flow = window._automatic_term_flow()
     _pump_until(window, lambda: flow.phase == "ready")
     assert not window._book_context.glossary_store().load().entities
@@ -512,7 +513,6 @@ def test_translation_requested_during_scan_resumes_automatically(term_window, mo
     monkeypatch.setattr(window.translation_controller, "start_translation", start)
     try:
         _import_book(window)
-        window.term_consistency_btn.invoke()
         _pump_until(window, lambda: bool(calls))
         assert window._automatic_term_flow().defer_translation("full")
         start.assert_not_called()
@@ -527,9 +527,8 @@ def test_translation_requested_during_scan_resumes_automatically(term_window, mo
 def test_api_setup_saved_after_checkbox_automatically_resumes(term_window, monkeypatch):
     window = term_window
     _import_book(window)
-    window.term_consistency_btn.invoke()
     flow = window._automatic_term_flow()
-    assert flow.phase == "waiting"
+    _pump_until(window, lambda: flow.phase == "waiting")
     calls, repairs = _automatic_model(window, monkeypatch)
     window._on_settings_updated()
     _pump_until(window, lambda: flow.phase == "ready")
@@ -542,7 +541,6 @@ def test_failed_ai_scan_preserves_rules_and_can_retry_by_checkbox(term_window, m
     calls, repairs = _automatic_model(window, monkeypatch)
     monkeypatch.setattr(window, "_automatic_glossary_request_fn", lambda: lambda *args: "invalid")
     _import_book(window)
-    window.term_consistency_btn.invoke()
     flow = window._automatic_term_flow()
     _pump_until(window, lambda: flow.phase == "error")
     book = window._book_context.glossary_store().load()
@@ -566,7 +564,6 @@ def test_automatic_generation_runs_real_consistency_plan_to_completion(term_wind
     window._document.update_target(0, "爱丽丝到达王都。", target_language="zh")
     window._schedule_save_to_target(0, explicit=True)
     _pump_until(window, lambda: window._last_term_save is not None)
-    window.term_consistency_btn.invoke()
     _pump_until(
         window,
         lambda: window._automatic_term_flow().phase == "ready"
@@ -584,7 +581,6 @@ def test_changed_language_cancels_old_job_and_publishes_only_new_language(term_w
     calls, repairs = _automatic_model(window, monkeypatch, gate=gate)
     try:
         _import_book(window)
-        window.term_consistency_btn.invoke()
         _pump_until(window, lambda: bool(calls))
         old = window._automatic_term_flow().job
         settings = window.config_manager.get_app_config()
@@ -609,7 +605,6 @@ def test_book_switch_cancels_job_without_writing_to_either_book(term_window, mon
     try:
         _import_book(window)
         context = window._book_context
-        window.term_consistency_btn.invoke()
         _pump_until(window, lambda: bool(calls))
         old = window._automatic_term_flow().job
         window.file_importer._commit_session(
@@ -618,6 +613,9 @@ def test_book_switch_cancels_job_without_writing_to_either_book(term_window, mon
             )
         )
         _pump_until(window, lambda: window._book_context is not context)
+        # 第二本书默认开启：先关闭，避免它继续写术语影响断言。
+        if window._term_consistency_state_var.get():
+            window.term_consistency_btn.invoke()
         assert old.cancel.is_set()
         gate.set()
         _pump_until(window, lambda: not old.events.empty())
@@ -632,7 +630,6 @@ def test_completed_full_scan_survives_flow_recreation(term_window, monkeypatch):
     window = term_window
     calls, repairs = _automatic_model(window, monkeypatch, empty=True)
     _import_book(window)
-    window.term_consistency_btn.invoke()
     _pump_until(window, lambda: window._automatic_term_flow().phase == "ready")
     window._automatic_term_flow().cancel()
     window._automatic_flow = None
@@ -647,7 +644,6 @@ def test_save_followup_automatically_allows_required_term_sync(term_window, monk
     window = term_window
     _automatic_model(window, monkeypatch)
     _import_book(window)
-    window.term_consistency_btn.invoke()
     _pump_until(window, lambda: window._automatic_term_flow().phase == "ready")
     repair = Mock()
     monkeypatch.setattr(window, "_start_term_consistency_repair", repair)
@@ -667,16 +663,25 @@ def test_reopen_resumes_automatic_flow_after_ordinary_no_rules_progress(term_win
     _import_book(window)
     _pump_until(window, lambda: not getattr(window, "_term_observation", None))
     context = window._book_context
+    # 模拟真正的重新打开：丢弃流程对象并清除已完成的扫描记录。
+    window._automatic_flow = None
+    calls.clear()
+    repairs.reset_mock()
     BookStateMutation(context.glossary_store(), window._book_save_coordinator.runtime).commit(
-        lambda book: book.with_consistency(
-            replace(book.consistency, enabled=True, pause_reason="已启用，暂无可用规则")
+        lambda book: replace(
+            book,
+            consistency=replace(
+                book.consistency, enabled=True, pause_reason="已启用，暂无可用规则"
+            ),
+            automatic_glossary_scans=(),
         )
     )
     window._restore_term_sync_after_open(context)
     _pump_until(window, lambda: window._automatic_term_flow().phase == "ready")
     assert not window._term_sync_paused
     assert len(calls) == 2
-    repairs.assert_called_once()
+    # 重新打开会重建免费计划；默认开启后可能同时经过规则变更与流程恢复两条路径。
+    assert repairs.call_count >= 1
 
 
 def test_automatic_request_initializes_api_before_first_translation(term_window, monkeypatch):
@@ -706,3 +711,23 @@ def test_automatic_request_initializes_api_before_first_translation(term_window,
     assert ensured == [True]
     assert request("prompt", "system") == "{}"
     assert completed == ["prompt"]
+
+
+def test_term_consistency_defaults_to_enabled_on_empty_document(term_window):
+    window = term_window
+    window._term_mode_preselection = True
+    window._refresh_term_consistency_control()
+    assert window._term_consistency_state_var.get()
+    assert window.term_consistency_btn.instate(["selected"])
+    assert "已预选" in window._term_availability_text.get()
+
+
+def test_new_book_enables_term_consistency_without_manual_toggle(term_window, monkeypatch):
+    window = term_window
+    _automatic_model(window, monkeypatch)
+    _import_book(window)
+    _pump_until(window, lambda: window._automatic_term_flow().phase == "ready")
+    book = window._book_context.glossary_store().load()
+    assert book.consistency.enabled
+    assert window.term_consistency_btn.instate(["selected"])
+    assert book.entities

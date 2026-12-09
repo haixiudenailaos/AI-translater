@@ -39,7 +39,7 @@ from ..config.translation_profile import (
     SMALL_MODEL_MODE_CONFIG_KEY,
     build_queue_policy_from_app_config,
 )
-from ..domain.book_consistency import sync_pause_reason
+from ..domain.book_consistency import USER_DISABLED_PAUSE_REASON, sync_pause_reason
 from ..domain.epub_export import EpubDocumentSnapshot
 from ..domain.glossary import GlossaryRule
 from ..domain.project import TranslationProject
@@ -204,6 +204,8 @@ class MainWindow:
         self._term_check_cache_miss = ""
         self._term_cache_worker = None
         self._term_consistency_state_var = tk.BooleanVar(value=False)
+        # 术语一致性默认开启：空文档即预选，新书导入/首次打开自动启用。
+        self._term_mode_preselection = True
         self._manual_patch_permission_var = tk.BooleanVar(value=False)
         self._term_status_text = tk.StringVar(value="已关闭")
         self._term_availability_text = tk.StringVar()
@@ -427,6 +429,8 @@ class MainWindow:
         # Initial status rendering must not construct the HTTP client. The
         # settings callback refreshes it later only if it has been used.
         self._on_settings_updated(refresh_engine=False)
+        # 术语一致性默认开启：启动时即为空文档显示预选状态。
+        self._refresh_term_consistency_control()
 
     # ── UI 布局 ─────────────────────────────────────────
 
@@ -3556,18 +3560,27 @@ class MainWindow:
         if autosave is not None:
             autosave.set_metadata_hook(coordinator)
             autosave.set_usage_provider(self._build_usage_delta)
-        if getattr(self, "_term_mode_preselection", False):
+        # 默认开启：本书从未被用户显式关闭时，打开即启用。
+        # 用户主动关闭会写入 USER_DISABLED_PAUSE_REASON，重新打开时保持关闭。
+        book = context.glossary_store().load()
+        self._term_mode_preselection = False
+        if (
+            book is not None
+            and not book.consistency.enabled
+            and book.consistency.pause_reason != USER_DISABLED_PAUSE_REASON
+        ):
             from dataclasses import replace
 
             from ..application.book_state_mutation import BookStateMutation
 
             try:
                 BookStateMutation(context.glossary_store(), coordinator.runtime).commit(
-                    lambda book: book.with_consistency(replace(book.consistency, enabled=True))
+                    lambda document: document.with_consistency(
+                        replace(document.consistency, enabled=True)
+                    )
                 )
-                self._term_mode_preselection = False
             except Exception as exc:
-                self.update_status(f"预选模式未能保存，请重新勾选：{exc}")
+                self.update_status(f"默认启用术语一致性未保存，请重新勾选：{exc}")
         self._refresh_term_consistency_control(session)
         self._schedule_book_maintenance(coordinator)
         if self._term_storage_error:
@@ -4170,11 +4183,11 @@ class MainWindow:
                         enabled=enabled,
                         pause_reason=(
                             ""
-                            if document.consistency.pause_reason == "用户关闭本书术语一致性"
+                            if document.consistency.pause_reason == USER_DISABLED_PAUSE_REASON
                             else document.consistency.pause_reason
                         )
                         if enabled
-                        else document.consistency.pause_reason or "用户关闭本书术语一致性",
+                        else document.consistency.pause_reason or USER_DISABLED_PAUSE_REASON,
                     )
                 )
             )
@@ -6144,11 +6157,13 @@ class MainWindow:
         context = self._current_book_context()
         epoch = getattr(self, "_term_sync_epoch", 0)
 
+        controller = getattr(self, "translation_controller", None)
+
         def continue_repair():
             if (
                 epoch == getattr(self, "_term_sync_epoch", 0)
                 and not getattr(self, "_term_sync_paused", False)
-                and not getattr(self.translation_controller, "is_translating", False)
+                and not getattr(controller, "is_translating", False)
             ):
                 self._start_term_consistency_repair(auto=True, allow_auto_paid=True)
 
@@ -6292,7 +6307,7 @@ class MainWindow:
                 self.root.after(100, retry_authorized)
             return
         self._term_apply_manual = apply_manual
-        if getattr(self.translation_controller, "is_translating", False):
+        if getattr(getattr(self, "translation_controller", None), "is_translating", False):
             self.update_status("请先停止翻译，再检查术语。")
             return
         store = self._book_glossary_store_for_state()

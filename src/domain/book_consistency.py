@@ -54,12 +54,16 @@ CAPACITY_LEVEL_WARNING = "warning"
 CAPACITY_LEVEL_CONSERVATIVE = "conservative"
 CAPACITY_LEVEL_REJECT = "reject"
 
+#: 用户显式关闭本书术语一致性时写入的暂停原因。
+#: 用于区分“从未启用（默认开启后应恢复启用）”和“用户主动关闭（必须尊重）”。
+USER_DISABLED_PAUSE_REASON = "用户关闭本书术语一致性"
+
 # Only the synchronization workflow may replace these ordinary progress reasons.
 # Capacity, billing and recovery diagnostics have separate explicit recovery paths.
 _SYNC_PAUSE_REASONS = frozenset(
     {
         "interrupted",
-        "用户关闭本书术语一致性",
+        USER_DISABLED_PAUSE_REASON,
         "已启用，暂无可用规则",
         "术语复检部分完成，仍有待处理项",
         "已提交译文需要术语复检",
@@ -308,7 +312,8 @@ def _new_adoptions() -> dict[str, AdoptionReceiptRef]:
 class ConsistencyState:
     """本书一致性状态；所有字段都是可持久化的普通值。"""
 
-    enabled: bool = False
+    #: 默认开启：新导入的书籍自动启用术语一致性；用户显式关闭后按书保存。
+    enabled: bool = True
     allow_manual_term_patches: bool = False
     state_revision: int = 0
     execution_revision: int = 0

@@ -83,7 +83,8 @@ def test_schema1_upgrades_to_schema2_and_keeps_entities():
     assert document.schema_version == 2
     assert document.book_id == "abc"
     assert document.revision == 3
-    assert document.consistency.enabled is False
+    # 术语一致性默认开启：旧版 schema 升级后同样启用。
+    assert document.consistency.enabled is True
     assert document.entities[0].rules[0].target == "艾丽斯"
     assert "schema 1" in document.migration_warnings[0]
     assert document.to_dict()["schema_version"] == 2
@@ -498,7 +499,11 @@ def test_state_mutation_conflicting_global_edit_is_reported(tmp_path):
     mutation = BookStateMutation(store, None)
     original = store.load()
     assert original is not None
-    mutation.commit(lambda document: document.with_consistency(ConsistencyState(enabled=True)))
+    mutation.commit(
+        lambda document: document.with_consistency(
+            ConsistencyState(enabled=True, allow_manual_term_patches=True)
+        )
+    )
     with pytest.raises(BookStateConflict):
         # 用旧修订代提交：模拟并发编辑。
         mutation.commit(lambda document: document, expected_revision=original.revision)
