@@ -71,9 +71,7 @@ def test_every_glossary_save_refreshes_receipt_and_blocks_rollback(book):
     BookStateMutation(store, saver.runtime).commit(
         lambda doc: replace(
             doc,
-            consistency=replace(
-                doc.consistency, enabled=True, allow_manual_term_patches=True
-            ),
+            consistency=replace(doc.consistency, enabled=True, allow_manual_term_patches=True),
         )
     )
     save_body(saver, "body")

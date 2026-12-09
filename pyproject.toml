@@ -56,6 +56,9 @@ extend-exclude = [
     "build",
     "dist",
     ".venv",
+    # docs 下的审查/基准脚本是存档证据，不随应用发布，保持原样。
+    "docs",
+    ".tmp_*",
 ]
 
 [tool.ruff.lint]

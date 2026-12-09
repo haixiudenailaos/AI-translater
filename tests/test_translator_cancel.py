@@ -26,6 +26,7 @@ from src.core.translator import TranslatorEngine
 
 class FakeApi:
     """最小化的 API 替身，记录调用次数并按预设返回流式响应。"""
+
     def __init__(
         self, response_text: str = "", raise_exc: Exception = None, return_none: bool = False
     ):

@@ -290,6 +290,7 @@ def test_legacy_object_streams_rows_and_fingerprint_after_array(tmp_path, monkey
     assert legacy_usage_fingerprint(legacy) == "verified"
     assert [row["index"] for row in iter_legacy_usage_rows(legacy)] == list(range(2000))
 
+
 def test_format_publication_cannot_revert_pending_save_token(tmp_path, monkeypatch):
     """术语/格式发布与保存准备并发时不得覆盖刚登记的 pending 凭证。
 
@@ -352,6 +353,7 @@ def test_format_publication_cannot_revert_pending_save_token(tmp_path, monkeypat
     assert final.pending_save_token == "pending-token"
     assert final.published_format == "book_glossary.json"
 
+
 def test_save_failure_pause_reason_is_recoverable_but_capacity_is_not():
     """保存失败诊断可被成功保存/完整检查清除；容量与计费诊断必须保留。"""
     from src.domain.book_consistency import sync_pause_reason
@@ -363,7 +365,9 @@ def test_save_failure_pause_reason_is_recoverable_but_capacity_is_not():
     assert sync_pause_reason(save_failure, "") == ""
     metadata_failure = "正文已保存，术语元数据未保存：运行库不可用"
     assert sync_pause_reason(metadata_failure, "") == ""
-    capacity = "本书术语数据约 400 MiB（保守级 384 MiB）：已暂停付费重译，仅执行免费本地复检与待办登记。"
+    capacity = (
+        "本书术语数据约 400 MiB（保守级 384 MiB）：已暂停付费重译，仅执行免费本地复检与待办登记。"
+    )
     assert sync_pause_reason(capacity, "") == capacity
     assert sync_pause_reason("interrupted", "已启用，暂无可用规则") == "已启用，暂无可用规则"
     assert sync_pause_reason("", "已启用，暂无可用规则") == "已启用，暂无可用规则"
