@@ -171,3 +171,14 @@ def test_occurrence_origin_is_scan():
 
 def test_default_cap_is_bounded():
     assert DEFAULT_MAX_CANDIDATES == 2000
+
+
+def test_background_scan_keeps_same_candidates_and_occurrences():
+    from concurrent.futures import ThreadPoolExecutor
+
+    lines = [f"「Name{index}」 Alice ภาษาไทยภาษาไทย 在森林中走过森林中。" for index in range(80)]
+    chapters = [f"chapter-{index // 20}" for index in range(len(lines))]
+    expected = recall_candidates(lines, chapters)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        actual = executor.submit(recall_candidates, lines, chapters).result(timeout=10)
+    assert actual == expected

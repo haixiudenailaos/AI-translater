@@ -9,6 +9,23 @@ from src.application.translation_evidence import EvidenceSourceIndex, Translatio
 from src.domain.term_candidate import TermCandidate
 
 
+def test_background_source_index_keeps_literal_hits_and_reuses_cached_entries():
+    from concurrent.futures import ThreadPoolExecutor
+
+    lines = tuple(f"Alice{index} and Alice{index + 1}" for index in range(32))
+    candidates = tuple(TermCandidate(f"c-{index}", f"Alice{index}") for index in range(32))
+    expected = EvidenceSourceIndex(lines)
+    expected.ensure(candidates)
+    actual = EvidenceSourceIndex(lines)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        executor.submit(actual.ensure, candidates).result(timeout=10)
+        first_hits = dict(actual.hits)
+        executor.submit(actual.ensure, candidates).result(timeout=10)
+    assert actual.hits == expected.hits
+    assert actual.by_line == expected.by_line
+    assert all(actual.hits[key] is hits for key, hits in first_hits.items())
+
+
 def test_incremental_alignment_matches_full_rebuild_and_tokenizes_only_changed_rows():
     source = ("Alice arrived", "Alice left", "Bob arrived", "Bob left", "Other")
     targets = ["OldName", "OldName", "Robert", "Robert", "Background"]

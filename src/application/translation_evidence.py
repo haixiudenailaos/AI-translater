@@ -11,6 +11,8 @@ alignment backfills nothing (§7).
 
 from __future__ import annotations
 
+import threading
+import time
 import unicodedata
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -102,6 +104,8 @@ class EvidenceSourceIndex:
         self.by_line: dict[int, list[str]] = {}
 
     def ensure(self, candidates: Sequence[TermCandidate]) -> None:
+        background = threading.current_thread() is not threading.main_thread()
+        scanned = 0
         for candidate in candidates:
             source = candidate.source
             if not source.strip() or source in self.hits:
@@ -110,6 +114,10 @@ class EvidenceSourceIndex:
             self.hits[source] = hits
             for index in hits:
                 self.by_line.setdefault(index, []).append(source)
+            scanned += 1
+            if background and scanned % 8 == 0:
+                # This derived index can scan millions of source/candidate pairs.
+                time.sleep(0.001)
 
 
 class TranslationEvidenceAligner:

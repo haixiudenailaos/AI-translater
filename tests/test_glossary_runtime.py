@@ -154,6 +154,30 @@ class TestSnapshot:
 
 
 class TestRuntime:
+    def test_frequency_scan_reused_for_metadata_and_target_changes(self):
+        from unittest.mock import patch
+
+        from src.application.glossary_matching import GlossaryMatcher
+
+        manager = global_manager(*(GlossaryRule(f"Term{i}", f"词{i}", "zh") for i in range(4)))
+        runtime = GlossaryRuntime(manager, None, core_limit=2, source_lines=("Term0 Term1",))
+        with patch.object(GlossaryMatcher, "find", autospec=True, wraps=None) as find:
+            find.return_value = ("Term0", "Term1")
+            runtime.snapshot("zh")
+            manager.version += 1  # state-only invalidation
+            runtime.snapshot("zh")
+            manager._rules = tuple(
+                GlossaryRule(rule.source, "新" + rule.target, "zh") for rule in manager._rules
+            )
+            manager.version += 1
+            changed = runtime.snapshot("zh")
+            assert changed.rules[0].target.startswith("新")
+            assert find.call_count == 1
+            manager._rules += (GlossaryRule("Extra", "额外", "zh"),)
+            manager.version += 1
+            runtime.snapshot("zh")
+            assert find.call_count == 2
+
     def test_merges_global_and_book_rules(self, tmp_path: Path):
         store = BookGlossaryStore.for_project(tmp_path, "a" * 16)
         store.save(
@@ -270,6 +294,29 @@ class TestGlobalVersionCompatibility:
 
 
 class TestSnapshotPublication:
+    def test_concurrent_cold_requests_build_and_scan_once(self, monkeypatch):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import Mock
+
+        from src.application import glossary_runtime
+
+        manager = global_manager(*(GlossaryRule(f"T{i}", str(i), "zh") for i in range(4)))
+        runtime = GlossaryRuntime(manager, None, core_limit=1, source_lines=("T1 T2",))
+        build = Mock(wraps=glossary_runtime.build_snapshot)
+        monkeypatch.setattr(glossary_runtime, "build_snapshot", build)
+        barrier = threading.Barrier(4)
+
+        def fetch():
+            barrier.wait()
+            return runtime.snapshot("zh")
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(fetch) for _ in range(4)]
+            snapshots = [future.result(timeout=5) for future in futures]
+        assert build.call_count == 1
+        assert all(snapshot is snapshots[0] for snapshot in snapshots)
+
     def test_snapshot_publishes_cache_atomically_after_build(self):
         """规则变化后并发调用不允许返回旧快照（审核发现 2）。"""
         import threading

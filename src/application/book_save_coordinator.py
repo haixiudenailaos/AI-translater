@@ -258,6 +258,9 @@ class BookSaveCoordinator:
                 "清单与数据库身份不符，保留原文件并暂停增强功能；请恢复配套备份。"
             )
         self._closed = False
+        from .term_commit_worker import TermCommitWorker
+
+        self.term_commit_worker = TermCommitWorker(context.glossary_store(), self.runtime)
         self.recovery_error = ""
         self.recovery_warning = ""
         self.verified_reopen = False
@@ -276,6 +279,7 @@ class BookSaveCoordinator:
         if self._closed:
             return
         try:
+            self.term_commit_worker.close()
             self.runtime.close()
         finally:
             self._closed = True

@@ -20,13 +20,14 @@ import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
 from ..domain.term_candidate import (
     CANDIDATE_EXTRACTOR_VERSION,
     CandidateDocument,
+    TermCandidate,
     TermOccurrence,
     UnsupportedCandidateVersion,
 )
@@ -279,9 +280,34 @@ class CandidateStore:
         with book_lock(self.candidates_path):
             stored = self.load()
             stale = self.staleness(stored, fresh.source_fingerprint)
+            previous = stored
             if refresh_local and stored is not None:
                 stored = stored.refresh_machine_channels(fresh.suggestion_language)
             merged = stored.merge_rebuild(fresh) if stored is not None else fresh
+            if refresh_local and previous is not None and not stale:
+                # An identical local suggestion is the same input for adoption.
+                # Keep its revision, and avoid serializing/publishing the whole
+                # candidate document when a batch added no new machine evidence.
+                old_candidates = {candidate.id: candidate for candidate in previous.candidates}
+                candidates: list[TermCandidate] = []
+                language = fresh.suggestion_language
+                for candidate in merged.candidates:
+                    old = old_candidates.get(candidate.id)
+                    if old is not None:
+                        local = candidate.state_for(language).local_suggestion
+                        old_local = old.state_for(language).local_suggestion
+                        if local is not None and old_local is not None:
+                            stable = replace(local, revision=old_local.revision)
+                            if stable == old_local:
+                                states = dict(candidate.language_states)
+                                states[language] = replace(
+                                    candidate.state_for(language), local_suggestion=old_local
+                                )
+                                candidate = replace(candidate, language_states=states)
+                    candidates.append(candidate)
+                merged = replace(merged, candidates=tuple(candidates))
+                if replace(merged, document_revision=previous.document_revision) == previous:
+                    return previous, stale
             self._publish_loaded(merged)
             return merged, stale
 

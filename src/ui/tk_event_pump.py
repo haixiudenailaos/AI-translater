@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Callable
 
 from ..application.translation_events import TranslationProgressEvent
@@ -32,6 +33,9 @@ class TkTranslationEventPump:
         mailbox: TranslationEventMailbox,
         render: Callable[[TranslationProgressEvent], None],
         interval_ms: int = 50,
+        *,
+        max_frame_ms: float = 8.0,
+        max_events_per_poll: int = 64,
     ) -> None:
         self._root = root
         self._mailbox = mailbox
@@ -40,26 +44,36 @@ class TkTranslationEventPump:
         self._interval_ms = interval_ms
         self._after_id = None
         self._closed = False
+        self._max_frame_seconds = max(0.001, max_frame_ms / 1000)
+        self._max_events_per_poll = max(1, max_events_per_poll)
 
     def start(self) -> None:
         """启动事件泵。幂等：已启动或已关闭时不再调度。"""
         if self._closed or self._after_id is not None:
             return
-        self._after_id = self._root.after(self._interval_ms, self._poll)
+        delay = 1 if self._mailbox.has_pending() else self._interval_ms
+        self._after_id = self._root.after(delay, self._poll)
 
     def _poll(self) -> None:
         """排空邮箱并渲染。只在 Tk 主线程执行。"""
         self._after_id = None
         if self._closed:
             return
-        terminal, stream = self._mailbox.drain()
-        # 终结事件先处理，确保完成/失败/取消状态优先于中间快照。
-        for event in terminal:
-            self._render(event)
-        for event in stream:
-            self._render(event)
-        # 继续下一轮调度。
-        self.start()
+        deadline = time.monotonic() + self._max_frame_seconds
+        try:
+            for _ in range(self._max_events_per_poll):
+                if self._closed:
+                    break
+                event = self._mailbox.pop_next()
+                if event is None:
+                    break
+                self._render(event)
+                if time.monotonic() >= deadline:
+                    break
+        finally:
+            # Leave deferred work in the mailbox: later completion/cancellation
+            # can still invalidate previews and discard_run can remove it.
+            self.start()
 
     def close(self) -> None:
         """关闭事件泵，取消待执行的 after 回调。幂等。"""

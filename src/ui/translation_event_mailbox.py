@@ -81,6 +81,20 @@ class TranslationEventMailbox:
             self._latest_stream.clear()
         return terminal, stream
 
+    def pop_next(self) -> TranslationProgressEvent | None:
+        """Consume one event, retaining deferred previews in the coalescing mailbox."""
+        with self._lock:
+            if self._terminal:
+                return self._terminal.popleft()
+            if self._latest_stream:
+                key = next(iter(self._latest_stream))
+                return self._latest_stream.pop(key)
+        return None
+
+    def has_pending(self) -> bool:
+        with self._lock:
+            return bool(self._terminal or self._latest_stream)
+
     def discard_run(self, run_id: str) -> None:
         """丢弃指定 run_id 的所有事件。
 

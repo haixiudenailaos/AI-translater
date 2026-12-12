@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
+import time
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
@@ -251,7 +252,11 @@ class CandidateScanner:
 
     def scan(self) -> tuple[CandidateDocument, list[TermOccurrence]]:
         """Run one recall pass; returns (document, occurrence rows)."""
+        background = threading.current_thread() is not threading.main_thread()
         for index, line in enumerate(self._lines):
+            if background and index and index % 16 == 0:
+                # Leave time for Tk to reacquire the GIL between native calls.
+                time.sleep(0.001)
             if (
                 self._cancel_event is not None
                 and index % _CANCEL_CHECK_LINES == 0
@@ -450,9 +455,12 @@ class CandidateScanner:
             return
         counts = self._ngram_counts
         occurrences = self._ngram_occurrences
+        # Build the script-only string once. Slicing preserves the original
+        # n-grams and positions without allocating a list/generator for each one.
+        script_text = "".join(character for _, character in letters)
         for size in range(_NGRAM_MIN, _NGRAM_MAX + 1):
             for start in range(0, len(letters) - size + 1):
-                gram = "".join(character for _, character in letters[start : start + size])
+                gram = script_text[start : start + size]
                 counts[gram] += 1
                 # 每个gram最多记录 5 处位置，索引保持有界。
                 if len(occurrences[gram]) < 5:
@@ -468,7 +476,10 @@ class CandidateScanner:
 
     def _emit_ngram_candidates(self) -> None:
         """全书频次达到阈值的 n-gram 才成为候选（§6）。"""
-        for gram, count in self._ngram_counts.items():
+        background = threading.current_thread() is not threading.main_thread()
+        for index, (gram, count) in enumerate(self._ngram_counts.items()):
+            if background and index and index % 512 == 0:
+                time.sleep(0.001)
             if count < _NGRAM_MIN_REPEATS:
                 continue
             entries = self._ngram_occurrences.get(gram, ())

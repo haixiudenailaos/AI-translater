@@ -15,7 +15,28 @@
 
 from __future__ import annotations
 
+from tkinter import ttk
 from typing import Callable, Dict, List
+
+# Pass values as Tcl arguments, never interpolate translated text into a script.
+# A single Python/Tcl crossing avoids repeatedly yielding to busy background
+# workers while applying each row of a concurrently returned batch.
+_APPLY_TARGETS = """
+set last_item {}
+set changed {}
+foreach update $updates {
+    lassign $update item target
+    if {$skip_empty && $target eq ""} {continue}
+    set values [$tree item $item -values]
+    if {[llength $values] > 2 && [lindex $values 2] ne $target} {
+        lset values 2 $target
+        $tree item $item -values $values
+        lappend changed [list $item [lindex $values 1] $target]
+    }
+    set last_item $item
+}
+list $last_item $changed
+"""
 
 
 class TranslationTableAdapter:
@@ -84,6 +105,8 @@ class TranslationTableAdapter:
         - 返回最后更新的 item ID（用于滚动定位）。
         - P2-4：同步更新行值缓存（若已注入），保持 apply_review_filter 一致性。
         """
+        if isinstance(self._treeview, ttk.Treeview):
+            return self._apply_native_updates(updates, skip_empty=skip_empty)
         last_item: str | None = None
         changed = False
         cache = self._row_values_cache
@@ -118,6 +141,8 @@ class TranslationTableAdapter:
         覆盖（显示"正在生成"的中间状态），不跳过空值。
         P2-4：同步更新行值缓存（若已注入）。
         """
+        if isinstance(self._treeview, ttk.Treeview):
+            return self._apply_native_updates(updates, skip_empty=False)
         last_item: str | None = None
         changed = False
         cache = self._row_values_cache
@@ -138,6 +163,33 @@ class TranslationTableAdapter:
         if changed and self._change_callback is not None:
             self._change_callback()
         return last_item
+
+    def _apply_native_updates(self, updates: Dict[int, str], *, skip_empty: bool) -> str | None:
+        prepared = tuple(
+            (item, target.strip() if target else "")
+            for index, target in updates.items()
+            if (item := self.item_id(index)) is not None
+        )
+        if not prepared:
+            return None
+        tk = self._treeview.tk
+        last_item, changed = tk.splitlist(
+            tk.call(
+                "apply",
+                (("tree", "updates", "skip_empty"), _APPLY_TARGETS),
+                self._treeview,
+                prepared,
+                skip_empty,
+            )
+        )
+        rows = tk.splitlist(changed)
+        if self._row_values_cache is not None:
+            for row in rows:
+                item, source, target = tk.splitlist(row)
+                self._row_values_cache[str(item)] = (str(source), str(target))
+        if rows and self._change_callback is not None:
+            self._change_callback()
+        return str(last_item) if last_item else None
 
     def see(self, row_index: int) -> None:
         """滚动到指定行。"""

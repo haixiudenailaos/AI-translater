@@ -326,6 +326,9 @@ class GlossaryRuntime:
         self._book_provider = book_provider
         self._core_limit = max(0, int(core_limit))
         self._lock = threading.Lock()
+        self._snapshot_lock = threading.Lock()
+        self._frequency_sources: frozenset[str] | None = None
+        self._source_frequency: Counter[str] = Counter()
         self._payload_cache = _BatchPayloadCache()
         self._cache_key: tuple[int, int, str] | None = None
         self._cached: GlossaryRuleSnapshot | None = None
@@ -346,6 +349,12 @@ class GlossaryRuntime:
 
     def snapshot(self, target_language: str) -> GlossaryRuleSnapshot:
         """Fetch the current effective snapshot for ``target_language``."""
+        # Build once per revision even when several request workers arrive
+        # together. The short publication lock remains independent.
+        with self._snapshot_lock:
+            return self._snapshot(target_language)
+
+    def _snapshot(self, target_language: str) -> GlossaryRuleSnapshot:
         language = normalize_target_language(target_language)
         revision, stat_key = self._book_state()
         global_version = self._global_version()
@@ -363,9 +372,14 @@ class GlossaryRuntime:
         rules = self._effective_rules(language)
         frequency: Counter[str] = Counter()
         if self._source_lines and 0 < self._core_limit < len(rules):
-            matcher = GlossaryMatcher(rule.source for rule in rules)
-            for line in self._source_lines:
-                frequency.update(matcher.find(line, unique=False))
+            sources = frozenset(rule.source for rule in rules)
+            if sources != self._frequency_sources:
+                matcher = GlossaryMatcher(sources)
+                for line in self._source_lines:
+                    frequency.update(matcher.find(line, unique=False))
+                self._frequency_sources = sources
+                self._source_frequency = frequency
+            frequency = self._source_frequency
         snapshot = build_snapshot(
             target_language=language,
             rules=rules,

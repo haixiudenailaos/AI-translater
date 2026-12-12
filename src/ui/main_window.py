@@ -2968,6 +2968,9 @@ class MainWindow:
         self._schedule_save_to_target(getattr(self, "_book_lease_retry_delay", 1000))
 
     def _release_book_write_if_idle(self) -> bool:
+        worker = getattr(getattr(self, "_book_save_coordinator", None), "term_commit_worker", None)
+        if worker is not None and worker.has_pending():
+            return False
         if getattr(self, "_term_patch_active", False):
             return False
         if getattr(self, "_metadata_annotation_active", False):
@@ -3453,6 +3456,10 @@ class MainWindow:
         flow = getattr(self, "_automatic_flow", None)
         if flow is not None:
             flow.cancel()
+        # Finish old-book bookkeeping before handing its write lease to another owner.
+        worker = getattr(getattr(self, "_book_save_coordinator", None), "term_commit_worker", None)
+        if worker is not None:
+            worker.close()
         # 切书/重新导入：旧书的写占用必须先释放，避免锁住已不使用的输出。
         self._release_book_write_lease()
         self._book_context = context
@@ -3964,6 +3971,7 @@ class MainWindow:
     def _drain_book_usage_mailbox(self) -> None:
         if self._book_usage_closed:
             return
+        self._drain_term_commit_results()
         while True:
             try:
                 context, document, rows = self._book_usage_mailbox.get_nowait()
@@ -3972,6 +3980,22 @@ class MainWindow:
             if context is self._current_book_context() and document is self._document:
                 self._on_usage_rows(rows)
         self.root.after(50, self._drain_book_usage_mailbox)
+
+    def _drain_term_commit_results(self) -> None:
+        coordinator = getattr(self, "_book_save_coordinator", None)
+        worker = getattr(coordinator, "term_commit_worker", None)
+        if worker is None:
+            return
+        results = worker.drain()
+        for batch, error in results:
+            if error is not None:
+                self._term_sync_paused = True
+                self.update_status(f"正文已提交，术语同步记录失败；已暂停增强工作：{error}")
+                controller = self.translation_controller
+                if getattr(controller, "_current_run_id", None) == batch.controller_run:
+                    controller.stop_translation()
+        if results:
+            self._release_book_write_if_idle()
 
     def _on_usage_rows(self, rows: list[dict[str, object]]) -> None:
         """接收真实提交的消费描述符，等待下一次同代保存落盘。"""
@@ -7656,15 +7680,7 @@ class MainWindow:
         self._term_committed_rows = commits
         from dataclasses import replace
 
-        from ..application.book_state_mutation import BookStateMutation
-        from ..application.glossary_activity import decode_rules
-        from ..application.glossary_matching import match_target
-        from ..application.term_consistency import rule_execution_digest
-        from ..application.term_run_guard import (
-            RelevantRules,
-            repair_attempt_entry,
-        )
-        from ..domain.book_consistency import PendingSyncChange
+        from ..application.term_commit_worker import TermCommitBatch, record_term_commit
 
         store = self._book_glossary_store_for_state()
         if store is None:
@@ -7674,53 +7690,28 @@ class MainWindow:
         controller = self.translation_controller
         language = controller._result_target_language
         try:
-            current = self._effective_glossary_rules(language)
-            payload = getattr(controller, "_committing_rules_json", "")
-            objects = getattr(controller, "_committing_rule_objects", ())
-            consumed = tuple(objects) if objects else decode_rules(payload) if payload else None
-            pending = {}
-            carry = []
-            current_index = RelevantRules(current)
-            consumed_index = RelevantRules(consumed) if consumed else current_index
-            for index in indices:
-                row = self._document.row(index)
-                applicable = current_index.for_source(row.source)
-                if getattr(controller, "_current_mode", None) == "term_recheck":
-                    used = (
-                        applicable
-                        if consumed_index is current_index
-                        else consumed_index.for_source(row.source)
-                    )
-                    carry.append(repair_attempt_entry(row, language, rule_execution_digest(used)))
-                for rule in applicable:
-                    check = match_target(
-                        row.target,
-                        rule.target,
-                        target_language=language,
-                        mode=rule.target_match_mode,
-                        variants=rule.target_variants,
-                    )
-                    if not check.confirmed:
-                        key = f"{rule.key[0]}\x1f{rule.key[1]}"
-                        pending[key] = PendingSyncChange(
-                            rule_key=key,
-                            language=language,
-                            status="pending",
-                            pause_reason="已提交译文需要术语复检",
-                        )
-            if carry and coordinator is not None:
-                coordinator.runtime.carry_term_attempts(carry, run_id)
-
-            def transform(book):
-                consistency = book.consistency
-                for key, change in pending.items():
-                    if key and change is not None and key not in consistency.pending_sync_changes:
-                        consistency = consistency.merge_pending(change)
-                if pending or consumed is None:
-                    consistency = replace(consistency, requires_full_check=True)
-                return replace(book, consistency=consistency)
-
-            BookStateMutation(store, coordinator.runtime if coordinator else None).commit(transform)
+            batch = TermCommitBatch(
+                run_id=run_id,
+                controller_run=controller_run,
+                language=language,
+                rows=tuple(replace(self._document.row(index)) for index in indices),
+                mode=getattr(controller, "_current_mode", "") or "",
+                rules_json=getattr(controller, "_committing_rules_json", ""),
+                rule_objects=tuple(getattr(controller, "_committing_rule_objects", ())),
+            )
+            worker = getattr(coordinator, "term_commit_worker", None)
+            if worker is not None:
+                global_rules = tuple(self.config_manager.get_glossary_rules(language))
+                self._ensure_global_glossary_readable()
+                worker.submit(batch, global_rules)
+            else:
+                # Standalone adapters without a book lifecycle remain synchronous.
+                record_term_commit(
+                    batch,
+                    store,
+                    coordinator.runtime if coordinator else None,
+                    self._effective_glossary_rules(language),
+                )
         except Exception as exc:
             # The pre-request open run remains a durable recovery root.
             self._term_sync_paused = True
@@ -7738,6 +7729,11 @@ class MainWindow:
             or binding[0] is not self._current_book_context()
             or binding[1] is not self._document
         ):
+            return
+        self._drain_term_commit_results()
+        worker = getattr(getattr(self, "_book_save_coordinator", None), "term_commit_worker", None)
+        if worker is not None and worker.has_pending(run_id):
+            self.root.after(50, lambda: self._watch_term_open_run(run_id, attempts))
             return
         controller = getattr(self, "translation_controller", None)
         state = getattr(getattr(self, "_autosave", None), "state", CLEAN)
@@ -8608,8 +8604,7 @@ class MainWindow:
             except Exception:
                 pass
             self._book_lease_retry_after_id = None
-        # §4.1.1：关闭主窗口时释放本书写占用，队列任务无需等待退出进程。
-        self._release_book_write_lease()
+        # Keep the book lease until background bookkeeping and saving have finished.
         if self._api_status_after_id is not None:
             try:
                 self.root.after_cancel(self._api_status_after_id)
@@ -8716,8 +8711,6 @@ class MainWindow:
             self._autosave.close()
         except Exception as e:
             logger.warning("关闭自动保存协调器失败: %s", e)
-        # 保存/关闭协调器结束后才让出写占用，避免收尾写入与队列并发。
-        self._release_book_write_lease()
         coordinator = getattr(self, "_book_save_coordinator", None)
         if coordinator is not None:
             try:
@@ -8725,3 +8718,5 @@ class MainWindow:
             except Exception as e:  # noqa: BLE001
                 logger.warning("关闭书籍运行库失败: %s", e)
             self._book_save_coordinator = None
+        # 保存/关闭协调器结束后才让出写占用，避免收尾写入与队列并发。
+        self._release_book_write_lease()

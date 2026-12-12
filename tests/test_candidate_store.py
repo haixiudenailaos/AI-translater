@@ -28,6 +28,61 @@ def make_document(fingerprint: str = "fp1") -> CandidateDocument:
 
 
 class TestCandidateStore:
+    def test_identical_evidence_does_not_publish_or_invalidate_local_input(self, tmp_path):
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        from src.domain.term_candidate import CandidateLanguageState, SuggestionState
+
+        store = CandidateStore(tmp_path)
+        local = SuggestionState(target="艾丽斯", evidence_count=4, source="local", revision=17)
+        candidate = TermCandidate(
+            id="c_1",
+            source="Alice",
+            frequency=5,
+            suggested_target="艾丽斯",
+            suggestion_evidence_count=4,
+            language_states={
+                "zh": CandidateLanguageState(local_suggestion=local, draft_target="草稿")
+            },
+        )
+        stored = CandidateDocument(
+            source_fingerprint="fp1",
+            suggestion_language="zh",
+            candidates=(candidate,),
+            document_revision=20,
+        )
+        store.save(stored)
+        before = store.load()
+        original_bytes = store.candidates_path.read_bytes()
+        fresh_candidate = replace(
+            candidate,
+            language_states={
+                "zh": CandidateLanguageState(local_suggestion=replace(local, revision=2))
+            },
+        )
+        fresh = replace(stored, candidates=(fresh_candidate,), document_revision=2)
+        with patch.object(store, "_publish_loaded", wraps=store._publish_loaded) as publish:
+            result, stale = store.rebuild_with_staleness(fresh, refresh_local=True)
+            assert not stale
+            publish.assert_not_called()
+        assert result == before
+        assert store.candidates_path.read_bytes() == original_bytes
+        changed = replace(
+            fresh_candidate,
+            suggestion_evidence_count=5,
+            language_states={
+                "zh": CandidateLanguageState(
+                    local_suggestion=replace(local, evidence_count=5, revision=3)
+                )
+            },
+        )
+        store.rebuild_with_staleness(replace(fresh, candidates=(changed,)), refresh_local=True)
+        new = store.load().candidates[0].state_for("zh")
+        assert new.local_suggestion.evidence_count == 5
+        assert new.draft_target == "草稿"
+        assert store.candidates_path.read_bytes() != original_bytes
+
     def test_roundtrip_and_staleness(self, tmp_path: Path):
         store = CandidateStore(tmp_path)
         assert store.load() is None

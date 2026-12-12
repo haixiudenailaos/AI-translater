@@ -438,9 +438,10 @@ def merge_effective_rules(
     combined = (*global_rules, *book_rules)
     selected = select_glossary_rules(combined, language)
     book_keys = {rule.key for rule in book_rules if rule.key[1] == language}
+    book_members = frozenset(book_rules)
     effective: dict[tuple[str, str], GlossaryRule] = {}
     for rule in selected:
-        if rule.key in book_keys and rule not in book_rules:
+        if rule.key in book_keys and rule not in book_members:
             continue
         effective[rule.key] = rule
     return tuple(effective[key] for key in sorted(effective, key=lambda item: (item[0], item[1])))

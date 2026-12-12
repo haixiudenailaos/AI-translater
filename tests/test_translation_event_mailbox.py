@@ -405,6 +405,72 @@ def test_event_has_slots():
 # ── Tk 事件泵 ──────────────────────────────────────────
 
 
+def test_pump_yields_by_time_and_keeps_deferred_work_cancellable(monkeypatch):
+    root = ThreadCheckingRoot()
+    mailbox = TranslationEventMailbox()
+    for start in range(3):
+        mailbox.publish(_make_event(kind=TranslationEventKind.BATCH_COMPLETED, batch_start=start))
+    mailbox.publish(_make_event(batch_start=99))
+    ticks = iter((0.0, 0.009, 1.0, 1.001))
+    monkeypatch.setattr("src.ui.tk_event_pump.time.monotonic", lambda: next(ticks))
+    seen = []
+    pump = TkTranslationEventPump(root, mailbox, seen.append)
+    pump._poll()
+    assert [event.batch_start for event in seen] == [0]
+    assert root.scheduled[-1][1] == 1
+    # The backlog has not escaped into a private pump queue.
+    mailbox.discard_run("run-1")
+    mailbox.publish(_make_event(run_id="new", kind=TranslationEventKind.RUN_COMPLETED))
+    pump._poll()
+    assert [event.run_id for event in seen] == ["run-1", "new"]
+    assert not mailbox.has_pending()
+    assert root.scheduled[-1][1] == 50
+
+
+def test_pump_count_limit_preserves_fifo_and_run_failure_clears_preview():
+    root = ThreadCheckingRoot()
+    mailbox = TranslationEventMailbox()
+    for start in range(4):
+        mailbox.publish(_make_event(kind=TranslationEventKind.BATCH_COMPLETED, batch_start=start))
+    mailbox.publish(_make_event(batch_start=99))
+    seen = []
+    pump = TkTranslationEventPump(root, mailbox, seen.append, max_events_per_poll=2)
+    pump._poll()
+    mailbox.publish(_make_event(kind=TranslationEventKind.RUN_FAILED))
+    pump._poll()
+    pump._poll()
+    assert [event.batch_start for event in seen[:4]] == [0, 1, 2, 3]
+    assert seen[-1].kind is TranslationEventKind.RUN_FAILED
+    assert len(seen) == 5
+
+
+def test_pump_close_during_render_leaves_backlog_and_does_not_reschedule():
+    root = ThreadCheckingRoot()
+    mailbox = TranslationEventMailbox()
+    for start in range(3):
+        mailbox.publish(_make_event(kind=TranslationEventKind.BATCH_COMPLETED, batch_start=start))
+    pump = TkTranslationEventPump(root, mailbox, lambda _: pump.close())
+    pump._poll()
+    assert len(mailbox.drain()[0]) == 2
+    assert root.scheduled == []
+
+
+def test_pump_schedules_remaining_events_after_render_exception():
+    root = ThreadCheckingRoot()
+    mailbox = TranslationEventMailbox()
+    for start in range(2):
+        mailbox.publish(_make_event(kind=TranslationEventKind.BATCH_COMPLETED, batch_start=start))
+
+    def fail(event):
+        raise RuntimeError("render failed")
+
+    pump = TkTranslationEventPump(root, mailbox, fail)
+    with pytest.raises(RuntimeError, match="render failed"):
+        pump._poll()
+    assert mailbox.has_pending()
+    assert root.scheduled[-1][1] == 1
+
+
 class ThreadCheckingRoot:
     """Fake Tk root：记录创建线程，断言 after/after_cancel 只在主线程调用。
 
