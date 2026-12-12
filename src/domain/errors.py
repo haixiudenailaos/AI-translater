@@ -18,6 +18,10 @@ from typing import List
 CONTEXT_CAPACITY_MARKER = "上下文容量不足："
 
 
+class EpubImportCancelled(Exception):
+    """Raised at EPUB import safe points after the user requests cancellation."""
+
+
 class TranslationRequestError(Exception):
     """翻译请求失败异常
 

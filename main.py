@@ -23,7 +23,6 @@ from src.application.feature_availability import (
     configure_default_feature_availability,
     get_default_feature_availability,
 )
-from src.bootstrap import create_app_context
 from src.ui.window_geometry import WindowGeometryTracker
 from src.ui.windows_dpi import enable_per_monitor_dpi_awareness
 from src.utils.logger import get_logger
@@ -35,6 +34,13 @@ PACKAGED_SMOKE_TEST_ARG = "--packaged-smoke-test"
 #: 正式入口开放完整术语一致性能力，供 GUI/API 实测。
 #: 本书模式仍由用户勾选启用，不因发行能力开放而自动修改。
 FEATURE_AVAILABILITY = FeatureAvailability(term_consistency=FeatureLevel.FULL)
+
+
+def create_app_context():
+    """Load the composition root only after the loading window is visible."""
+    from src.bootstrap import create_app_context as create_context
+
+    return create_context()
 
 
 def run_packaged_smoke_test(*, verify_gui: bool = True) -> int:
@@ -97,6 +103,8 @@ class TranslatorApp:
         self.main_window = None
         self._loading_frame = None
         self._main_window_geometry_tracker = None
+        self._startup_scheduled = False
+        self._startup_map_binding = None
         self.setup_app()
 
     def setup_app(self):
@@ -116,7 +124,17 @@ class TranslatorApp:
         loading_progress = ttk.Progressbar(self._loading_frame, mode="indeterminate", length=220)
         loading_progress.pack()
         loading_progress.start(12)
-        self.root.after_idle(self._initialize_main_window)
+        # An idle callback may run before Tk maps the root on Windows.
+        # Wait for the root's Map event, then yield to paint the loading frame.
+        self._startup_map_binding = self.root.bind("<Map>", self._on_startup_map, add="+")
+
+    def _on_startup_map(self, event):
+        if event.widget is not self.root or self._startup_scheduled:
+            return
+        self._startup_scheduled = True
+        self.root.unbind("<Map>", self._startup_map_binding)
+        self._startup_map_binding = None
+        self.root.after(1, self._initialize_main_window)
 
     def _initialize_main_window(self):
         """Load non-essential modules after Tk has painted the first frame."""

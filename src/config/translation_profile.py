@@ -108,11 +108,9 @@ def build_queue_policy_from_app_config(app_config: Dict[str, Any]):
 
     阶段 2 起被 ``ConcurrentTranslationManager`` / ``QueueTranslationCoordinator``
     调用。本函数集中处理默认值/上限裁剪，避免调用方重复实现。
-    返回 ``QueuePolicy`` 实例（位于 ``src/core/queue_scheduler``）。
+    返回轻量领域配置 ``QueuePolicy``，不加载调度器或 HTTP 依赖。
     """
-    # 延迟导入避免配置层依赖核心层（queue_scheduler 反向依赖 translation_profile
-    # 的 normalize_openai_base_url，循环依赖会破坏分层）。
-    from ..core.queue_scheduler import QueuePolicy
+    from ..domain.queue_policy import QueuePolicy
 
     def _clamp(value_name: str, default: int, lo: int, hi: int) -> int:
         raw = app_config.get(value_name, default)

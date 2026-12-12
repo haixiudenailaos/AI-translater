@@ -18,7 +18,7 @@ from ..application.document_session import (
     SessionKind,
 )
 from ..application.translation_document import TranslationDocument
-from ..core.epub_processor import EpubImportCancelled
+from ..domain.errors import EpubImportCancelled
 from ..infrastructure.mapping_repository import load_line_chapter_ids, resolve_mapping_file
 from ..utils.logger import get_logger
 from .ui_callback_mailbox import TkUICallbackPump, UICallbackMailbox

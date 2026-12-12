@@ -34,6 +34,7 @@ from ..domain.epub_export import (
     EpubDocumentSnapshot,
     EpubExportOptions,
 )
+from ..domain.errors import EpubImportCancelled as EpubImportCancelled
 from ..infrastructure.atomic_file import write_json_atomic as _write_json_atomic
 from ..infrastructure.document_order import (
     get_item_media_type as _get_item_media_type_impl,
@@ -137,10 +138,6 @@ def _runtime_dependency_symbol(module_name: str, attribute_name: str) -> object:
 
 class EpubArchiveValidationError(ValueError):
     """The EPUB ZIP archive exceeds the application's resource boundary."""
-
-
-class EpubImportCancelled(Exception):
-    """Raised at EPUB import safe points after the user requests cancellation."""
 
 
 class EpubImportPartialError(RuntimeError):

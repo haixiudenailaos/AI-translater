@@ -65,6 +65,7 @@ from ..domain.errors import (
     TranslationResponseIncomplete,
 )
 from ..domain.project import TranslationProject
+from ..domain.queue_policy import QueuePolicy as QueuePolicy
 from ..domain.translation_policy import (
     ContextMode,
     ResolvedContextBudget,
@@ -214,27 +215,6 @@ _LEGACY_STATE_STRINGS = {
     "cancelled": QueueTaskState.CANCELLED,
     "error": QueueTaskState.ERROR,
 }
-
-
-@dataclass(frozen=True, slots=True)
-class QueuePolicy:
-    """队列调度策略（§5.2）。
-
-    所有并发只有一个清晰 owner：全局 ``ProviderLimiter.current_limit``。
-    不存在"文件并发 x 文件内并发"两层乘法。
-    """
-
-    max_in_flight_requests: int = 2
-    hard_request_cap: int = 4
-    max_active_tasks: int = 4
-    per_task_soft_limit: int = 1
-    target_batch_input_tokens: int = 6000
-    max_batch_input_tokens: int = 16000
-    max_batch_lines: int = 80
-    min_batch_input_tokens: int = 1000
-    adaptive_concurrency: bool = True
-    rpm_limit: int = 0
-    tpm_limit: int = 0
 
 
 @dataclass(frozen=True, slots=True)
