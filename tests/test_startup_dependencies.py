@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import tkinter as tk
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -9,6 +10,19 @@ from unittest.mock import Mock
 import pytest
 
 PROJECT = Path(__file__).resolve().parent.parent
+
+
+def _tk_display_available() -> bool:
+    """真实 Tk 需要显示环境；无 X 显示的 Linux CI 需要跳过。"""
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        return False
+    root.destroy()
+    return True
+
+
+requires_display = pytest.mark.skipif(not _tk_display_available(), reason="需要可用的 Tk 显示环境")
 
 
 def run_isolated(script):
@@ -73,6 +87,7 @@ def test_only_root_mapping_schedules_initialization_once():
     app.root.after.assert_called_once_with(1, app._initialize_main_window)
 
 
+@requires_display
 def test_native_window_is_visible_before_initialization_and_remap_is_safe():
     run_isolated(
         """
@@ -101,6 +116,7 @@ finally:
     )
 
 
+@requires_display
 def test_loading_window_can_close_before_initialization():
     run_isolated(
         """
