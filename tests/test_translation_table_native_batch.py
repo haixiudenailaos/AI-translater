@@ -9,6 +9,19 @@ import pytest
 from src.ui.translation_table_adapter import TranslationTableAdapter
 
 
+def _tk_display_available() -> bool:
+    """真实 Tk 需要显示环境；无 X 显示的 Linux CI 需要跳过。"""
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        return False
+    root.destroy()
+    return True
+
+
+pytestmark = pytest.mark.skipif(not _tk_display_available(), reason="需要可用的 Tk 显示环境")
+
+
 @pytest.fixture
 def native_table():
     root = tk.Tk()
