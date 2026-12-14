@@ -3,11 +3,18 @@
 轻小说翻译器 V1.6.5 PyInstaller 规格文件
 
 包含 TXT/EPUB 文本翻译，以及 V1.5 风格的视觉检测和在线图片翻译。
-使用 onefile 生成单个可执行文件。
+默认生成单文件便携版。Windows 可通过 -- --with-onedir 额外生成目录版。
 """
 
+import argparse
 import sys
 from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--with-onedir', action='store_true', help='额外构建 Windows 目录版')
+options = parser.parse_args()
+if options.with_onedir and sys.platform != 'win32':
+    parser.error('--with-onedir 仅适用于 Windows')
 
 # 项目根目录
 project_root = Path(SPECPATH)
@@ -161,15 +168,9 @@ a = Analysis(
 # 去除重复项
 pyz = PYZ(a.pure, a.zipped_data)
 
-# Single onefile executable.
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
-    [],
-    name='LightNovelTranslatorV1.6.5',
+# Both Windows editions share the same analysis, bundled modules and runtime hooks.
+app_name = 'LightNovelTranslatorV1.6.5'
+exe_options = dict(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -187,6 +188,20 @@ exe = EXE(
         if (project_root / 'windows.manifest').exists()
         else None
     ),
-    # 如果有图标文件，取消下面这行的注释
-    # icon='assets/icon.ico',
+)
+
+if options.with_onedir:
+    desktop = EXE(
+        pyz, a.scripts, [], exclude_binaries=True,
+        name='LightNovelTranslator', **exe_options,
+    )
+    desktop_folder = COLLECT(
+        desktop, a.binaries, a.zipfiles, a.datas,
+        name=app_name, strip=False, upx=False,
+    )
+
+# Preserve the portable download and macOS assembly path.
+exe = EXE(
+    pyz, a.scripts, a.binaries, a.zipfiles, a.datas, [],
+    name=app_name, **exe_options,
 )

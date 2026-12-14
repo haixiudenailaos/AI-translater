@@ -12,5 +12,5 @@
 
 ## Downloads
 
-- Windows: `LightNovelTranslator-1.6.5-Windows-x64.exe`
+- Windows 单文件便携版 `LightNovelTranslator-1.6.5-Windows-x64.exe`
 - macOS: `LightNovelTranslator-1.6.5-macOS.app.zip`

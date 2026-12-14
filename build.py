@@ -20,7 +20,8 @@ from src._version import __version__, display_version
 class BuildManager:
     """构建管理器"""
 
-    def __init__(self):
+    def __init__(self, *, with_onedir=False):
+        self.with_onedir = with_onedir
         self.project_root = Path(__file__).parent
         self.build_dir = self.project_root / "build"
         self.dist_dir = self.project_root / "dist"
@@ -107,6 +108,9 @@ class BuildManager:
             "--clean",  # 清理临时文件
             "--noconfirm",  # 不询问覆盖
         ]
+
+        if self.with_onedir:
+            cmd.extend(["--", "--with-onedir"])
 
         self.print_status(f"执行命令: {' '.join(cmd)}")
 
@@ -195,13 +199,17 @@ class BuildManager:
         """验证构建结果"""
         self.print_status("验证构建结果...")
 
-        # P0-1：onedir 模式下可执行文件位于 dist/<app_name>/<app_name>.exe
-        # 先在 onedir 子目录中查找，再回退到 dist 根目录（兼容旧 onefile 产物）
-        exe_files = list(self.dist_dir.glob("*/*.exe")) or list(self.dist_dir.glob("*.exe"))
-
-        if not exe_files:
-            self.print_status("未找到生成的可执行文件", "ERROR")
-            return False
+        name = f"LightNovelTranslatorV{self.display_version}"
+        if sys.platform == "win32":
+            exe_files = [self.dist_dir / f"{name}.exe"]
+            if self.with_onedir:
+                exe_files.append(self.dist_dir / name / "LightNovelTranslator.exe")
+        else:
+            exe_files = [self.dist_dir / name]
+        for expected in exe_files:
+            if not expected.is_file():
+                self.print_status(f"缺少构建产物 {expected}", "ERROR")
+                return False
 
         # 显示生成的文件信息
         self.print_status("构建成功！生成的文件:", "SUCCESS")
@@ -280,10 +288,13 @@ def main():
 
     parser.add_argument("--check-deps", action="store_true", help="仅检查构建依赖")
 
+    parser.add_argument("--with-onedir", action="store_true", help="额外构建 Windows 目录版")
     args = parser.parse_args()
+    if args.with_onedir and sys.platform != "win32":
+        parser.error("--with-onedir 仅适用于 Windows")
 
     # 创建构建管理器
-    builder = BuildManager()
+    builder = BuildManager(with_onedir=args.with_onedir)
 
     try:
         # 根据参数执行不同操作

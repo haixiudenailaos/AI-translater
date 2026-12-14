@@ -35,7 +35,7 @@ python main.py
 
 当前 CI 构建统一桌面版本：包含 TXT/EPUB 文本翻译，以及 V1.5 风格的在线 AI 图片翻译。
 
-- **Windows**: 单文件 `LightNovelTranslator-1.6.5-Windows-x64.exe`。
+- **Windows** 单文件便携版 `LightNovelTranslator-1.6.5-Windows-x64.exe`，下载后直接运行。
 - **macOS**: `LightNovelTranslator-1.6.5-macOS.app.zip`，解压后双击 `.app`。
 
 图片翻译提供两种方式：推荐的“OCR 预筛选 + 火山图生图”，以及直接处理全部图片。可在“图片翻译设置”中填写自定义 OpenAI 兼容 OCR 地址、模型和独立 Key；地址留空且已保存硅基流动 Key 时，默认使用硅基流动 PaddleOCR-VL-1.5 和该 Key。未配置可用 OCR 时，无文字图片也会进入 AI 图生图，调用次数和花销会更高。构建产物会作为 V1.6 分支推送和 Pull Request 的 GitHub Actions artifact 保存 30 天。
@@ -174,11 +174,13 @@ LightNovelTranslator-V1.6.5/
 pip install -e ".[dev]"
 pip install "pyinstaller==6.11.1"
 
-# 构建单文件桌面应用
+# 构建桌面应用
 pyinstaller translator.spec --clean --noconfirm
 ```
 
-构建会生成单文件 `dist/LightNovelTranslatorV1.6.5[.exe]`。
+Windows 默认只构建单文件便携版 `dist/LightNovelTranslatorV1.6.5.exe`。其他平台仍生成 `dist/LightNovelTranslatorV1.6.5`。
+
+如需额外构建 Windows 快速启动目录版，运行 `python build.py --with-onedir` 或 `pyinstaller translator.spec --clean --noconfirm -- --with-onedir`。分发时请保留完整的 `dist/LightNovelTranslatorV1.6.5/` 文件夹。
 
 Windows 发布构建使用 Python 3.10 和 `requirements-text-win-py310.lock.txt`。修改发布依赖后，必须在对应平台与 Python 版本执行 `python tools/generate_dependency_locks.py <target>`，并提交更新后的 hash lock。
 

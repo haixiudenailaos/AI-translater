@@ -18,10 +18,13 @@ def test_single_spec_exists_and_parses():
     assert not (PROJECT_ROOT / "translator_text.spec").exists()
 
 
-def test_spec_builds_onefile_and_includes_ai_image_workflow():
+def test_spec_defaults_to_portable_with_optional_windows_folder():
     spec = _spec_text()
-    assert "exclude_binaries=True" not in spec
-    assert "COLLECT(" not in spec
+    assert "if options.with_onedir:" in spec
+    assert "exclude_binaries=True" in spec
+    assert "COLLECT(" in spec
+    assert "name='LightNovelTranslator'" in spec
+    assert "pyz, a.scripts, a.binaries, a.zipfiles, a.datas" in spec
     assert "src.ui.image_translation_handler" in spec
     assert "src.core.image_text_translator" in spec
     assert "src.core.image_translator" in spec
@@ -39,6 +42,9 @@ def test_release_workflow_uses_single_spec():
     workflow = (PROJECT_ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
     assert "pyinstaller translator.spec --clean --noconfirm" in workflow
     assert "translator_text.spec" not in workflow
+    assert "--with-onedir" not in workflow
+    assert "Windows-x64.zip" not in workflow
+    assert "Windows-x64.exe" in workflow
 
 
 def test_spec_does_not_duplicate_src_as_data_and_disables_upx():
