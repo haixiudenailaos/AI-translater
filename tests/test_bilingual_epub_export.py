@@ -14,6 +14,7 @@ from zipfile import ZipFile
 import pytest
 from ebooklib import epub
 
+from src.application import export_job
 from src.application.export_job import ExportProgress, ExportResult
 from src.core.epub_processor import EPUBProcessor
 from src.domain.epub_export import (
@@ -635,7 +636,7 @@ def test_export_entries_preserve_pending_bilingual_terminal(monkeypatch, entrypo
     _patch_dialogs(monkeypatch, messages)
     for job_type in ("ExportJob", "TextExportJob"):
         monkeypatch.setattr(
-            controller_module,
+            export_job,
             job_type,
             lambda **_kwargs: pytest.fail("An occupied export slot must not start another worker"),
         )
@@ -682,7 +683,7 @@ def test_export_entries_recheck_slot_after_save_dialog(monkeypatch, entrypoint):
     _patch_dialogs(monkeypatch, messages)
     for job_type in ("ExportJob", "TextExportJob"):
         monkeypatch.setattr(
-            controller_module,
+            export_job,
             job_type,
             lambda **_kwargs: pytest.fail("The save dialog occupied the export slot"),
         )

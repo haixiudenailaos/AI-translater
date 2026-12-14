@@ -12,7 +12,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from ..application.autosave import (
     CLEAN,
@@ -30,8 +30,6 @@ from ..application.context_budget import (
     resolve_model_max_output_tokens,
 )
 from ..application.document_session import SessionKind
-from ..application.preflight import PreflightSeverity, build_preflight_report
-from ..application.quality_review import QualitySeverity, inspect_quality
 from ..application.term_pending_overflow import all_pending
 from ..application.translation_document import TranslationDocument
 from ..application.usage import UsageStatistics
@@ -42,8 +40,6 @@ from ..config.translation_profile import (
 from ..domain.book_consistency import USER_DISABLED_PAUSE_REASON, sync_pause_reason
 from ..domain.epub_export import EpubDocumentSnapshot
 from ..domain.glossary import GlossaryRule
-from ..domain.project import TranslationProject
-from ..domain.translation import TranslationOptions
 from ..utils.logger import get_logger
 from .file_importer import FileImporter
 from .glossary_status import GlossaryStatusCard
@@ -55,6 +51,9 @@ from .theme import COLORS, FONT_APP_BOLD, accent_button_options, apply_theme
 from .translation_controller import TranslationController
 from .translation_table_adapter import TranslationTableAdapter
 from .wrapping_row import WrappingRow
+
+if TYPE_CHECKING:
+    from ..domain.project import TranslationProject
 
 logger = get_logger(__name__)
 
@@ -2032,6 +2031,8 @@ class MainWindow:
         dialog.bind("<Destroy>", lambda _event: self.translation_table.focus_set(), add="+")
 
     def run_quality_check(self):
+        from ..application.quality_review import QualitySeverity, inspect_quality
+
         project = self._build_runtime_project()
         language = str(self.config_manager.get_app_config().get("target_language", ""))
         # getattr 回退兼容最小构造的测试替身。
@@ -2073,7 +2074,9 @@ class MainWindow:
         else:
             self.update_status(f"质检完成，词形/分词待人工复核 {report.glossary_review_lines} 行")
 
-    def _build_runtime_project(self) -> TranslationProject:
+    def _build_runtime_project(self) -> "TranslationProject":
+        from ..domain.project import TranslationProject
+
         source_lines = self._document.source_lines()
         target_lines = self._document.target_lines()
         source_path = getattr(getattr(self, "file_importer", None), "current_source_path", None)
@@ -2129,6 +2132,9 @@ class MainWindow:
             project.manually_edited_indices.clear()
         app_config = self.config_manager.get_app_config()
         api_config = self.config_manager.get_api_config(load_secret=False)
+        from ..application.preflight import PreflightSeverity, build_preflight_report
+        from ..domain.translation import TranslationOptions
+
         options = TranslationOptions(
             target_language=str(app_config.get("target_language", "")),
             model_name=str(api_config.get("model_name", "")),

@@ -39,7 +39,10 @@ def run_isolated(script):
 @pytest.mark.parametrize(
     ("statement", "excluded"),
     [
-        ("import main", ["src.bootstrap", "src.config.config_manager", "sqlite3"]),
+        (
+            "import main",
+            ["src.bootstrap", "src.config.config_manager", "sqlite3", "logging.handlers"],
+        ),
         (
             "from src.config.translation_profile import build_queue_policy_from_app_config\n"
             "policy = build_queue_policy_from_app_config({})\n"
@@ -48,7 +51,16 @@ def run_isolated(script):
         ),
         (
             "import src.ui.main_window",
-            ["src.core.epub_processor", "src.core.queue_scheduler", "src.core.translator", "httpx"],
+            [
+                "src.core.epub_processor",
+                "src.core.queue_scheduler",
+                "src.core.translator",
+                "httpx",
+                "src.application.preflight",
+                "src.application.quality_review",
+                "src.application.export_job",
+                "src.domain.project",
+            ],
         ),
     ],
 )

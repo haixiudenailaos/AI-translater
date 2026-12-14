@@ -12,7 +12,7 @@ import uuid
 from collections import deque
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any, Callable, List, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, List, Tuple, cast
 
 from ..application.error_handling import (
     ActionableError,
@@ -22,7 +22,6 @@ from ..application.error_handling import (
     log_classified_error,
     make_correlation_id,
 )
-from ..application.export_job import ExportJob, ExportProgress, ExportResult, TextExportJob
 from ..application.translation_admission import ADMISSION_DENIAL_MARKER
 from ..application.translation_document import TranslationDocument
 from ..application.translation_events import (
@@ -56,6 +55,9 @@ from .export_helpers import (
 from .tk_event_pump import TkTranslationEventPump
 from .translation_event_mailbox import TranslationEventMailbox
 from .translation_table_adapter import TranslationTableAdapter
+
+if TYPE_CHECKING:
+    from ..application.export_job import ExportJob, TextExportJob
 
 logger = get_logger(__name__)
 
@@ -2504,6 +2506,8 @@ class TranslationController:
         if self._export_is_running():
             messagebox.showinfo("导出进行中", "已有导出或保存任务正在处理，请稍后再试。")
             return False
+        from ..application.export_job import TextExportJob
+
         job = TextExportJob(
             output_path=output_path,
             build_content=build_content,
@@ -2573,6 +2577,8 @@ class TranslationController:
                     image_map,
                     image_text_map,
                 )
+
+            from ..application.export_job import ExportJob
 
             self._export_job = ExportJob(
                 output_path=Path(out_path),
@@ -2682,6 +2688,8 @@ class TranslationController:
             )
 
         try:
+            from ..application.export_job import ExportJob
+
             job = ExportJob(
                 output_path=output_path,
                 save_mapping=None,
@@ -2739,6 +2747,8 @@ class TranslationController:
         job = self._export_job
         if job is None:
             return
+        from ..application.export_job import ExportProgress, ExportResult
+
         terminal = False
         for event in job.drain_events():
             same_session = self._export_belongs_to_current_session()

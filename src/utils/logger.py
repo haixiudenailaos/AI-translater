@@ -6,10 +6,12 @@
 
 import logging
 import sys
-from logging.handlers import RotatingFileHandler
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .log_sanitizer import sanitize_for_log
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 # 是否已显式初始化。R2-BUG-021：get_logger 不再隐式调用 setup_logging，
 # 避免在 AppPaths 生效前把日志目录固定为 ./logs。
@@ -69,6 +71,9 @@ def setup_logging(
     global _initialized
     if _initialized:
         return
+    from logging.handlers import RotatingFileHandler
+    from pathlib import Path
+
     _initialized = True
 
     root = logging.getLogger()
