@@ -1,18 +1,40 @@
 """UXF-007: translation preflight summaries without UI dependencies."""
 
+import math
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Iterable
 
+from ..config.translation_profile import DEFAULT_TRANSLATION_INPUT_TOKENS
 from ..domain.project import TranslationProject
 from ..domain.translation import TranslationOptions
+from ..domain.translation_policy import ResolvedContextBudget
+from ..utils.token_estimator import estimate_tokens
+from .batch_planner import compute_protocol_overhead, plan_batches
+from .context_budget import resolve_model_context_tokens, resolve_standard_budget
+from .translation_prompt import hunyuan_user_prompt, translation_system_prompt
 
 
 class PreflightSeverity(str, Enum):
     INFO = "info"
     WARNING = "warning"
     ERROR = "error"
+
+
+def _private_price_number(value: object) -> float | None:
+    """Legacy preflight accepts numeric or string prices; invalid stays unknown."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number < 0:
+        return None
+    return number
 
 
 @dataclass(frozen=True)
@@ -58,18 +80,47 @@ def build_preflight_report(
     input_price_per_million: float | None = None,
     output_price_per_million: float | None = None,
     long_line_threshold: int = 2_000,
+    selected_indices: Iterable[int] | None = None,
+    budget: ResolvedContextBudget | None = None,
+    base_prompt: str = "",
+    is_hunyuan: bool = False,
 ) -> PreflightReport:
     """Summarize a proposed translation without exposing sensitive source text."""
-    pending = project.get_pending_indices()
-    source_characters = sum(len(project.original_lines[index]) for index in pending)
-    # A conservative, provider-neutral estimate. Provider tokenizers can replace it later.
-    input_tokens = (source_characters + 3) // 4
-    output_tokens = input_tokens
+    lines = project.original_lines
+    if selected_indices is None:
+        pending = project.get_pending_indices()
+    else:
+        # Explicit selections may include already translated or manually edited rows.
+        pending = tuple(
+            index
+            for index in dict.fromkeys(selected_indices)
+            if 0 <= index < len(lines) and lines[index].strip()
+        )
+
+    # Stable preview, before dynamic glossary injection, retries and cache lookups.
+    budget = budget or resolve_standard_budget(
+        configured_input_budget=DEFAULT_TRANSLATION_INPUT_TOKENS,
+        model_context_tokens=resolve_model_context_tokens(None),
+        max_batch_lines=options.batch_size,
+    )
+    protocol = compute_protocol_overhead(
+        "" if is_hunyuan else translation_system_prompt(options.target_language, base_prompt, "")
+    )
+    batches = plan_batches(lines, pending, budget=budget, protocol=protocol)
+    if is_hunyuan:
+        input_tokens = output_tokens = 0
+        for batch in batches:
+            content = "\n".join(batch.source_lines)
+            input_tokens += estimate_tokens(hunyuan_user_prompt(options.target_language, content))
+            output_tokens += estimate_tokens(content)
+    else:
+        input_tokens = sum(batch.estimated_input_tokens for batch in batches)
+        output_tokens = sum(batch.estimated_output_basis_tokens for batch in batches)
     estimated_cost = None
-    if input_price_per_million is not None and output_price_per_million is not None:
-        estimated_cost = (
-            input_tokens * input_price_per_million + output_tokens * output_price_per_million
-        ) / 1_000_000
+    input_price = _private_price_number(input_price_per_million)
+    output_price = _private_price_number(output_price_per_million)
+    if input_price is not None and output_price is not None:
+        estimated_cost = (input_tokens * input_price + output_tokens * output_price) / 1_000_000
 
     issues: list[PreflightIssue] = []
     long_lines = tuple(

@@ -436,6 +436,41 @@ def test_inline_image_caption_does_not_invalidate_original_text(tmp_path, tmp_ap
         assert _targets(chapter)
 
 
+def test_image_report_matches_actual_plain_and_bilingual_exports(tmp_path, tmp_app_paths):
+    import base64
+
+    source = _write_epub(
+        tmp_path / "report.epub",
+        [("chapter1", '<p>插圖文字<img src="../Images/pic.png"/></p>')],
+        images={"Images/pic.png": _PNG_1PX},
+    )
+    processor = EPUBProcessor(app_paths=tmp_app_paths)
+    directory = Path(processor.import_epub(str(source))["mapping_dir"])
+    originals, _ = load_content_mapping(str(directory))
+    targets = _translated_targets(originals)
+    processor.save_translations(str(directory), targets)
+    snapshot = _snapshot(source, directory, originals, targets)
+    (directory / "replacement.png").write_bytes(
+        base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGNkYPjPwMDAxAAGAAsfAQMU4wsAAAAAAElFTkSuQmCC"
+        )
+    )
+    images = {"Images/pic.png": "replacement.png", "Images/missing.png": "missing.png"}
+    for mode in ("plain", "bilingual"):
+        output = tmp_path / f"{mode}.epub"
+        options = (
+            dict(options=_bilingual_options(), snapshot=snapshot) if mode == "bilingual" else {}
+        )
+        export_epub(str(directory), str(output), images, None, **options)
+        with ZipFile(output) as archive:
+            chapter = _document(archive, "Text/chapter1.xhtml")
+            assert any(n.get("src", "").endswith("replacement.png") for n in chapter.iter())
+            assert bool(_targets(chapter)) == (mode == "bilingual")
+        report = json.loads((directory / "image_export_report.json").read_text(encoding="utf8"))
+        assert report["items"]["Images/pic.png"]["status"] == "已替换"
+        assert report["items"]["Images/missing.png"]["status"] == "本地文件不存在"
+
+
 def test_plain_export_does_not_mark_image_captions(tmp_path, tmp_app_paths):
     source = _write_epub(
         tmp_path / "plain-image.epub",

@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Any
 
 
-def load_image_translation_result(mapping_dir: Path) -> dict[str, str] | None:
+def load_image_translation_result(
+    mapping_dir: Path, *, target_language: str = ""
+) -> dict[str, str] | None:
     """加载图片翻译结果映射。
 
     兼容两种格式：
@@ -35,6 +37,14 @@ def load_image_translation_result(mapping_dir: Path) -> dict[str, str] | None:
         文件不存在或解析失败返回 ``None``。
     """
     result_file = mapping_dir / "image_translation_result.json"
+    # New records are authoritative even when publishing the JSON was interrupted.
+    # Legacy books without a workflow database retain the historical JSON reader.
+    from ..infrastructure.image_result_store import ImageResultStore
+
+    if target_language and ImageResultStore(mapping_dir).path.is_file():
+        from ..application.image_workflow import ImageWorkflowService
+
+        return ImageWorkflowService(mapping_dir).manifest_map(target_language)
     if not result_file.exists():
         return None
     try:
@@ -44,6 +54,17 @@ def load_image_translation_result(mapping_dir: Path) -> dict[str, str] | None:
         return None
     # R2-BUG-018：兼容新旧格式
     if isinstance(raw, dict) and "result_map" in raw:
+        from ..application.image_workflow import source_version_for
+        from ..domain.glossary import normalize_target_language
+
+        if raw.get("source_version") and raw["source_version"] != source_version_for(mapping_dir):
+            return None
+        if (
+            target_language
+            and raw.get("target_language")
+            and raw["target_language"] != normalize_target_language(target_language)
+        ):
+            return None
         result_map = raw["result_map"]
         if isinstance(result_map, dict):
             return {str(k): str(v) for k, v in result_map.items()}

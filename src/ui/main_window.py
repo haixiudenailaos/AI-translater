@@ -8,7 +8,8 @@ import hashlib
 import queue
 import threading
 import tkinter as tk
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -28,12 +29,17 @@ from ..application.context_budget import (
     resolve_long_budget,
     resolve_model_context_tokens,
     resolve_model_max_output_tokens,
+    resolve_standard_budget,
 )
 from ..application.document_session import SessionKind
 from ..application.term_pending_overflow import all_pending
 from ..application.translation_document import TranslationDocument
 from ..application.usage import UsageStatistics
 from ..config.translation_profile import (
+    DEFAULT_TRANSLATION_BATCH_LINES,
+    DEFAULT_TRANSLATION_INPUT_TOKENS,
+    MAX_STABLE_TRANSLATION_BATCH_LINES,
+    MAX_STABLE_TRANSLATION_INPUT_TOKENS,
     SMALL_MODEL_MODE_CONFIG_KEY,
     build_queue_policy_from_app_config,
 )
@@ -54,6 +60,7 @@ from .wrapping_row import WrappingRow
 
 if TYPE_CHECKING:
     from ..domain.project import TranslationProject
+    from ..domain.translation_policy import ResolvedContextBudget
 
 logger = get_logger(__name__)
 
@@ -268,7 +275,36 @@ class MainWindow:
         self._unsaved_edits = False
         self._review_filter_var = tk.StringVar(value="全部")
         self._quality_issue_items: set[str] | None = None
+        # Q1 质检中心：本地检查 runner、最近报告与单例窗口状态。
+        self._quality_check_generation = 0
+        self._quality_checking = False
+        self._quality_check_runner = None
+        self._quality_check_poll_id = None
+        self._quality_last_result = None
+        self._quality_interruption: str | None = None
+        self._quality_write_pending = None
+        self._quality_refresh_rules = False
+        self._quality_window = None
+        self._quality_locate_restore = None
+        self._quality_memory_store = None
+        self._quality_persistent_store = None
+        self._quality_pending_changed_rows: set[str] = set()
+        self._quality_refresh_after_id = None
+        self._quality_preserve_selection = False
+        # Q3 定向重译：串行语言组、当前活动组与逐行复检报告。
+        self._quality_retranslation_plan = None
+        self._quality_retranslation_queue: list[Any] = []
+        self._quality_retranslation_active = None
+        self._quality_retranslation_results = None
+        self._quality_retranslation_busy = False
+        self._quality_retranslation_identity = None
+        self._last_quality_retranslation_report = None
+        self._series_window = None
+        self._image_review_window = None
+        self._image_review_worker = None
         self._last_preflight_report = None
+        self._last_cost_preview = None
+        self._usage_ledger = None
         self._usage_statistics = UsageStatistics()
         self._last_usage_snapshot: dict[str, int | float] = {}
         self._search_var = tk.StringVar()
@@ -323,6 +359,9 @@ class MainWindow:
             busy_state_updater=self._set_image_translation_busy,
         )
 
+        self.image_handler.usage_ledger_provider = self._get_usage_ledger
+        self.image_handler.book_id_provider = self._current_series_book_id
+
         # 导入确认后直接运行 V1.5 智能检测流程。
         self.file_importer.image_translation_starter = lambda: (
             self.image_handler.start_default_image_translation()
@@ -366,11 +405,14 @@ class MainWindow:
             capture_export_snapshot=self.capture_epub_export_snapshot,
             get_session_id=lambda: self.file_importer.session.session_id,
             get_chapter_ids=lambda: tuple(self.file_importer.session.line_chapter_ids or ()),
+            on_document_rows_changed=self._on_quality_row_indices_changed,
         )
         # S1-5/S2-3：真实提交的消费描述符进入本书同代保存缓冲；
         # 运行数据库由 BookRegistry/BookContext 提供，不再写旧 JSON。
         self.translation_controller.feature_availability = self.feature_availability
         self.translation_controller.usage_sink = _BookUsageSink(self)
+        self.translation_controller.usage_ledger_provider = self._get_usage_ledger
+        self.translation_controller.series_rules_provider = self._series_rules_for_book
         self.translation_controller.get_book_context = lambda: getattr(self, "_book_context", None)
         self.translation_controller._term_run_start_callback = self._on_text_run_start
         self.translation_controller._term_run_finished_callback = self._on_text_run_finished
@@ -608,16 +650,21 @@ class MainWindow:
             label="继续翻译", accelerator="F6", command=self._continue_translation
         )
         self.project_menu.add_command(label="运行质检", command=self.run_quality_check)
+        self.project_menu.add_command(label="查看最近报告", command=self.open_quality_window)
         self.project_menu.add_command(
             label="图片翻译...", command=lambda: self.image_handler.start_image_translation()
         )
+        self.project_menu.add_command(label="图片结果…", command=self.open_image_review_window)
         self._project_ai_image_action_index = self.project_menu.index("end")
         menu_bar.add_cascade(label="项目", menu=self.project_menu)
 
         tools_menu = tk.Menu(menu_bar, tearoff=0)
         tools_menu.add_command(label="批量翻译队列...", command=self.open_concurrent)
         tools_menu.add_command(label="术语库", command=self.open_glossary)
+        tools_menu.add_command(label="系列术语库…", command=self.open_series_window)
         tools_menu.add_command(label="本书术语复检", command=self.run_book_term_recheck)
+        tools_menu.add_command(label="本书预算控制…", command=self.configure_book_budget)
+        tools_menu.add_command(label="本书请求明细与对账…", command=self.open_usage_details)
         # §4.1.1：显式保存并让出写占用，让队列任务继续。
         tools_menu.add_command(
             label="保存并让出书籍写入权限…", command=self.save_and_yield_book_write
@@ -883,6 +930,7 @@ class MainWindow:
         self.export_epub_btn.pack(side=tk.LEFT, padx=(0, 8))
         self.more_actions_menu = tk.Menu(right_control, tearoff=0)
         self.more_actions_menu.add_command(label="运行质检", command=self.run_quality_check)
+        self.more_actions_menu.add_command(label="查看最近报告", command=self.open_quality_window)
         self.more_actions_menu.add_command(
             label="图片翻译...", command=lambda: self.image_handler.start_image_translation()
         )
@@ -1066,6 +1114,7 @@ class MainWindow:
         # 防止旧翻译任务的迟到事件写入新文档的行索引。
         if hasattr(self, "translation_controller"):
             self.translation_controller.invalidate_session()
+        self._reset_quality_state_for_document_change()
 
         self._table_load_generation += 1
         generation = self._table_load_generation
@@ -1415,6 +1464,10 @@ class MainWindow:
         self.refresh_action_state()
         if col_idx in (1, 2):
             self._schedule_word_count_refresh()
+        if row_index is not None:
+            self._notify_quality_context_changed(row_index)
+        else:
+            self._notify_quality_context_changed()
         # 只有真实人工编辑译文才可能学习术语；撤销/重做/程序写回不学习。
         if source == "user_edit" and col_idx == 2 and old_value != value and row_index is not None:
             self._on_manual_target_edit(row_index, old_value, value)
@@ -1871,25 +1924,10 @@ class MainWindow:
 
     def apply_review_filter(self):
         mode = self._review_filter_var.get()
-        # P1-6：按 _all_items 原始顺序重建 treeview，确保筛选恢复后行序正确。
-        # 旧实现只 reattach 刚恢复可见的行到 "end"，导致它们追加到已显示行
-        # 的末尾——例如 _all_items=[A,B,C,D,E]，先隐藏 B 和 D 再恢复全部，
-        # 结果变成 [A,C,E,B,D] 而非 [A,B,C,D,E]。
-        # 新实现清空 _hidden_items 后逐项按 _all_items 顺序 reattach/detach，
-        # 每个可见项 reattach 到 "end" 时自然按原始顺序追加。
-        # P2-4：用 _row_values_cache 替代逐行 table.item()——后者每次都要
-        # 走 Tcl 解释器，5000+ 行的文档筛选会引入 200ms+ 卡顿。
-        # 缓存在 _load_table_chunk 填充、_apply_cell_value 同步更新。
-        # PERF-6c：只对可见性发生变化的行调用 reattach/detach，避免对
-        # 已经处于正确可见状态的行发起冗余 Tcl 调用。
-        previously_hidden = set(self._hidden_items)
-        self._hidden_items.clear()
-        # P2-4：getattr 兜底——测试用 __new__ 跳过 __init__ 时不设此属性。
+        # 从第一条重新显示的行开始按文档顺序重新挂接后缀，避免将它排到已有行之后。
+        # 可见性不变时不调用 Tk，读取行值优先使用编辑时同步的缓存。
+        reorder_suffix = False
         cache = getattr(self, "_row_values_cache", None) or {}
-        # 当筛选模式与上次不同时，所有行的可见性都可能变化，需要全量
-        # reattach 以保证顺序正确；模式相同时可跳过未变化的行。
-        mode_changed = getattr(self, "_last_review_filter_mode", None) != mode
-        self._last_review_filter_mode = mode
         for item in self._all_items:
             cached = cache.get(item)
             if cached is None:
@@ -1910,16 +1948,15 @@ class MainWindow:
                     if quality_items is not None
                     else bool(source and (not target or source == target))
                 )
-            was_hidden = item in previously_hidden
             if visible:
-                # PERF-6c：模式未变且原本可见时跳过冗余 reattach
-                if mode_changed or was_hidden:
+                if item in self._hidden_items:
+                    self._hidden_items.remove(item)
+                    reorder_suffix = True
+                if reorder_suffix:
                     self.translation_table.reattach(item, "", "end")
-            else:
+            elif item not in self._hidden_items:
                 self._hidden_items.add(item)
-                # PERF-6c：原本已隐藏且模式未变时跳过冗余 detach
-                if mode_changed or not was_hidden:
-                    self.translation_table.detach(item)
+                self.translation_table.detach(item)
 
     def clear_selected_translations(self):
         selected = self.translation_table.selection()
@@ -2030,49 +2067,1856 @@ class MainWindow:
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
         dialog.bind("<Destroy>", lambda _event: self.translation_table.focus_set(), add="+")
 
-    def run_quality_check(self):
-        from ..application.quality_review import QualitySeverity, inspect_quality
+    def _quality_failure(self, message: str) -> None:
+        self._quality_checking = False
+        self._quality_preserve_selection = False
+        self._quality_interruption = message or "未知错误"
+        self.update_status(f"质检失败：{self._quality_interruption}")
+        window = MainWindow._live_quality_window(self)
+        if window is not None:
+            window.show_error(getattr(self, "_quality_check_generation", 0), message)
 
-        project = self._build_runtime_project()
-        language = str(self.config_manager.get_app_config().get("target_language", ""))
-        # getattr 回退兼容最小构造的测试替身。
-        rules_getter = getattr(self, "_effective_glossary_rules", None)
-        raw_rules: object = rules_getter() if callable(rules_getter) else ()
-        glossary_terms: tuple[GlossaryRule, ...] = (
-            cast("tuple[GlossaryRule, ...]", raw_rules)
-            if callable(rules_getter)
-            else self.config_manager.get_glossary_rules(language)
-        )
-        report = inspect_quality(
-            project,
-            glossary_terms=glossary_terms,
-            target_language=language,
-        )
-        issues = []
-        for issue in report.issues:
-            item = self._table_adapter.item_id(issue.line_index)
-            if (
-                item is not None
-                and issue.severity is not QualitySeverity.INFO
-                and item not in issues
+    def _try_quality_snapshot(self):
+        try:
+            return MainWindow._capture_quality_snapshot(self)
+        except Exception as exc:
+            # Never report a clean inspection when the book's rules were unreadable.
+            if getattr(self, "_quality_checking", False):
+                self.cancel_quality_check()
+            MainWindow._quality_failure(self, f"无法读取正文或术语规则，请修复后重试。{exc}")
+            return None
+
+    def run_quality_check(self):
+        if getattr(self, "_quality_write_pending", None) is not None:
+            self.update_status("正在保存质检处理状态，请稍后再检查。")
+            return None
+        if getattr(self, "_table_loading", False):
+            self.update_status("内容仍在加载，请稍后再运行质检")
+            return None
+        snapshot = MainWindow._try_quality_snapshot(self)
+        if snapshot is None:
+            return None
+        if not snapshot.rows:
+            self.update_status("请先导入书籍或文本后再运行质检")
+            window = MainWindow._live_quality_window(self)
+            if window is not None:
+                window.refresh_context_state()
+            return None
+        self._quality_refresh_rules = False
+        self._quality_interruption = None
+        pending_rows = getattr(self, "_quality_pending_changed_rows", None)
+        if isinstance(pending_rows, set):
+            pending_rows.clear()
+        after = getattr(getattr(self, "root", None), "after", None)
+        if not callable(after):
+            # 最小构造的测试替身或同步调用环境：直接执行纯检查。
+            from ..application.quality_session import QualitySession
+
+            session = QualitySession(store=MainWindow._quality_store_for_snapshot(self, snapshot))
+            report = session.inspect(snapshot)
+            generation = getattr(self, "_quality_check_generation", 0) + 1
+            self._quality_check_generation = generation
+            self._quality_checking = False
+            self._quality_preserve_selection = False
+            self._quality_last_result = (generation, snapshot, report)
+            MainWindow._apply_quality_report(self, snapshot, report)
+            window = MainWindow._live_quality_window(self)
+            if window is not None:
+                window.show_result(generation, snapshot, report)
+            return report
+        runner = MainWindow._quality_runner(self)
+        from ..application.quality_session import QualitySession
+
+        session = QualitySession(store=MainWindow._quality_store_for_snapshot(self, snapshot))
+        generation = runner.start(snapshot, session=session)
+        self._quality_check_generation = generation
+        self._quality_checking = True
+        self._quality_preserve_selection = False
+        window = MainWindow._live_quality_window(self)
+        if window is not None:
+            window.show_checking(generation)
+        self.update_status("正在执行本地质检…")
+        MainWindow._schedule_quality_poll(self)
+        return None
+
+    def _quality_runner(self):
+        runner = getattr(self, "_quality_check_runner", None)
+        if runner is None:
+            from ..application.quality_session import QualityCheckRunner
+
+            runner = QualityCheckRunner()
+            self._quality_check_runner = runner
+        return runner
+
+    def _live_quality_window(self):
+        window = getattr(self, "_quality_window", None)
+        if window is None:
+            return None
+        try:
+            if window.is_alive():
+                return window
+        except Exception:  # noqa: BLE001
+            pass
+        self._quality_window = None
+        return None
+
+    def _schedule_quality_poll(self):
+        if getattr(self, "_closed", False):
+            return
+        if getattr(self, "_quality_check_poll_id", None) is not None:
+            return
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        after = getattr(root, "after", None)
+        if not callable(after):
+            return
+        try:
+            self._quality_check_poll_id = after(25, self._poll_quality_check)
+        except Exception:  # noqa: BLE001
+            self._quality_check_poll_id = None
+
+    def _poll_quality_check(self):
+        self._quality_check_poll_id = None
+        if getattr(self, "_closed", False):
+            return
+        runner = getattr(self, "_quality_check_runner", None)
+        if runner is None:
+            return
+        try:
+            outcome = runner.take_latest()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("读取质检结果失败: %s", exc)
+            outcome = None
+        if outcome is not None and outcome.generation == self._quality_check_generation:
+            generation = outcome.generation
+            window = self._live_quality_window()
+            preserve_selection = bool(getattr(self, "_quality_preserve_selection", False))
+            self._quality_checking = False
+            self._quality_preserve_selection = False
+            if outcome.report is not None and outcome.snapshot is not None:
+                if not self._quality_snapshot_is_current(outcome.snapshot):
+                    self._quality_failure("正文、语言或术语已变化，已丢弃过期结果，请重新检查。")
+                else:
+                    self._quality_last_result = (generation, outcome.snapshot, outcome.report)
+                    MainWindow._apply_quality_report(
+                        self,
+                        outcome.snapshot,
+                        outcome.report,
+                        preserve_selection=preserve_selection,
+                    )
+                    if window is not None:
+                        window.show_result(
+                            generation,
+                            outcome.snapshot,
+                            outcome.report,
+                            preserve_selection=preserve_selection,
+                        )
+            elif outcome.cancelled:
+                self._quality_interruption = ""
+                if window is not None:
+                    window.show_cancelled(generation)
+            else:
+                self._quality_failure(outcome.error_message)
+        if runner.latest_pending:
+            self._schedule_quality_poll()
+        else:
+            self._quality_checking = False
+            if getattr(self, "_quality_pending_changed_rows", None) and not getattr(
+                self, "_closed", False
             ):
-                issues.append(item)
-        self._quality_issue_items = set(issues)
+                MainWindow._schedule_quality_incremental_refresh(self)
+
+    def cancel_quality_check(self):
+        runner = getattr(self, "_quality_check_runner", None)
+        if runner is not None:
+            try:
+                generation = runner.cancel()
+            except Exception:  # noqa: BLE001
+                generation = getattr(self, "_quality_check_generation", 0) + 1
+        else:
+            generation = getattr(self, "_quality_check_generation", 0) + 1
+        self._quality_check_generation = generation
+        self._quality_checking = False
+        poll_id = getattr(self, "_quality_check_poll_id", None)
+        if poll_id is not None:
+            root = getattr(self, "root", None)
+            cancel = getattr(root, "after_cancel", None)
+            if callable(cancel):
+                try:
+                    cancel(poll_id)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._quality_check_poll_id = None
+        pending = getattr(self, "_quality_pending_changed_rows", None)
+        if pending is not None:
+            pending.clear()
+        self._quality_refresh_rules = False
+        self._quality_interruption = ""
+        window = self._live_quality_window()
+        if window is not None:
+            window.show_cancelled(generation)
+        self.update_status("已取消质检")
+
+    def _capture_quality_snapshot(self):
+        from ..application.quality_session import ReviewRow, ReviewSnapshot
+        from ..application.translation_document import derive_row_id
+        from ..domain.glossary import normalize_target_language
+
+        language = MainWindow._current_quality_language(self)
+        session = getattr(getattr(self, "file_importer", None), "session", None)
+        context_getter = getattr(self, "_current_book_context", None)
+        context = context_getter() if callable(context_getter) else None
+        book_id = str(getattr(context, "book_id", "") or getattr(session, "book_id", "") or "")
+        session_id = str(getattr(session, "session_id", "") or "")
+        document = getattr(self, "_document", None)
+        rows: list[Any] = []
+        if document is not None:
+            chapter_ids = list(getattr(session, "line_chapter_ids", ()) or ())
+            if len(chapter_ids) != document.row_count:
+                chapter_ids = []
+            for index in range(document.row_count):
+                row = document.row(index)
+                rows.append(
+                    ReviewRow(
+                        row_id=row.row_id,
+                        line_index=index,
+                        chapter_id=chapter_ids[index] if chapter_ids else "",
+                        source=row.source,
+                        target=row.target,
+                        language=row.target_language,
+                        manually_edited=row.manually_edited,
+                        edit_revision=row.edit_revision,
+                        metadata_revision=row.metadata_revision,
+                    )
+                )
+            document_version = document.version
+        else:
+            project_getter = getattr(self, "_build_runtime_project", None)
+            project = project_getter() if callable(project_getter) else None
+            if project is None:
+                return None
+            project_language = getattr(
+                getattr(project, "model_snapshot", None), "target_language", ""
+            )
+            if not language and isinstance(project_language, str):
+                language = project_language
+            chapter_ids = list(getattr(project, "line_chapter_ids", ()) or ())
+            source_lines = list(getattr(project, "original_lines", ()) or ())
+            target_lines = list(getattr(project, "translated_lines", ()) or ())
+            if len(chapter_ids) != len(source_lines):
+                chapter_ids = []
+            manually_edited = set(getattr(project, "manually_edited_indices", ()) or ())
+            for index, source in enumerate(source_lines):
+                chapter_id = chapter_ids[index] if chapter_ids else ""
+                rows.append(
+                    ReviewRow(
+                        row_id=derive_row_id(index, source, chapter_id),
+                        line_index=index,
+                        chapter_id=chapter_id,
+                        source=source,
+                        target=target_lines[index] if index < len(target_lines) else "",
+                        manually_edited=index in manually_edited,
+                    )
+                )
+            document_version = 0
+        languages: set[str] = set()
+        if language.strip():
+            languages.add(normalize_target_language(language))
+        for row_language in {row.language for row in rows if row.language}:
+            if row_language.strip():
+                languages.add(normalize_target_language(row_language))
+        if not languages:
+            languages.add("")
+        rules_by_language = tuple(
+            (lang, MainWindow._quality_rules_for_language(self, lang)) for lang in sorted(languages)
+        )
+        return ReviewSnapshot(
+            book_id=book_id,
+            session_id=session_id,
+            document_version=document_version,
+            language=language,
+            rows=tuple(rows),
+            rules_by_language=rules_by_language,
+        )
+
+    def _current_quality_language(self) -> str:
+        config_manager = getattr(self, "config_manager", None)
+        getter = getattr(config_manager, "get_app_config", None)
+        app_config: Any = {}
+        if callable(getter):
+            try:
+                app_config = getter() or {}
+            except Exception:  # noqa: BLE001
+                app_config = {}
+        if hasattr(app_config, "get"):
+            try:
+                value = app_config.get("target_language", "")
+                if isinstance(value, str):
+                    return value
+            except Exception:  # noqa: BLE001
+                pass
+        return ""
+
+    def _quality_rules_for_language(self, language: str) -> tuple[GlossaryRule, ...]:
+        getter = getattr(self, "_effective_glossary_rules", None)
+        if callable(getter):
+            try:
+                rules = getter(language)
+            except TypeError:
+                # Older adapters expose a zero-argument callback.
+                from inspect import signature
+
+                if signature(getter).parameters:
+                    raise
+                rules = getter()
+        else:
+            getter = getattr(getattr(self, "config_manager", None), "get_glossary_rules", None)
+            rules = getter(language) if callable(getter) else ()
+        if not isinstance(rules, Iterable):
+            raise TypeError("未能读取术语规则")
+        return tuple(rule for rule in rules if isinstance(rule, GlossaryRule))
+
+    def _current_quality_rules_digest(self, snapshot=None) -> str:
+        from ..application.quality_session import rules_digest_for
+        from ..domain.glossary import normalize_target_language
+
+        last = getattr(self, "_quality_last_result", None)
+        if snapshot is None and last is not None:
+            snapshot = last[1]
+        languages = {key for key, _ in getattr(snapshot, "rules_by_language", ())}
+        default = normalize_target_language(MainWindow._current_quality_language(self))
+        if default or not languages:
+            languages.add(default)
+        pairs = tuple(
+            (language, MainWindow._quality_rules_for_language(self, language))
+            for language in sorted(languages)
+        )
+        return rules_digest_for(pairs)
+
+    def _quality_snapshot_is_current(self, snapshot) -> bool:
+        try:
+            context = self._quality_context_state(snapshot)
+        except Exception as exc:
+            logger.warning("无法核验质检报告：%s", exc)
+            return False
+        return not context["loading"] and snapshot.identity == context["identity"]
+
+    def _quality_context_state(self, snapshot=None) -> dict[str, object]:
+        from ..domain.glossary import normalize_target_language
+
+        document = getattr(self, "_document", None)
+        session = getattr(getattr(self, "file_importer", None), "session", None)
+        project_getter = getattr(self, "_build_runtime_project", None)
+        project = None
+        if document is None and callable(project_getter):
+            try:
+                project = project_getter()
+            except Exception:  # noqa: BLE001
+                project = None
+        row_count = (
+            document.row_count
+            if document is not None
+            else len(getattr(project, "original_lines", ()) or ())
+        )
+        has_book = session is not None or row_count > 0
+        document_version = document.version if document is not None else 0
+        context_getter = getattr(self, "_current_book_context", None)
+        context = context_getter() if callable(context_getter) else None
+        book_id = str(getattr(context, "book_id", "") or getattr(session, "book_id", "") or "")
+        session_id = str(getattr(session, "session_id", "") or "")
+        language = MainWindow._current_quality_language(self)
+        source_path = getattr(getattr(self, "file_importer", None), "current_source_path", None)
+        if source_path:
+            book_label = Path(str(source_path)).stem or Path(str(source_path)).name
+        elif row_count:
+            book_label = "临时文本"
+        else:
+            book_label = "当前书籍"
+        return {
+            "book_label": book_label,
+            "language": language,
+            "language_label": language or "未设置目标语言",
+            "has_book": bool(has_book),
+            "loading": bool(getattr(self, "_table_loading", False)),
+            "disposition_persistent": MainWindow._quality_disposition_persistent(self),
+            "saving": getattr(self, "_quality_write_pending", None) is not None,
+            "identity": (
+                book_id,
+                session_id,
+                document_version,
+                normalize_target_language(language),
+                MainWindow._current_quality_rules_digest(self, snapshot),
+            ),
+        }
+
+    def _apply_quality_report(self, snapshot, report, *, preserve_selection=False):
+        document = getattr(self, "_document", None)
+        adapter = getattr(self, "_table_adapter", None)
+        items: set[str] = set()
+        first_item = None
+        # issue_findings excludes INFO and processed findings in a single pass.
+        for finding in report.issue_findings:
+            item = None
+            if document is not None and adapter is not None:
+                index = document.find_row_index(finding.row_id)
+                if index >= 0:
+                    item = adapter.item_id(index)
+            elif adapter is not None:
+                item = adapter.item_id(finding.line_index)
+            if item is None:
+                continue
+            items.add(item)
+            if first_item is None:
+                first_item = item
+        self._quality_issue_items = items
+        if preserve_selection:
+            # Automatic checks must not jump to the first issue during editing or translation.
+            review_filter = getattr(self, "_review_filter_var", None)
+            if review_filter is not None and review_filter.get() == "质检问题":
+                self.apply_review_filter()
+            return
         # 新手指导：通知质检已接触，不自动把总状态改为 completed
         onboarding = getattr(self, "onboarding", None)
         if onboarding is not None:
-            onboarding.notify("quality_check_run", issue_count=len(issues))
-        if issues:
-            self._review_filter_var.set("质检问题")
+            onboarding.notify("quality_check_run", issue_count=len(items))
+        if items:
+            review_filter = getattr(self, "_review_filter_var", None)
+            if review_filter is not None and hasattr(review_filter, "set"):
+                review_filter.set("质检问题")
             self.apply_review_filter()
-            self.translation_table.selection_set(issues[0])
-            self.translation_table.see(issues[0])
+            if first_item is not None and first_item in self._quality_issue_items:
+                self.translation_table.selection_set(first_item)
+                self.translation_table.see(first_item)
             self.update_status(
-                f"质检发现 {len(issues)} 行问题（错误 {report.error_count}，可在筛选中查看）；"
-                f"词形/分词待核 {report.glossary_review_lines} 行"
+                f"质检发现 {len(items)} 行问题（错误 {report.error_count}，可在筛选中查看）；"
+                f"词形/分词待核 {report.review_rows} 行"
             )
         else:
-            self.update_status(f"质检完成，词形/分词待人工复核 {report.glossary_review_lines} 行")
+            review_filter = getattr(self, "_review_filter_var", None)
+            if review_filter is not None and review_filter.get() == "质检问题":
+                self.apply_review_filter()
+            self.update_status(f"质检完成，词形/分词待人工复核 {report.review_rows} 行")
+
+    def open_quality_window(self):
+        window = self._live_quality_window()
+        if window is not None:
+            try:
+                window.window.lift()
+                window.window.focus_force()
+            except Exception:  # noqa: BLE001
+                pass
+            window.refresh_context_state()
+            return window
+        from .quality_window import QualityWindow
+
+        initial_result = getattr(self, "_quality_last_result", None)
+        checking_generation = None
+        runner = getattr(self, "_quality_check_runner", None)
+        if (
+            getattr(self, "_quality_checking", False)
+            and runner is not None
+            and runner.latest_pending
+        ):
+            checking_generation = getattr(self, "_quality_check_generation", None)
+        window = QualityWindow(
+            self.root,
+            context_provider=self._quality_context_state,
+            request_check=self.run_quality_check,
+            cancel_check=self.cancel_quality_check,
+            locate_row=self.locate_quality_row,
+            edit_row=self.edit_quality_row,
+            on_closed=self._on_quality_window_closed,
+            initial_result=initial_result,
+            initial_checking_generation=checking_generation,
+            focus_target=getattr(self, "translation_table", None),
+            set_disposition=self.set_quality_disposition,
+            plan_retranslation=self.plan_quality_retranslation,
+        )
+        self._quality_window = window
+        interruption = getattr(self, "_quality_interruption", None)
+        if checking_generation is None and interruption is not None:
+            generation = getattr(self, "_quality_check_generation", 0)
+            if interruption:
+                window.show_error(generation, interruption)
+            else:
+                window.show_cancelled(generation)
+        return window
+
+    def _on_quality_window_closed(self):
+        self._quality_window = None
+        self._restore_quality_locate_filter()
+
+    def _notify_quality_context_changed(self, row_index: int | None = None):
+        if row_index is not None and getattr(self, "_quality_last_result", None) is not None:
+            MainWindow._on_quality_row_indices_changed(self, (row_index,))
+            return
+        window = self._live_quality_window()
+        if window is not None:
+            try:
+                window.refresh_context_state()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("刷新质检窗口状态失败: %s", exc)
+
+    def _quality_store_for_snapshot(self, snapshot):
+        from ..application.quality_session import MemoryDispositionStore
+
+        book_id = str(getattr(snapshot, "book_id", "") or "")
+        memory = getattr(self, "_quality_memory_store", None)
+        if memory is None:
+            memory = MemoryDispositionStore()
+            self._quality_memory_store = memory
+        if not book_id:
+            return memory
+        try:
+            from ..infrastructure.review_store import (
+                SqliteReviewDispositionStore,
+                validate_book_id,
+            )
+
+            validate_book_id(book_id)
+        except ValueError:
+            return memory
+        storage_paths = getattr(self, "storage_paths", None)
+        books_dir = getattr(storage_paths, "books_dir", None)
+        if books_dir is None:
+            app_paths = getattr(self, "app_paths", None)
+            data_dir = getattr(app_paths, "data_dir", None)
+            if data_dir is not None:
+                books_dir = Path(str(data_dir)) / "books"
+        if books_dir is None:
+            return memory
+        review_dir = (Path(str(books_dir)) / "review").resolve()
+        store = getattr(self, "_quality_persistent_store", None)
+        if store is None or getattr(store, "directory", None) != review_dir:
+            store = SqliteReviewDispositionStore(review_dir)
+            self._quality_persistent_store = store
+        return store
+
+    def open_series_window(self):
+        """Open the S1/S3 series glossary window (singleton)."""
+        existing = getattr(self, "_series_window", None)
+        if existing is not None:
+            try:
+                if existing.is_alive():
+                    existing.window.lift()
+                    existing.window.focus_force()
+                    existing.refresh()
+                    return existing
+            except Exception:  # noqa: BLE001
+                pass
+            self._series_window = None
+        from .series_window import SeriesWindow
+
+        def document_provider(book_id: str):
+            if book_id != MainWindow._current_series_book_id(self):
+                return None
+            store = MainWindow._current_book_glossary_store(self)
+            if store is None:
+                return None
+            try:
+                return store.load()
+            except Exception:  # noqa: BLE001
+                return None
+
+        def on_changed() -> None:
+            MainWindow._notify_quality_context_changed(self)
+            MainWindow._on_quality_rules_changed(self)
+            self.update_status("系列术语规则已更新；已有正文不会被自动改写。")
+
+        def scan_inputs():
+            from ..application.series_reader import saved_series_rows
+            from ..application.series_service import SeriesService
+            from ..domain.glossary import GlossaryRule
+
+            registry = self._book_registry
+            current = self._current_series_book_id()
+            doc = self._document
+            version = doc.version
+            rows = tuple(
+                dict(
+                    index=i,
+                    row_id=r.row_id,
+                    source=r.source,
+                    target=r.target,
+                    language=r.target_language,
+                    manually_edited=r.manually_edited,
+                )
+                for i in range(doc.row_count)
+                for r in (doc.row(i),)
+            )
+
+            def current_glossary():
+                store = MainWindow._current_book_glossary_store(self) if current else None
+                if store is None:
+                    return None
+                value = store.load()
+                if store.corrupt_error or (value and value.book_id != current):
+                    raise ValueError("当前书术语表不可用或书籍身份不符")
+                return value
+
+            active_glossary = current_glossary()
+
+            def document(bid):
+                if bid == current:
+                    return active_glossary
+                ctx = registry.book(bid) if registry else None
+                if ctx is None:
+                    raise ValueError("书籍未登记")
+                store = ctx.glossary_store()
+                value = store.load()
+                if store.corrupt_error or (value and value.book_id != bid):
+                    raise ValueError("术语表不可用")
+                return value
+
+            def read(bid):
+                if bid == current:
+                    return rows
+                if registry is None:
+                    raise ValueError("书籍未登记")
+                return saved_series_rows(registry, bid)
+
+            glossary = self.config_manager.get_glossary()
+            self._ensure_global_glossary_readable()
+            rules = tuple(
+                GlossaryRule.from_mapping(
+                    term, default_target_language=glossary.get("legacy_target_language", "")
+                )
+                for term in glossary["terms"]
+            )
+
+            def valid():
+                return (
+                    self._document is doc
+                    and self._current_series_book_id() == current
+                    and doc.version == version
+                    and self.config_manager.get_glossary() == glossary
+                    and self._series_books_dir() == directory
+                    and current_glossary() == active_glossary
+                )
+
+            directory = self._series_books_dir()
+            if directory is None:
+                raise ValueError("数据目录不可用")
+            return (
+                SeriesService(directory, book_document_provider=document, rows_provider=read),
+                rules,
+                valid,
+            )
+
+        window = SeriesWindow(
+            self.root,
+            scan_inputs=scan_inputs,
+            books_dir_provider=lambda: MainWindow._series_books_dir(self),
+            book_id_provider=lambda: MainWindow._current_series_book_id(self),
+            book_document_provider=document_provider,
+            target_language_provider=lambda: str(
+                self.config_manager.get_app_config().get("target_language", "中文")
+            ),
+            on_changed=on_changed,
+        )
+        self._series_window = window
+        return window
+
+    def open_image_review_window(self):
+        """Open the I3 image result preview/review window (singleton)."""
+        existing = getattr(self, "_image_review_window", None)
+        if existing is not None:
+            try:
+                if existing.is_alive():
+                    existing.window.lift()
+                    existing.window.focus_force()
+                    existing.refresh()
+                    return existing
+            except Exception:  # noqa: BLE001
+                pass
+            self._image_review_window = None
+        mapping_dir = getattr(getattr(self, "file_importer", None), "current_mapping_dir", None)
+        if not mapping_dir:
+            messagebox.showwarning("图片结果", "请先导入含图片的 EPUB 文件。", parent=self.root)
+            return None
+        from .image_review_window import ImageReviewWindow
+
+        window = ImageReviewWindow(
+            self.root,
+            mapping_dir_provider=lambda: getattr(
+                getattr(self, "file_importer", None), "current_mapping_dir", None
+            ),
+            target_language_provider=lambda: str(
+                self.config_manager.get_app_config().get("target_language", "中文")
+            ),
+            price_config=self.config_manager,
+            retry_detection=self._retry_image_review_detection,
+            retry_failed=self._retry_image_review_failed,
+            regenerate=self._regenerate_image_review_item,
+            on_closed=lambda: setattr(self, "_image_review_window", None),
+        )
+        self._image_review_window = window
+        return window
+
+    def _image_review_mapping_and_language(self) -> tuple[Path | None, str]:
+        raw = getattr(getattr(self, "file_importer", None), "current_mapping_dir", None)
+        mapping = Path(str(raw)) if raw else None
+        language = str(self.config_manager.get_app_config().get("target_language", "中文"))
+        return mapping, language
+
+    def _start_image_review_worker(
+        self,
+        mapping_dir: Path,
+        target_language: str,
+        *,
+        only_paths=None,
+        force_ocr_paths=None,
+        force_regenerate_paths=None,
+        detection_only=False,
+        recover_paths=(),
+    ) -> bool:
+        from ..application.image_workflow import ImageWorkflowService
+
+        service = ImageWorkflowService(mapping_dir)
+        source_version = service.source_version()
+        notices: list[str] = []
+        ledger = self._get_usage_ledger()
+        book_id = self._current_series_book_id()
+        worker = getattr(self, "_image_review_worker", None)
+        if worker is not None and worker.is_alive():
+            return False
+
+        def run() -> None:
+            from ..core.image_text_translator import ImageTextTranslator
+
+            translator = None
+            try:
+                for path in recover_paths:
+                    if source_version != service.source_version():
+                        raise ValueError("原图已变化，请刷新。")
+                    if not service.recover_pending(path, target_language):
+                        notices.append("部分译图未能下载，已保留待恢复状态，未重新生成。")
+                if not only_paths:
+                    return
+                if source_version != service.source_version():
+                    raise ValueError("原图已变化，请刷新。")
+                translator = ImageTextTranslator(self.config_manager)
+                translator.usage_ledger = ledger
+                translator.usage_book_id = book_id
+                if force_ocr_paths:
+                    translator.process_all_images(
+                        str(mapping_dir),
+                        target_language,
+                        only_paths=force_ocr_paths,
+                        force_ocr_paths=force_ocr_paths,
+                        detection_only=True,
+                        require_ocr=True,
+                    )
+                    if translator.last_summary.get("failed"):
+                        notices.append("存在检测失败项，请刷新查看。")
+                generated = [path for path in only_paths if path not in (force_ocr_paths or ())]
+                if generated and not detection_only:
+                    translator.process_all_images(
+                        str(mapping_dir),
+                        target_language,
+                        only_paths=generated,
+                        force_regenerate_paths=force_regenerate_paths,
+                        skip_ocr=True,
+                    )
+                    if translator.last_summary.get("failed"):
+                        notices.append("存在未完成图片，请刷新并核对费用后再重试。")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("图片结果操作失败: %s", type(exc).__name__)
+                notices.append("图片结果操作未完成，请检查任务占用、配置及预算后刷新。")
+            finally:
+                if translator is not None:
+                    translator.close()
+
+        thread = threading.Thread(target=run, name="image-review-action", daemon=True)
+        self._image_review_worker = thread
+        thread.start()
+
+        def poll():
+            if getattr(self, "_closed", False):
+                return
+            if thread.is_alive():
+                self.root.after(150, poll)
+            elif self._image_review_mapping_and_language() == (mapping_dir, target_language):
+                self.update_status(
+                    " ".join(dict.fromkeys(notices)) or "图片结果操作已结束，请刷新查看。"
+                )
+
+        self.root.after(150, poll)
+        return True
+
+    def _retry_image_review_detection(self, image_path: str) -> str:
+        mapping, language = self._image_review_mapping_and_language()
+        if mapping is None:
+            return "请先导入 EPUB。"
+        checker = getattr(self.config_manager, "is_image_ocr_configured", None)
+        if callable(checker):
+            try:
+                if not checker():
+                    return "当前未配置 OCR，无法重试检测。"
+            except Exception:  # noqa: BLE001
+                pass
+        from .usage_window import image_estimate
+
+        if not messagebox.askyesno(
+            "重试检测",
+            "仅重新调用 OCR 检测此图。" + image_estimate(self.config_manager, 1, 0) + "是否继续？",
+            parent=self.root,
+        ):
+            return "已取消检测。"
+        if self._image_review_mapping_and_language() != (mapping, language):
+            return "书籍或语言已变化，请刷新。"
+        if not self._start_image_review_worker(
+            mapping,
+            language,
+            only_paths=[image_path],
+            force_ocr_paths=[image_path],
+            detection_only=True,
+        ):
+            return "已有图片任务正在运行，请稍后重试。"
+        return "已开始重试检测，完成后点击刷新查看。"
+
+    def _retry_image_review_failed(self) -> str:
+        mapping, language = self._image_review_mapping_and_language()
+        if mapping is None:
+            return "请先导入 EPUB。"
+        from ..application.image_workflow import ImageWorkflowService
+
+        try:
+            items = ImageWorkflowService(mapping).list_items(language, verify=False)
+        except Exception as exc:  # noqa: BLE001
+            return f"读取失败项失败：{exc}"
+        failed = [
+            item
+            for item in items
+            if item.state in {"detection_failed", "generation_failed", "pending_recovery"}
+        ]
+        if not failed:
+            return "没有明确失败或待恢复的图片。"
+        recover = [item.image_path for item in failed if item.state == "pending_recovery"]
+        only_paths = [item.image_path for item in failed if item.state != "pending_recovery"]
+        force_ocr = [item.image_path for item in failed if item.state == "detection_failed"]
+        from .usage_window import image_estimate
+
+        if only_paths and not messagebox.askyesno(
+            "确认重试",
+            f"仅重试 OCR {len(force_ocr)} 张，重试生成 {len(only_paths)-len(force_ocr)} 张，可能产生费用。另有 {len(recover)} 张只恢复下载。\n"
+            + image_estimate(self.config_manager, len(force_ocr), len(only_paths) - len(force_ocr))
+            + "\n是否继续？",
+            parent=self.root,
+        ):
+            return "已取消重试。"
+        if (
+            self._image_review_mapping_and_language() != (mapping, language)
+            or ImageWorkflowService(mapping).source_version() != failed[0].source_version
+        ):
+            return "书籍、图片或语言已变化，请刷新。"
+        if not self._start_image_review_worker(
+            mapping,
+            language,
+            recover_paths=recover,
+            only_paths=only_paths,
+            force_ocr_paths=force_ocr,
+        ):
+            return "已有图片任务正在运行，请稍后重试。"
+        return f"已开始重试 {len(failed)} 张失败图片，完成后点击刷新查看。"
+
+    def _regenerate_image_review_item(self, image_path: str) -> str:
+        mapping, language = self._image_review_mapping_and_language()
+        if mapping is None:
+            return "请先导入 EPUB。"
+        if not self._start_image_review_worker(
+            mapping,
+            language,
+            only_paths=[image_path],
+            force_regenerate_paths=[image_path],
+        ):
+            return "已有图片任务正在运行，请稍后重试。"
+        return "已开始重新生成本张图片，完成后点击刷新查看。"
+
+    def _get_usage_ledger(self):
+        """Resolve the per-data-root SQLite usage ledger (C2/C3)."""
+        from ..infrastructure.sqlite_usage_ledger import SqliteUsageLedger
+
+        storage_paths = getattr(self, "storage_paths", None)
+        books_dir = getattr(storage_paths, "books_dir", None)
+        if books_dir is None:
+            app_paths = getattr(self, "app_paths", None)
+            data_dir = getattr(app_paths, "data_dir", None)
+            if data_dir is not None:
+                books_dir = Path(str(data_dir)) / "books"
+        if books_dir is None:
+            return None
+        directory = (Path(str(books_dir)) / "accounting").resolve()
+        ledger = getattr(self, "_usage_ledger", None)
+        if ledger is None or getattr(ledger, "directory", None) != directory:
+            try:
+                ledger = SqliteUsageLedger(directory)
+            except Exception as exc:  # noqa: BLE001 - preview degrades, strict mode blocks
+                logger.warning("初始化费用账本失败: %s", exc)
+                return None
+            self._usage_ledger = ledger
+        return ledger
+
+    def open_usage_details(self):
+        from .usage_window import show_usage
+
+        show_usage(
+            self.root, self._get_usage_ledger(), self._current_series_book_id(), self.config_manager
+        )
+
+    def configure_book_budget(self):
+        """Set or disable the current book's per-currency budget policy (C3)."""
+        from decimal import Decimal, DecimalException
+
+        from ..application.usage_ledger import BUDGET_MODE_STRICT, LedgerError
+        from ..domain.pricing import (
+            PricingError,
+            configured_price_scheme,
+            units_to_cost,
+        )
+        from .usage_window import amount_units
+
+        context_getter = getattr(self, "_current_book_context", None)
+        context = context_getter() if callable(context_getter) else None
+        book_id = str(getattr(context, "book_id", "") or "")
+        if not book_id:
+            messagebox.showwarning("本书预算控制", "请先打开书籍再设置预算。", parent=self.root)
+            return
+        ledger = self._get_usage_ledger()
+        if ledger is None:
+            messagebox.showwarning(
+                "本书预算控制", "当前没有可用的数据目录，无法保存预算策略。", parent=self.root
+            )
+            return
+        api_config = self.config_manager.get_api_config(load_secret=False)
+        scheme = configured_price_scheme(api_config)
+        currency = (
+            scheme.currency
+            if scheme is not None
+            else str(api_config.get("price_currency", "") or "CNY").strip().upper()
+        )
+        try:
+            status = ledger.budget_status(book_id, currency)
+            policy = ledger.get_budget(book_id, currency)
+        except LedgerError as exc:
+            messagebox.showerror("本书预算控制", f"读取预算失败：{exc}", parent=self.root)
+            return
+        current_limit = (
+            format(units_to_cost(policy.limit_units), "f")
+            if policy is not None and policy.enabled
+            else ""
+        )
+        summary = (
+            f"书籍 {book_id[:12]} · 币种 {currency}\n"
+            f"已记录 {units_to_cost(status.spent_units):.4f} · "
+            f"待核/保留 {units_to_cost(status.held_units):.4f}"
+        )
+        raw = simpledialog.askstring(
+            "本书预算控制",
+            summary + "\n\n请输入本书预算上限（金额）；留空取消；输入 off 关闭该币种预算控制。",
+            initialvalue=current_limit,
+            parent=self.root,
+        )
+        if raw is None:
+            return
+        text = str(raw).strip()
+        if not text:
+            return
+        app_config = self.config_manager.get_app_config()
+        mode = str(app_config.get("budget_control_mode", "off") or "off")
+        try:
+            if text.lower() == "off":
+                if policy is None:
+                    messagebox.showinfo(
+                        "本书预算控制", "当前没有已保存的预算策略。", parent=self.root
+                    )
+                    return
+                updated = ledger.set_budget(
+                    book_id,
+                    currency,
+                    policy.limit_units,
+                    enabled=False,
+                    mode="off",
+                    expected_revision=policy.policy_revision,
+                )
+                messagebox.showinfo(
+                    "本书预算控制",
+                    f"已关闭 {updated.currency} 预算控制；账本历史保留。",
+                    parent=self.root,
+                )
+                return
+            amount = Decimal(text)
+            if not amount.is_finite() or amount < 0:
+                raise PricingError("预算上限必须是非负数字")
+            limit_units = amount_units(text)
+            updated = ledger.set_budget(
+                book_id,
+                currency,
+                limit_units,
+                enabled=True,
+                mode=mode if mode in {"off", "remind", "strict"} else BUDGET_MODE_STRICT,
+                expected_revision=policy.policy_revision if policy is not None else 0,
+            )
+        except (PricingError, ValueError, DecimalException, LedgerError) as exc:
+            messagebox.showerror("本书预算控制", f"保存预算失败：{exc}", parent=self.root)
+            return
+        messagebox.showinfo(
+            "本书预算控制",
+            f"已保存本书 {updated.currency} 预算上限 {amount:.4f}；"
+            f"控制模式由设置页“预算控制模式”决定（当前：{updated.mode}）。",
+            parent=self.root,
+        )
+
+    def _usage_accounting_context(self, feature: str, run_id: str):
+        """Build one logical-request accounting context for auxiliary work."""
+        from ..application.usage_ledger import (
+            BUDGET_MODE_OFF,
+            UsageAccountingContext,
+            new_logical_request_id,
+        )
+        from ..domain.pricing import configured_price_scheme
+
+        ledger = MainWindow._get_usage_ledger(self)
+        api_config: dict[str, Any] = {}
+        getter = getattr(self.config_manager, "get_api_config", None)
+        if callable(getter):
+            try:
+                loaded = getter(load_secret=False)
+                if isinstance(loaded, dict):
+                    api_config = cast(dict[str, Any], loaded)
+            except Exception:  # noqa: BLE001
+                api_config = {}
+        app_config = self.config_manager.get_app_config()
+        context_getter = getattr(self, "_current_book_context", None)
+        context = context_getter() if callable(context_getter) else None
+        book_id = str(getattr(context, "book_id", "") or "")
+        if not book_id:
+            session = getattr(getattr(self, "file_importer", None), "session", None)
+            session_id = getattr(session, "session_id", "") or ""
+            book_id = f"session:{session_id}" if session_id else "session-unscoped"
+        mode = str(app_config.get("budget_control_mode", BUDGET_MODE_OFF) or BUDGET_MODE_OFF)
+        return UsageAccountingContext(
+            ledger=ledger,
+            book_id=book_id,
+            run_id=run_id,
+            logical_request_id=new_logical_request_id(feature),
+            feature=feature,
+            origin="editor",
+            model_id=str(api_config.get("model_name", "")),
+            price_scheme=configured_price_scheme(api_config),
+            budget_mode=mode,
+        )
+
+    def _quality_pricing(self):
+        from ..domain.pricing import configured_price_scheme, endpoint_identity
+
+        getter = getattr(self.config_manager, "get_api_config", None)
+        raw = getter(load_secret=False) if callable(getter) else {}
+        api = cast(dict[str, Any], raw) if isinstance(raw, dict) else {}
+        app = self.config_manager.get_app_config()
+        scheme = configured_price_scheme(api)
+        identity = (
+            api.get("provider"),
+            api.get("model_name"),
+            endpoint_identity(str(api.get("base_url", ""))),
+            scheme,
+            app.get("budget_control_mode"),
+            app.get("translation_prompt"),
+            app.get("batch_lines"),
+            app.get(SMALL_MODEL_MODE_CONFIG_KEY),
+        )
+        return identity, scheme
+
+    def plan_quality_retranslation(self, selected_keys) -> tuple[bool, str]:
+        """Q3: preview and dispatch only user-confirmed quality rows."""
+        from ..application.quality_session import (
+            QualitySession,
+            retranslation_plan_text,
+        )
+
+        last = getattr(self, "_quality_last_result", None)
+        if last is None or len(last) < 3:
+            return False, "暂无有效质检报告，请重新检查。"
+        _generation, snapshot, _report = last
+        if getattr(self, "_quality_checking", False):
+            return False, "正在复检，请稍后再选择重译。"
+        if getattr(self, "_quality_interruption", None) is not None:
+            return False, "质检报告已过期，请重新检查。"
+        if hasattr(getattr(self, "_document", None), "version") and not (
+            MainWindow._quality_snapshot_is_current(self, snapshot)
+        ):
+            return False, "质检报告已过期，请重新检查后再选择重译。"
+        if getattr(self, "_quality_retranslation_busy", False):
+            return False, "已有定向重译计划正在执行。"
+        controller = getattr(self, "translation_controller", None)
+        if controller is not None and getattr(controller, "is_translating", False):
+            return False, "已有翻译任务正在运行，请等待结束后再重试。"
+        checker = getattr(self.config_manager, "is_api_configured", None)
+        if callable(checker):
+            try:
+                if not checker():
+                    messagebox.showwarning(
+                        "质检定向重译", "请先在设置中配置 API 后再重试。", parent=self.root
+                    )
+                    return False, "API 未配置，未启动重译。"
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("检查 API 配置失败: %s", exc)
+        try:
+            session = QualitySession(store=MainWindow._quality_store_for_snapshot(self, snapshot))
+            plan = session.plan_retranslation(snapshot, selected_keys)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"无法生成重译计划：{exc}"
+        from ..domain.pricing import calculate_cost, format_cost
+
+        pricing, scheme = self._quality_pricing()
+        text = retranslation_plan_text(plan)
+        if scheme is not None:
+            amount = calculate_cost(
+                scheme,
+                input_tokens=plan.estimated_input_tokens,
+                output_tokens=plan.estimated_output_tokens,
+            ).total_cost
+            text += f"\n预计费用 {format_cost(amount,scheme.currency)} · {scheme.model} · {scheme.price_id}（不含重试和动态术语）"
+        else:
+            text += "\n价格未配置，费用未知。"
+        if (
+            plan.effective_rows
+            and pricing[4] == "strict"
+            and (scheme is None or self._get_usage_ledger() is None)
+        ):
+            return False, "严格预算模式需要价格和可用账本，本次未发送。"
+        if plan.effective_rows == 0:
+            messagebox.showinfo("定向重译预览", text, parent=self.root)
+            return False, "没有可重译的有效行。"
+        approved = messagebox.askyesno(
+            "确认定向重译",
+            text + "\n\n只发送以上有效行；是否开始？",
+            parent=self.root,
+        )
+        if not approved:
+            return False, "已取消定向重译。"
+        if hasattr(getattr(self, "_document", None), "version") and not (
+            MainWindow._quality_snapshot_is_current(self, snapshot)
+        ):
+            return False, "正文已变化，请重新检查后再选择重译。"
+        if controller is None or not hasattr(controller, "retranslate_indices"):
+            return False, "当前没有可用的翻译控制器。"
+        if getattr(controller, "is_translating", False):
+            return False, "已有翻译任务正在运行，请等待结束后再重试。"
+        if self._quality_last_result is not last or self._quality_pricing()[0] != pricing:
+            return False, "报告、模型或价格已变化，请重新确认。"
+        self._quality_approved_pricing = pricing
+        self._quality_retranslation_plan = plan
+        self._quality_retranslation_identity = snapshot.identity
+        self._quality_retranslation_queue = list(plan.groups)
+        self._quality_retranslation_active = None
+        self._quality_retranslation_results = {
+            "processed": [],
+            "failed": [],
+            "conflict_skipped": [],
+            "cancelled": [],
+        }
+        self._quality_retranslation_busy = True
+        self._last_quality_retranslation_report = None
+        started = MainWindow._dispatch_next_quality_group(self)
+        if not started:
+            return False, "未能启动定向重译，请检查当前状态。"
+        return True, f"已开始定向重译：{plan.effective_rows} 行（按语言串行）。"
+
+    def _quality_retranslation_snapshot_current(self) -> bool:
+        identity = getattr(self, "_quality_retranslation_identity", None)
+        if identity is None:
+            return False
+        last = getattr(self, "_quality_last_result", None)
+        if last is None or len(last) < 3:
+            return False
+        # Earlier groups can legitimately increment the document version. Check
+        # the remaining rows against their frozen evidence at dispatch instead.
+        try:
+            context = self._quality_context_state(last[1])
+            current = context["identity"]
+            if not isinstance(current, tuple) or len(current) != 5:
+                return False
+            return bool(
+                not context["loading"]
+                and current[:2] == identity[:2]
+                and current[3:] == identity[3:]
+                and self._quality_pricing()[0] == self._quality_approved_pricing
+            )
+        except Exception:
+            return False
+
+    def _dispatch_next_quality_group(self) -> bool:
+        from ..application.quality_session import RetranslationGroup
+        from ..domain.glossary import normalize_target_language
+
+        while True:
+            queue = getattr(self, "_quality_retranslation_queue", None)
+            if not queue:
+                MainWindow._finish_quality_retranslation(self)
+                return bool(getattr(self, "_quality_retranslation_busy", False) is False)
+            group = queue.pop(0)
+            if not isinstance(group, RetranslationGroup):
+                continue
+            if not MainWindow._quality_retranslation_snapshot_current(self):
+                results = self._quality_retranslation_results
+                if isinstance(results, dict):
+                    results["conflict_skipped"].extend(group.targets)
+                remaining = getattr(self, "_quality_retranslation_queue", [])
+                if isinstance(results, dict):
+                    for rest in remaining:
+                        results["conflict_skipped"].extend(rest.targets)
+                self._quality_retranslation_queue = []
+                MainWindow._finish_quality_retranslation(self)
+                return False
+            document = getattr(self, "_document", None)
+            targets_by_index: dict[int, Any] = {}
+            conflict: list[Any] = []
+            for target in group.targets:
+                index = (
+                    document.find_row_index(target.row_id)
+                    if document is not None and hasattr(document, "find_row_index")
+                    else target.line_index
+                )
+                if document is None or index < 0 or index >= document.row_count:
+                    conflict.append(target)
+                    continue
+                row = document.row(index)
+                if (
+                    row.row_id != target.row_id
+                    or row.source != target.source
+                    or row.target != target.target
+                    or normalize_target_language(row.target_language) != target.language
+                    or row.edit_revision != target.edit_revision
+                    or row.metadata_revision != target.metadata_revision
+                    or getattr(row, "manually_edited", False)
+                ):
+                    conflict.append(target)
+                    continue
+                targets_by_index[index] = target
+            results = getattr(self, "_quality_retranslation_results", None)
+            if isinstance(results, dict) and conflict:
+                results["conflict_skipped"].extend(conflict)
+                self._quality_retranslation_results = results
+            if not targets_by_index:
+                continue
+            indices = tuple(sorted(targets_by_index))
+            active = {
+                "group": group,
+                "indices": indices,
+                "targets_by_index": targets_by_index,
+                "targets": tuple(targets_by_index[index] for index in indices),
+            }
+            self._quality_retranslation_active = active
+            controller = getattr(self, "translation_controller", None)
+            started = False
+            if controller is not None:
+                try:
+                    started = bool(
+                        controller.retranslate_indices(
+                            indices,
+                            run_label="quality_recheck",
+                            target_language=group.language,
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("启动质检定向重译失败: %s", exc)
+                    started = False
+            if not started:
+                self._quality_retranslation_active = None
+                if isinstance(results, dict):
+                    results["failed"].extend(active["targets"])
+                    self._quality_retranslation_results = results
+                remaining = getattr(self, "_quality_retranslation_queue", [])
+                if isinstance(results, dict):
+                    for rest in remaining:
+                        results["failed"].extend(rest.targets)
+                self._quality_retranslation_queue = []
+                MainWindow._finish_quality_retranslation(self)
+                return False
+            return True
+
+    def _advance_quality_retranslation(self) -> None:
+        if getattr(self, "_closed", False):
+            MainWindow._finish_quality_retranslation(self)
+            return
+        if not getattr(self, "_quality_retranslation_busy", False):
+            return
+        if getattr(self, "_quality_retranslation_active", None) is not None:
+            return
+        MainWindow._dispatch_next_quality_group(self)
+
+    def _on_quality_retranslation_terminal(self, result) -> None:
+        active = getattr(self, "_quality_retranslation_active", None)
+        results = getattr(self, "_quality_retranslation_results", None)
+        if not isinstance(active, dict) or not isinstance(results, dict):
+            return
+        controller = getattr(self, "translation_controller", None)
+        skipped_indices = set(getattr(controller, "_skipped_write_indices", set()) or ())
+        indices = active["indices"]
+        targets_by_index = active["targets_by_index"]
+        failed_absolute: set[int] = set()
+        for relative in getattr(result, "failed_indices", ()) or ():
+            if isinstance(relative, int) and 0 <= relative < len(indices):
+                failed_absolute.add(indices[relative])
+        document = getattr(self, "_document", None)
+        is_cancelled = bool(getattr(result, "is_cancelled", False))
+        is_failed = bool(getattr(result, "is_failed", False))
+        for index in indices:
+            target = targets_by_index[index]
+            row = None
+            current_index = -1
+            if document is not None and hasattr(document, "find_row_index"):
+                current_index = document.find_row_index(target.row_id)
+                if 0 <= current_index < document.row_count:
+                    row = document.row(current_index)
+            conflict = (
+                index in skipped_indices
+                or current_index != index
+                or row is None
+                or row.source != target.source
+                or getattr(row, "manually_edited", False)
+            )
+            if conflict:
+                results["conflict_skipped"].append(target)
+            elif is_cancelled:
+                if row is not None and row.target != target.target:
+                    results["processed"].append(target)
+                else:
+                    results["cancelled"].append(target)
+            elif is_failed or index in failed_absolute:
+                results["failed"].append(target)
+            else:
+                results["processed"].append(target)
+        self._quality_retranslation_active = None
+        if is_cancelled or is_failed:
+            remaining = getattr(self, "_quality_retranslation_queue", []) or []
+            category = "cancelled" if is_cancelled else "failed"
+            for group in remaining:
+                results[category].extend(getattr(group, "targets", ()))
+            self._quality_retranslation_queue = []
+            MainWindow._finish_quality_retranslation(self)
+            return
+        after = getattr(getattr(self, "root", None), "after", None)
+        if callable(after):
+            try:
+                after(0, MainWindow._advance_quality_retranslation, self)
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("调度下一语言组失败: %s", exc)
+        MainWindow._advance_quality_retranslation(self)
+
+    def _finish_quality_retranslation(self) -> None:
+        if not getattr(self, "_quality_retranslation_busy", False):
+            return
+        self._quality_retranslation_busy = False
+        self._quality_retranslation_active = None
+        self._quality_retranslation_queue = []
+        results = getattr(self, "_quality_retranslation_results", None)
+        if not isinstance(results, dict):
+            results = {"processed": [], "failed": [], "conflict_skipped": [], "cancelled": []}
+        self._quality_retranslation_results = None
+
+        snapshot = None
+        try:
+            snapshot = MainWindow._capture_quality_snapshot(self)
+            identity = getattr(self, "_quality_retranslation_identity", None)
+            if snapshot is None or identity is None or snapshot.identity[:2] != identity[:2]:
+                snapshot = None
+        except Exception as exc:  # noqa: BLE001
+            snapshot = None
+            logger.debug("定向重译后捕获快照失败: %s", exc)
+        from ..application.quality_session import QualityCheckRunner, QualitySession
+
+        if snapshot is None or not results["processed"]:
+            self._show_quality_retranslation_report(results, None)
+            return
+        if isinstance(self.root, tk.Misc):
+            runner = QualityCheckRunner()
+            self._quality_final_runner = runner
+            self._quality_retranslation_busy = True
+
+            def poll():
+                if getattr(self, "_quality_final_runner", None) is not runner or getattr(
+                    self, "_closed", False
+                ):
+                    runner.cancel()
+                    return
+                outcome = runner.take_latest()
+                if outcome is None:
+                    self.root.after(40, poll)
+                    return
+                self._quality_final_runner = None
+                self._quality_retranslation_busy = False
+                report = (
+                    outcome.report if self._quality_snapshot_is_current(outcome.snapshot) else None
+                )
+                self._show_quality_retranslation_report(results, report)
+
+            try:
+                runner.start(snapshot)
+                self.root.after(40, poll)
+                return
+            except Exception as exc:
+                runner.cancel()
+                self._quality_final_runner = None
+                self._quality_retranslation_busy = False
+                logger.warning("启动定向重译复检失败: %s", exc)
+                self._show_quality_retranslation_report(results, None)
+                return
+        try:
+            report = QualitySession().inspect(snapshot)
+        except Exception as exc:
+            logger.debug("定向重译后复检失败: %s", exc)
+            report = None
+        self._show_quality_retranslation_report(results, report)
+
+    def _show_quality_retranslation_report(self, results, report) -> None:
+        from ..application.quality_review import QualitySeverity
+
+        issues_by_row: dict[str, list[str]] = {}
+        if report is not None:
+            for finding in report.findings:
+                if finding.severity is not QualitySeverity.INFO:
+                    issues_by_row.setdefault(finding.row_id, []).append(finding.message)
+        resolved: list[Any] = []
+        still_issues: list[dict[str, Any]] = []
+        for target in results["processed"]:
+            messages = issues_by_row.get(target.row_id, [])
+            if report is None:
+                still_issues.append(
+                    {
+                        "target": target,
+                        "messages": ("无法读取当前正文进行复检，请手动重新检查。",),
+                    }
+                )
+            elif messages:
+                still_issues.append({"target": target, "messages": tuple(messages)})
+            else:
+                resolved.append(target)
+        report_data = {
+            "resolved": resolved,
+            "still_issues": still_issues,
+            "conflict_skipped": list(results["conflict_skipped"]),
+            "failed": list(results["failed"]),
+            "cancelled": list(results["cancelled"]),
+        }
+        self._last_quality_retranslation_report = report_data
+        summary = (
+            "定向重译结果："
+            f"已解决 {len(resolved)} 行，"
+            f"仍有问题 {len(still_issues)} 行，"
+            f"冲突跳过 {len(report_data['conflict_skipped'])} 行，"
+            f"失败 {len(report_data['failed'])} 行，"
+            f"取消/未开始 {len(report_data['cancelled'])} 行"
+        )
+        updater = getattr(self, "update_status", None)
+        if callable(updater):
+            updater(summary)
+        lines = [summary]
+        if still_issues:
+            lines.append("")
+            lines.append("仍有问题：")
+            for item in still_issues[:8]:
+                target = item["target"]
+                lines.append(
+                    f"· 第 {target.line_index + 1} 行："
+                    + "；".join(str(message) for message in item["messages"][:2])
+                )
+            if len(still_issues) > 8:
+                lines.append(f"… 其余 {len(still_issues) - 8} 行")
+        if resolved:
+            lines.append("")
+            lines.append(
+                "已解决行："
+                + "、".join(str(target.line_index + 1) for target in resolved[:12])
+                + ("…" if len(resolved) > 12 else "")
+            )
+        if report_data["failed"]:
+            lines.append(
+                "失败行："
+                + "、".join(str(target.line_index + 1) for target in report_data["failed"][:12])
+            )
+        try:
+            messagebox.showinfo("定向重译结果", "\n".join(lines), parent=self.root)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("显示定向重译结果失败: %s", exc)
+
+    def _quality_disposition_persistent(self) -> bool:
+        session = getattr(getattr(self, "file_importer", None), "session", None)
+        context_getter = getattr(self, "_current_book_context", None)
+        context = context_getter() if callable(context_getter) else None
+        book_id = str(getattr(context, "book_id", "") or getattr(session, "book_id", "") or "")
+        if not book_id:
+            return False
+        try:
+            from ..infrastructure.review_store import is_valid_book_id
+
+            if not is_valid_book_id(book_id):
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+        storage_paths = getattr(self, "storage_paths", None)
+        if getattr(storage_paths, "books_dir", None) is not None:
+            return True
+        app_paths = getattr(self, "app_paths", None)
+        return getattr(app_paths, "data_dir", None) is not None
+
+    def set_quality_disposition(
+        self, key: str, disposition: str, expected_revision: int
+    ) -> tuple[bool, str]:
+        from ..application.quality_session import (
+            DISPOSITION_ACKNOWLEDGED,
+            DISPOSITION_IGNORED,
+            DispositionConflict,
+            QualitySession,
+        )
+
+        last = getattr(self, "_quality_last_result", None)
+        if last is None or len(last) < 3:
+            return (False, "暂无质检报告，请先重新检查。")
+        generation, snapshot, report = last
+        if getattr(self, "_quality_checking", False):
+            return (False, "正在复检，请稍后再处理。")
+        if getattr(self, "_quality_interruption", None) is not None:
+            return (False, "质检报告已过期，请重新检查。")
+        if hasattr(
+            getattr(self, "_document", None), "version"
+        ) and not self._quality_snapshot_is_current(snapshot):
+            return (False, "质检报告已过期，请重新检查。")
+        if getattr(self, "_quality_write_pending", None) is not None:
+            return False, "正在保存质检处理状态，请稍后再处理。"
+        session = QualitySession(store=MainWindow._quality_store_for_snapshot(self, snapshot))
+        success_message = {
+            DISPOSITION_IGNORED: "已忽略此项",
+            DISPOSITION_ACKNOWLEDGED: "已标记为已确认",
+        }.get(disposition, "已恢复为待处理")
+
+        def write():
+            try:
+                session.set_disposition(
+                    key,
+                    disposition,
+                    expected_revision=expected_revision,
+                    snapshot=snapshot,
+                    report=report,
+                )
+            except DispositionConflict:
+                updated = session.reload_dispositions(snapshot, report)
+                return updated, False, "处理状态已被其他窗口修改，已刷新为最新状态，请重试。"
+            return session.report, True, success_message
+
+        def publish(updated):
+            self._quality_last_result = (generation, snapshot, updated)
+            MainWindow._apply_quality_report(self, snapshot, updated, preserve_selection=True)
+            window = MainWindow._live_quality_window(self)
+            if window is not None:
+                window.show_result(generation, snapshot, updated, preserve_selection=True)
+
+        after = getattr(getattr(self, "root", None), "after", None)
+        if not callable(after):
+            try:
+                updated, ok, message = write()
+            except Exception as exc:
+                return False, f"保存质检处理状态失败：{exc}"
+            publish(updated)
+            return ok, message
+
+        # The worker captures immutable book evidence and the original store only.
+        # A detached window may finish its write, but cannot refresh a new book.
+        results: queue.SimpleQueue = queue.SimpleQueue()
+
+        def worker():
+            try:
+                results.put(write())
+            except Exception as exc:
+                results.put((None, False, f"未能确认处理状态，请重新检查：{exc}"))
+
+        def poll():
+            if getattr(self, "_closed", False) or self._quality_write_pending is not results:
+                return
+            try:
+                updated, _, message = results.get_nowait()
+            except queue.Empty:
+                after(25, poll)
+                return
+            self._quality_write_pending = None
+            if self._quality_last_result is not last:
+                return
+            window = self._live_quality_window()
+            if updated is not None and self._quality_snapshot_is_current(snapshot):
+                publish(updated)
+            elif window is not None:
+                window.refresh_context_state()
+            if window is not None:
+                window.notice_var.set(message)
+            else:
+                self.update_status(message)
+
+        self._quality_write_pending = results
+        try:
+            threading.Thread(target=worker, name="quality-disposition", daemon=True).start()
+            after(25, poll)
+        except Exception:
+            self._quality_write_pending = None
+            raise
+        window = self._live_quality_window()
+        if window is not None:
+            window.refresh_context_state()
+        return True, "正在保存质检处理状态…"
+
+    def _on_quality_rules_changed(self) -> None:
+        if getattr(self, "_quality_last_result", None) is None:
+            return
+        self._quality_refresh_rules = True
+        MainWindow._schedule_quality_incremental_refresh(self)
+
+    def _on_quality_row_indices_changed(self, indices) -> None:
+        document = getattr(self, "_document", None)
+        if document is None:
+            return
+        if getattr(self, "_quality_last_result", None) is None:
+            MainWindow._notify_quality_context_changed(self)
+            return
+        row_ids: list[str] = []
+        for index in indices:
+            try:
+                index_int = int(index)
+                if 0 <= index_int < document.row_count:
+                    row_ids.append(document.row(index_int).row_id)
+            except Exception:  # noqa: BLE001
+                continue
+        if not row_ids:
+            return
+        pending = getattr(self, "_quality_pending_changed_rows", None)
+        if not isinstance(pending, set):
+            pending = set()
+            self._quality_pending_changed_rows = pending
+        pending.update(row_id for row_id in row_ids if row_id)
+        MainWindow._schedule_quality_incremental_refresh(self)
+
+    def _schedule_quality_incremental_refresh(self) -> None:
+        if getattr(self, "_closed", False):
+            return
+        if getattr(self, "_quality_last_result", None) is None:
+            return
+        root = getattr(self, "root", None)
+        existing = getattr(self, "_quality_refresh_after_id", None)
+        cancel = getattr(root, "after_cancel", None)
+        if existing is not None and callable(cancel):
+            try:
+                cancel(existing)
+            except Exception:  # noqa: BLE001
+                pass
+            self._quality_refresh_after_id = None
+        after = getattr(root, "after", None)
+        if not callable(after):
+            MainWindow._start_quality_incremental_refresh(self)
+            return
+        try:
+            self._quality_refresh_after_id = after(250, self._start_quality_incremental_refresh)
+        except Exception:  # noqa: BLE001
+            self._quality_refresh_after_id = None
+
+    def _start_quality_incremental_refresh(self) -> None:
+        self._quality_refresh_after_id = None
+        if getattr(self, "_closed", False):
+            return
+        last = getattr(self, "_quality_last_result", None)
+        pending = getattr(self, "_quality_pending_changed_rows", None)
+        rules_changed = getattr(self, "_quality_refresh_rules", False)
+        if last is None or not isinstance(pending, set) or not (pending or rules_changed):
+            return
+        if (
+            getattr(self, "_quality_checking", False)
+            or getattr(self, "_quality_write_pending", None) is not None
+        ):
+            MainWindow._schedule_quality_incremental_refresh(self)
+            return
+        _, previous_snapshot, previous_report = last
+        snapshot = MainWindow._try_quality_snapshot(self)
+        if snapshot is None:
+            return
+        changed_rows = tuple(sorted(pending))
+        pending.clear()
+        self._quality_refresh_rules = False
+        self._quality_interruption = None
+        from ..application.quality_session import QualitySession
+
+        session = QualitySession(store=MainWindow._quality_store_for_snapshot(self, snapshot))
+        root = getattr(self, "root", None)
+        after = getattr(root, "after", None)
+        if not callable(after):
+            report = session.refresh(
+                previous_report,
+                snapshot,
+                changed_rows,
+                previous_snapshot=previous_snapshot,
+            )
+            new_generation = getattr(self, "_quality_check_generation", 0) + 1
+            self._quality_check_generation = new_generation
+            self._quality_last_result = (new_generation, snapshot, report)
+            MainWindow._apply_quality_report(self, snapshot, report, preserve_selection=True)
+            window = MainWindow._live_quality_window(self)
+            if window is not None:
+                window.show_result(new_generation, snapshot, report, preserve_selection=True)
+            return
+        runner = MainWindow._quality_runner(self)
+        new_generation = runner.start(
+            snapshot,
+            previous=previous_report,
+            previous_snapshot=previous_snapshot,
+            changed_row_ids=changed_rows,
+            session=session,
+        )
+        self._quality_check_generation = new_generation
+        self._quality_checking = True
+        self._quality_preserve_selection = True
+        window = self._live_quality_window()
+        if window is not None:
+            window.show_checking(new_generation)
+        MainWindow._schedule_quality_poll(self)
+
+    def locate_quality_row(self, row_id: str) -> tuple[str, str]:
+        document = getattr(self, "_document", None)
+        adapter = getattr(self, "_table_adapter", None)
+        table = getattr(self, "translation_table", None)
+        if document is None or adapter is None or table is None:
+            return ("missing", "正文已变化，请复检")
+        index = document.find_row_index(row_id)
+        if index < 0:
+            return ("missing", "正文已变化，请复检")
+        item = adapter.item_id(index)
+        if item is None:
+            return ("missing", "正文已变化，请复检")
+        hidden = item in getattr(self, "_hidden_items", set())
+        switched = False
+        if hidden:
+            filter_var = getattr(self, "_review_filter_var", None)
+            current_filter = "全部"
+            if filter_var is not None:
+                try:
+                    current_filter = str(filter_var.get())
+                except Exception:  # noqa: BLE001
+                    current_filter = "全部"
+            yview = None
+            try:
+                yview = table.yview()
+            except Exception:  # noqa: BLE001
+                yview = None
+            if getattr(self, "_quality_locate_restore", None) is None:
+                self._quality_locate_restore = (current_filter, yview)
+            if filter_var is not None:
+                try:
+                    filter_var.set("全部")
+                except Exception:  # noqa: BLE001
+                    pass
+            self.apply_review_filter()
+            switched = True
+            if item in getattr(self, "_hidden_items", set()):
+                return ("missing", "正文已变化，请复检")
+        try:
+            table.selection_set(item)
+            focus = getattr(table, "focus", None)
+            if callable(focus):
+                focus(item)
+            table.see(item)
+        except Exception:  # noqa: BLE001
+            return ("missing", "正文已变化，请复检")
+        self.update_status(f"已定位到第 {index + 1} 行")
+        if switched:
+            return ("switched", f"已临时切换为“全部”并定位到第 {index + 1} 行")
+        return ("ok", f"已定位到第 {index + 1} 行")
+
+    def edit_quality_row(self, row_id: str) -> tuple[str, str] | None:
+        code, message = self.locate_quality_row(row_id)
+        if code == "missing":
+            return (code, message)
+        try:
+            self.open_context_editor()
+        except Exception as exc:  # noqa: BLE001
+            return ("error", f"无法打开编辑器：{exc}")
+        return ("ok", "已打开译文编辑器；保存后请重新检查。")
+
+    def _restore_quality_locate_filter(self):
+        restore = getattr(self, "_quality_locate_restore", None)
+        if restore is None:
+            return
+        self._quality_locate_restore = None
+        original_filter, yview = restore
+        filter_var = getattr(self, "_review_filter_var", None)
+        if filter_var is None:
+            return
+        try:
+            if str(filter_var.get()) != "全部":
+                return
+            filter_var.set(original_filter)
+            self.apply_review_filter()
+            table = getattr(self, "translation_table", None)
+            if yview and table is not None:
+                try:
+                    table.yview_moveto(float(yview[0]))
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("恢复质检查看筛选失败: %s", exc)
+
+    def _reset_quality_state_for_document_change(self):
+        final_runner = getattr(self, "_quality_final_runner", None)
+        if final_runner is not None:
+            final_runner.cancel()
+            self._quality_final_runner = None
+        self._last_quality_retranslation_report = None
+        runner = getattr(self, "_quality_check_runner", None)
+        if runner is not None:
+            try:
+                runner.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        self._quality_check_generation = getattr(self, "_quality_check_generation", 0) + 1
+        self._quality_checking = False
+        poll_id = getattr(self, "_quality_check_poll_id", None)
+        if poll_id is not None:
+            root = getattr(self, "root", None)
+            cancel = getattr(root, "after_cancel", None)
+            if callable(cancel):
+                try:
+                    cancel(poll_id)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._quality_check_poll_id = None
+        self._quality_last_result = None
+        self._quality_interruption = None
+        self._quality_write_pending = None
+        self._quality_locate_restore = None
+        self._quality_pending_changed_rows = set()
+        self._quality_refresh_rules = False
+        self._quality_memory_store = None
+        self._quality_preserve_selection = False
+        self._quality_retranslation_plan = None
+        self._quality_retranslation_queue = []
+        self._quality_retranslation_active = None
+        self._quality_retranslation_results = None
+        self._quality_retranslation_busy = False
+        self._quality_retranslation_identity = None
+        refresh_after = getattr(self, "_quality_refresh_after_id", None)
+        if refresh_after is not None:
+            root = getattr(self, "root", None)
+            cancel = getattr(root, "after_cancel", None)
+            if callable(cancel):
+                try:
+                    cancel(refresh_after)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._quality_refresh_after_id = None
+        window = getattr(self, "_quality_window", None)
+        self._quality_window = None
+        if window is not None:
+            try:
+                window.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("关闭旧质检窗口失败: %s", exc)
 
     def _build_runtime_project(self) -> "TranslationProject":
         from ..domain.project import TranslationProject
@@ -2132,46 +3976,200 @@ class MainWindow:
             project.manually_edited_indices.clear()
         app_config = self.config_manager.get_app_config()
         api_config = self.config_manager.get_api_config(load_secret=False)
+        from ..application.batch_planner import BatchPlanningError
+        from ..application.cost_preview import build_cost_preview, format_cost_preview
+        from ..application.glossary_runtime import build_snapshot
         from ..application.preflight import PreflightSeverity, build_preflight_report
+        from ..application.translation_protocol_capabilities import (
+            ProtocolId,
+            resolve_translation_capabilities,
+        )
+        from ..domain.pricing import format_cost, units_to_cost
         from ..domain.translation import TranslationOptions
 
+        batch_size = min(
+            MAX_STABLE_TRANSLATION_BATCH_LINES,
+            max(1, int(app_config.get("batch_lines", DEFAULT_TRANSLATION_BATCH_LINES))),
+        )
+        if app_config.get(SMALL_MODEL_MODE_CONFIG_KEY, False):
+            batch_size = 1
         options = TranslationOptions(
             target_language=str(app_config.get("target_language", "")),
             model_name=str(api_config.get("model_name", "")),
-            batch_size=int(app_config.get("batch_lines", 20)),
+            batch_size=batch_size,
             temperature=float(api_config.get("temperature", 0.3)),
         )
-        report = build_preflight_report(
-            project,
-            options,
-            action=action,
-            provider=str(api_config.get("provider", "")),
-            glossary_terms=self._glossary_pairs(),
-            input_price_per_million=api_config.get("input_price_per_million"),
-            output_price_per_million=api_config.get("output_price_per_million"),
+        budget_note = ""
+        if action == "long_context":
+            preview = self._long_context_preflight_note(api_config)
+            if preview is None:
+                return False
+            budget, budget_note = preview
+        else:
+            budget = resolve_standard_budget(
+                configured_input_budget=min(
+                    MAX_STABLE_TRANSLATION_INPUT_TOKENS,
+                    int(app_config.get("batch_max_input_tokens", DEFAULT_TRANSLATION_INPUT_TOKENS)),
+                ),
+                model_context_tokens=resolve_model_context_tokens(api_config),
+                model_max_output_tokens=resolve_model_max_output_tokens(api_config),
+                max_batch_lines=batch_size,
+            )
+        selected_indices = self._selected_row_indices() if action == "selected" else None
+        base_prompt = str(app_config.get("translation_prompt", ""))
+        is_hunyuan = (
+            resolve_translation_capabilities(api_config).protocol_id == ProtocolId.HUNYUAN_MT.value
         )
+        glossary_pairs = self._glossary_pairs()
+        try:
+            report = build_preflight_report(
+                project,
+                options,
+                action=action,
+                selected_indices=selected_indices,
+                budget=budget,
+                base_prompt=base_prompt,
+                is_hunyuan=is_hunyuan,
+                provider=str(api_config.get("provider", "")),
+                glossary_terms=glossary_pairs,
+                input_price_per_million=api_config.get("input_price_per_million"),
+                output_price_per_million=api_config.get("output_price_per_million"),
+            )
+        except BatchPlanningError as exc:
+            messagebox.showerror("翻译预检", str(exc), parent=self.root)
+            return False
         self._last_preflight_report = report
+
+        # C1：只读费用预估；绝不触发网络请求或写入账本。
+        glossary_snapshot = None
+        effective_getter = getattr(self, "_effective_glossary_rules", None)
+        if callable(effective_getter) and glossary_pairs:
+            try:
+                rules: Any = effective_getter(options.target_language)
+                if rules:
+                    glossary_snapshot = build_snapshot(
+                        target_language=options.target_language, rules=tuple(rules)
+                    )
+            except Exception as exc:  # noqa: BLE001 - 预估失败不阻断既有预检
+                logger.debug("构建预检术语快照失败: %s", exc)
+        try:
+            cost_preview = build_cost_preview(
+                project,
+                options,
+                action=action,
+                provider=str(api_config.get("provider", "")),
+                api_config=api_config,
+                app_config=app_config,
+                selected_indices=selected_indices,
+                budget=budget,
+                base_prompt=base_prompt,
+                is_hunyuan=is_hunyuan,
+                glossary_snapshot=glossary_snapshot,
+                glossary_terms_count=len(glossary_pairs),
+            )
+            ledger = self._get_usage_ledger()
+            context_getter = getattr(self, "_current_book_context", None)
+            context = context_getter() if callable(context_getter) else None
+            book_id = str(getattr(context, "book_id", "") or "")
+            if ledger is not None and book_id and cost_preview.currency:
+                try:
+                    summary_rows = ledger.summary(book_id)
+                    for row in summary_rows:
+                        if row.currency == cost_preview.currency:
+                            from dataclasses import replace as _replace
+
+                            cost_preview = _replace(
+                                cost_preview,
+                                book_spent=units_to_cost(row.spent_units),
+                                book_spend_currency=row.currency,
+                            )
+                            break
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("读取本书费用汇总失败: %s", exc)
+            self._last_cost_preview = cost_preview
+            budget_mode = str(app_config.get("budget_control_mode", "off") or "off")
+            if budget_mode == "strict" and cost_preview.pending_lines > 0:
+                if ledger is None:
+                    messagebox.showerror(
+                        "预算控制", "严格预算模式需要可用账本，本次未发送。", parent=self.root
+                    )
+                    return False
+                if not cost_preview.price_configured:
+                    messagebox.showerror(
+                        "预算控制",
+                        "严格预算模式需要完整的输入/输出单价与币种配置；本次请求未发送。",
+                        parent=self.root,
+                    )
+                    return False
+                from ..application.spend_control import evaluate_spend
+                from ..domain.pricing import cost_units_ceil
+
+                estimated = cost_preview.cost_high or cost_preview.estimated_cost
+                required_units = cost_units_ceil(estimated) if estimated is not None else 0
+                spend_check = evaluate_spend(
+                    ledger,
+                    book_id,
+                    cost_preview.currency,
+                    required_units,
+                    mode=budget_mode,
+                )
+                if not spend_check.allowed:
+                    messagebox.showerror(
+                        "预算控制",
+                        spend_check.message or "等待预算：本次请求会超过本书预算上限。",
+                        parent=self.root,
+                    )
+                    return False
+            elif (
+                budget_mode == "remind"
+                and ledger is not None
+                and book_id
+                and cost_preview.pending_lines > 0
+                and cost_preview.price_configured
+            ):
+                from ..application.spend_control import evaluate_spend
+                from ..domain.pricing import cost_units_ceil
+
+                estimated = cost_preview.cost_high or cost_preview.estimated_cost
+                required_units = cost_units_ceil(estimated) if estimated is not None else 0
+                spend_check = evaluate_spend(
+                    ledger,
+                    book_id,
+                    cost_preview.currency,
+                    required_units,
+                    mode=budget_mode,
+                )
+                warnings_from_budget = spend_check.message if spend_check.warning else ""
+            else:
+                warnings_from_budget = ""
+        except Exception as exc:  # noqa: BLE001 - 费用预览故障保留原预检行为
+            logger.warning("费用预估失败: %s", exc)
+            self._last_cost_preview = None
+            cost_preview = None
+            warnings_from_budget = ""
+
         errors = [
             issue.message for issue in report.issues if issue.severity is PreflightSeverity.ERROR
         ]
         if errors:
             messagebox.showerror("翻译预检", "\n".join(errors), parent=self.root)
             return False
-        # LC-13：超长模式必须把同一策略解析出的有效预算展示给用户，且不得
-        # 无条件增加额外确认弹窗——只有普通模式的警告确认保持原样。
-        budget_note = ""
-        if action == "long_context":
-            budget_note = self._long_context_preflight_note(api_config)
-            if budget_note is None:
-                return False
+        # 超长模式沿用预算说明，不添加额外的确认对话框。
         warnings = [
             issue.message for issue in report.issues if issue.severity is PreflightSeverity.WARNING
         ]
+        if warnings_from_budget:
+            warnings.append(warnings_from_budget)
         if warnings and app_config.get("preflight_confirm_warnings", True) and not budget_note:
+            dialog_text = (
+                "\n".join(warnings)
+                + f"\n\n待翻译 {report.pending_lines} 行，预计输入 {report.estimated_input_tokens} token。"
+            )
+            if cost_preview is not None:
+                dialog_text += "\n\n" + format_cost_preview(cost_preview)
             approved = messagebox.askyesno(
                 "翻译预检",
-                "\n".join(warnings)
-                + f"\n\n待翻译 {report.pending_lines} 行，预计输入 {report.estimated_input_tokens} token。\n是否继续？",
+                dialog_text + "\n是否继续？",
                 parent=self.root,
             )
             if not approved:
@@ -2180,13 +4178,17 @@ class MainWindow:
             f"预检通过：待翻译 {report.pending_lines} 行，"
             f"预计输入 {report.estimated_input_tokens} token"
         )
+        if cost_preview is not None and cost_preview.price_configured:
+            summary += f"；估算 {format_cost(cost_preview.estimated_cost, cost_preview.currency)}"
         if budget_note:
             summary += f"；{budget_note}"
         self.update_status(summary)
         return True
 
-    def _long_context_preflight_note(self, api_config) -> str | None:
-        """解析超长模式的预算并返回展示文案；不可解析时提示并返回 ``None``。
+    def _long_context_preflight_note(
+        self, api_config
+    ) -> "tuple[ResolvedContextBudget, str] | None":
+        """解析超长模式的预算并返回预算与展示文案；不可解析时提示并返回 ``None``。
 
         与运行时共用 ``resolve_long_budget``：预检显示的模式与有效预算必须与
         实际运行一致（LC-13）。
@@ -2206,17 +4208,17 @@ class MainWindow:
             budget, model_context_tokens=resolve_model_context_tokens(api_config)
         )
         self.update_status(f"超长上下文翻译：{narrative.text}")
-        return narrative.text
+        return budget, narrative.text
 
     def _record_translation_usage(self, _result, _mode: str) -> None:
         get_snapshot = getattr(self.translator, "call_if_initialized", None)
-        if not callable(get_snapshot):
-            return
-        snapshot = get_snapshot("get_usage_snapshot")
-        if not isinstance(snapshot, dict):
-            return
-        self._usage_statistics.record_metrics_delta(snapshot, self._last_usage_snapshot)
-        self._last_usage_snapshot = dict(snapshot)
+        if callable(get_snapshot):
+            snapshot = get_snapshot("get_usage_snapshot")
+            if isinstance(snapshot, dict):
+                self._usage_statistics.record_metrics_delta(snapshot, self._last_usage_snapshot)
+                self._last_usage_snapshot = dict(snapshot)
+        if _mode == "quality_recheck" and _result is not None:
+            MainWindow._on_quality_retranslation_terminal(self, _result)
 
     def _run_primary_action(self):
         """P1-10：单一上下文主动作。
@@ -3462,6 +5464,7 @@ class MainWindow:
         flow = getattr(self, "_automatic_flow", None)
         if flow is not None:
             flow.cancel()
+        self._reset_quality_state_for_document_change()
         # Finish old-book bookkeeping before handing its write lease to another owner.
         worker = getattr(getattr(self, "_book_save_coordinator", None), "term_commit_worker", None)
         if worker is not None:
@@ -4520,6 +6523,8 @@ class MainWindow:
             )
             self._auto_term_document_version = -1
             self._schedule_save_to_target(0)
+            if getattr(self, "_quality_last_result", None) is not None:
+                self._on_quality_row_indices_changed(affected_indices)
         detail = f"{action}：写入 {len(result.rows)} 行，跳过 {result.skipped} 行，冲突 {result.conflicts} 行。"
         if result.journal_error:
             detail += f"历史完成凭证未写入，保留准备记录待恢复：{result.journal_error}"
@@ -5268,6 +7273,7 @@ class MainWindow:
 
     def _refresh_rows_after_group_restore(self, row_ids) -> None:
         """组撤销/重做后按文档模型刷新可见单元格。"""
+        refreshed_indices: list[int] = []
         for row_id in dict.fromkeys(str(item) for item in row_ids):
             index = self._row_index_of_row_id(row_id)
             if index < 0:
@@ -5282,6 +7288,9 @@ class MainWindow:
             values[2] = row.target
             self.translation_table.item(item_id, values=values)
             self._row_values_cache[item_id] = (str(values[1]), row.target)
+            refreshed_indices.append(index)
+        if refreshed_indices:
+            self._on_quality_row_indices_changed(tuple(refreshed_indices))
 
     def show_term_sync_history(self) -> None:
         history = self._term_sync_history()
@@ -5727,11 +7736,18 @@ class MainWindow:
             )
             for item in snapshot["terms"]
         )
+        series_rules = MainWindow._series_rules_for_book(
+            self,
+            str(getattr(book, "book_id", "") or MainWindow._current_series_book_id(self)),
+            row.target_language,
+        )
         effective = next(
             (
                 rule
                 for rule in merge_effective_rules(
-                    global_rules, book.confirmed_rules(), row.target_language
+                    (*global_rules, *series_rules),
+                    book.confirmed_rules(),
+                    row.target_language,
                 )
                 if rule.source == source
             ),
@@ -6184,6 +8200,7 @@ class MainWindow:
     @_term_feature_required(manual=False)
     def _on_book_rules_changed(self) -> None:
         """显式规则编辑授权本次同步；重开与普通保存仍只免费检查。"""
+        MainWindow._on_quality_rules_changed(self)
         self._auto_term_document_version = -1
         flow = getattr(self, "_automatic_flow", None)
         if flow is not None and flow.job is not None:
@@ -6753,6 +8770,8 @@ class MainWindow:
         receipts = prepared.actual_receipts(applied_operations)
         history.record_groups(receipts)
         self._queue_term_group_completion(history, receipts, document)
+        if applied:
+            self._on_quality_row_indices_changed(tuple(applied))
         return {
             "applied": len(applied),
             "skipped": prepared.skipped,
@@ -6969,6 +8988,7 @@ class MainWindow:
             if bound():
                 self._queue_term_group_completion(history, result, document)
                 if applied_rows:
+                    self._on_quality_row_indices_changed(tuple(applied_rows))
                     self._schedule_save_to_target(0)
                 if cancelled.is_set():
                     self.update_status(
@@ -7709,7 +9729,11 @@ class MainWindow:
             if worker is not None:
                 global_rules = tuple(self.config_manager.get_glossary_rules(language))
                 self._ensure_global_glossary_readable()
-                worker.submit(batch, global_rules)
+                book_id = MainWindow._current_series_book_id(self)
+                series_rules = (
+                    MainWindow._series_rules_for_book(self, book_id, language) if book_id else ()
+                )
+                worker.submit(batch, (*global_rules, *series_rules))
             else:
                 # Standalone adapters without a book lifecycle remain synchronous.
                 record_term_commit(
@@ -8013,6 +10037,28 @@ class MainWindow:
             tuple(self._document.row(index).target_language for index in range(len(source_lines))),
         )
 
+    @staticmethod
+    def _auxiliary_completion(complete, frozen, prompt, system_prompt):
+        from dataclasses import replace
+        from inspect import signature
+
+        from ..application.usage_ledger import AccountingBlocked, new_logical_request_id
+
+        kwargs = {"system_prompt": system_prompt, "temperature": 0.2}
+        try:
+            supported = "usage_context" in signature(complete).parameters
+        except (TypeError, ValueError):
+            supported = False
+        if supported:
+            kwargs["usage_context"] = replace(
+                frozen, logical_request_id=new_logical_request_id(frozen.feature)
+            )
+        elif frozen.budget_mode == "strict":
+            raise AccountingBlocked(
+                "ledger_unavailable", "当前服务无法执行严格预算控制，未发送请求。"
+            )
+        return complete(prompt, **kwargs)
+
     def _candidate_ai_request_fn(self):
         """Return a (prompt -> text) callable, or ``None`` when unavailable.
 
@@ -8032,9 +10078,12 @@ class MainWindow:
 
             language = str(self.config_manager.get_app_config().get("target_language", "中文"))
             system_prompt = build_analysis_system_prompt(language)
+            run_id = f"candidate:{uuid.uuid4().hex[:12]}"
+
+            frozen = MainWindow._usage_accounting_context(self, "candidate_analysis", run_id)
 
             def request(prompt: str):
-                return complete(prompt, system_prompt=system_prompt, temperature=0.2)
+                return MainWindow._auxiliary_completion(complete, frozen, prompt, system_prompt)
 
             return request
         except Exception as exc:  # noqa: BLE001
@@ -8053,8 +10102,12 @@ class MainWindow:
         if not callable(complete):
             return None
 
+        frozen = MainWindow._usage_accounting_context(
+            self, "auto_glossary", f"glossary:{uuid.uuid4().hex[:12]}"
+        )
+
         def request(prompt: str, system_prompt: str):
-            return complete(prompt, system_prompt=system_prompt, temperature=0.2)
+            return MainWindow._auxiliary_completion(complete, frozen, prompt, system_prompt)
 
         return request
 
@@ -8077,22 +10130,71 @@ class MainWindow:
     def _current_inherited_rules(self, language: str) -> tuple[GlossaryRule, ...]:
         rules = self.config_manager.get_glossary_rules(language)
         self._ensure_global_glossary_readable()
-        return rules
+        book_id = MainWindow._current_series_book_id(self)
+        series_rules = MainWindow._series_rules_for_book(self, book_id, language)
+        if not series_rules:
+            return rules
+        from ..domain.series import resolve_series_effective_rules
+
+        return resolve_series_effective_rules(rules, series_rules, (), language)
+
+    def _series_books_dir(self):
+        storage_paths = getattr(self, "storage_paths", None)
+        books_dir = getattr(storage_paths, "books_dir", None)
+        if books_dir is not None:
+            return Path(str(books_dir))
+        app_paths = getattr(self, "app_paths", None)
+        data_dir = getattr(app_paths, "data_dir", None)
+        if data_dir is not None:
+            return Path(str(data_dir)) / "books"
+        return None
+
+    def _current_series_book_id(self) -> str:
+        context_getter = getattr(self, "_current_book_context", None)
+        context = context_getter() if callable(context_getter) else None
+        book_id = str(getattr(context, "book_id", "") or "")
+        if not book_id:
+            session = getattr(getattr(self, "file_importer", None), "session", None)
+            book_id = str(getattr(session, "book_id", "") or "")
+        return book_id
+
+    def _series_rules_for_book(self, book_id: str, language: str) -> tuple[GlossaryRule, ...]:
+        books_dir = MainWindow._series_books_dir(self)
+        if books_dir is None or not book_id:
+            return ()
+        from ..application.series_service import load_series_rules_for_book
+
+        try:
+            rules = load_series_rules_for_book(books_dir, book_id, language)
+            self._series_rule_error = ""
+            return rules
+        except Exception as exc:  # noqa: BLE001 - keep local translation usable, mark unavailable
+            self._series_rule_error = str(exc)
+            logger.warning("读取系列规则失败: %s", exc)
+            raise
 
     def _effective_glossary_rules(self, language: str | None = None) -> tuple[GlossaryRule, ...]:
-        """Global rules merged with the current book's confirmed rules (§5)."""
+        """Global + series + book three-layer rules resolved deterministically (S2)."""
         language = language or str(self.config_manager.get_app_config().get("target_language", ""))
         global_rules = self.config_manager.get_glossary_rules(language)
         self._ensure_global_glossary_readable()
         store = self._current_book_glossary_store()
-        if store is None:
+        book_rules: tuple[GlossaryRule, ...] = ()
+        book_id = MainWindow._current_series_book_id(self)
+        if store is not None:
+            document = store.load()
+            error = getattr(store, "corrupt_error", "") or getattr(store, "unsupported_error", "")
+            if isinstance(error, str) and error:
+                raise ValueError(error)
+            if document is not None:
+                book_rules = document.confirmed_rules()
+                book_id = book_id or str(getattr(document, "book_id", "") or "")
+        series_rules = MainWindow._series_rules_for_book(self, book_id, language)
+        if not series_rules and store is None:
             return global_rules
-        from ..domain.book_glossary import merge_effective_rules
+        from ..domain.series import resolve_series_effective_rules
 
-        document = store.load()
-        if document is None:
-            return global_rules
-        return merge_effective_rules(global_rules, document.confirmed_rules(), language)
+        return resolve_series_effective_rules(global_rules, series_rules, book_rules, language)
 
     def run_book_term_recheck(self):
         """Legacy explicit recheck remains available while enhanced mode is off."""
@@ -8497,6 +10599,7 @@ class MainWindow:
     # ── 状态更新 ──────────────────────────────────────
 
     def _on_settings_updated(self, refresh_engine=True):
+        MainWindow._on_quality_rules_changed(self)
         self._refresh_shared_translation_policy()
         if not refresh_engine:
             self.api_status_label.config(text="API: 正在检查")
@@ -8600,6 +10703,7 @@ class MainWindow:
           仅用于完整性，按 ``"proceed"`` 处理。
         """
         self._closed = True
+        self._reset_quality_state_for_document_change()
         flow = getattr(self, "_automatic_flow", None)
         if flow is not None:
             flow.cancel()

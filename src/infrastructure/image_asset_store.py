@@ -29,7 +29,7 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 from threading import Lock
-from typing import Dict
+from typing import Any, Dict
 
 from ..utils.logger import get_logger
 from .atomic_file import write_bytes_atomic
@@ -352,7 +352,7 @@ def load_image_base64(mapping_dir: Path, image_info: Dict) -> str:
     return ""
 
 
-def load_image_bytes(mapping_dir: Path, image_info: Dict) -> bytes | None:
+def load_image_bytes(mapping_dir: Path, image_info: Dict[str, Any]) -> bytes | None:
     """Batch-C：按需加载图片二进制数据（binary-first）。
 
     优先从 local_path 读取并验证 checksum；仅在校验失败、文件缺失或

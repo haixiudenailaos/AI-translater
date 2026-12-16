@@ -27,6 +27,7 @@ from ..application.translation_admission import (
     resolve_translation_admission,
     supports_thinking_disable,
 )
+from ..application.usage_ledger import AccountingBlocked, UsageAccountingContext
 from ..config.translation_profile import normalize_openai_base_url
 from ..core.smart_cache import SmartCache
 from ..domain.errors import (
@@ -505,10 +506,16 @@ class BaseAPI:
         *,
         system_prompt: str | None = None,
         temperature: float | None = None,
+        usage_context: UsageAccountingContext | None = None,
     ) -> str | None:
         client = self.create_auxiliary_client()
         try:
-            return client.complete(prompt, system_prompt=system_prompt, temperature=temperature)
+            return client.complete(
+                prompt,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                usage_context=usage_context,
+            )
         finally:
             client.close()
 
@@ -518,6 +525,7 @@ class BaseAPI:
         *,
         system_prompt: str | None = None,
         temperature: float | None = None,
+        usage_context: UsageAccountingContext | None = None,
     ) -> str | None:
         """One plain (non-stream) chat completion for auxiliary tasks.
 
@@ -530,7 +538,7 @@ class BaseAPI:
         context: Dict[str, Any] = {"temperature": temperature if temperature is not None else 0.2}
         if system_prompt:
             context["system_prompt"] = system_prompt
-        return self._direct_translate(prompt, context)
+        return self._direct_translate(prompt, context, usage_context=usage_context)
 
     def _direct_translate(
         self,
@@ -538,6 +546,7 @@ class BaseAPI:
         context: Dict[str, Any] | None = None,
         *,
         raise_errors: bool = False,
+        usage_context: UsageAccountingContext | None = None,
     ) -> str | None:
         if not self.api_key:
             logger.warning("API密钥为空")
@@ -563,6 +572,7 @@ class BaseAPI:
             "stream": False,
         }
         input_tokens = estimate_tokens((context.get("system_prompt") or "") + "\n" + text)
+        physical_attempt_no = 0
 
         for attempt in range(self._max_attempts + 1):
             if self._cancel_event.is_set():
@@ -581,9 +591,48 @@ class BaseAPI:
                 else self._thinking_request_fields()
             )
             self._notify_request_started(thinking_fields)
-            request_data = {**base_request_data, **self._output_request_fields(), **thinking_fields}
+            output_fields = self._output_request_fields()
+            if usage_context and usage_context.budget_mode == "strict" and not output_fields:
+                cap = self.config.get("max_output_tokens")
+                parameter = self.config.get("output_token_parameter", "max_tokens")
+                if (
+                    type(cap) is int
+                    and cap > 0
+                    and parameter in ("max_tokens", "max_completion_tokens")
+                ):
+                    output_fields = {parameter: cap}
+            request_data = {**base_request_data, **output_fields, **thinking_fields}
+            usage_attempt = None
             try:
                 self._require_request_identity(context)
+                output_cap = request_data.get(
+                    "max_tokens", request_data.get("max_completion_tokens")
+                )
+                if usage_context is not None:
+                    physical_attempt_no += 1
+                    usage_attempt = usage_context.begin_physical_attempt(
+                        physical_attempt_no,
+                        input_tokens=input_tokens,
+                        max_output_tokens=self._reservation_cap(
+                            usage_context, output_cap, input_tokens
+                        ),
+                    )
+                    if self._cancel_event.is_set():
+                        usage_context.release(usage_attempt)
+                        return None
+                    usage_context.mark_sent(usage_attempt)
+
+                def settle(usage_value: object, output_text: str) -> None:
+                    nonlocal usage_attempt
+                    if usage_context is not None and usage_attempt is not None:
+                        usage_context.complete_with_usage(
+                            usage_attempt,
+                            usage_value,
+                            estimated_input_tokens=input_tokens,
+                            estimated_output_tokens=estimate_tokens(output_text or ""),
+                        )
+                        usage_attempt = None
+
                 # R2-BUG-023：跟踪活动请求
                 with self._using_client() as client:
                     resp = client.post(
@@ -598,7 +647,10 @@ class BaseAPI:
                         if result.get("choices"):
                             message = result["choices"][0].get("message") or {}
                             self._record_reasoning_presence(message.get("reasoning_content"))
-                            return message.get("content")
+                            content = message.get("content")
+                            settle(self._request_local.metadata.get("usage"), str(content or ""))
+                            return content
+                        settle(self._request_local.metadata.get("usage"), "")
                     else:
                         # P1-5：响应正文走有界摘要，避免超长 JSON 占满日志
                         logger.error(
@@ -610,6 +662,7 @@ class BaseAPI:
                             resp.status_code, resp.text, request_profile=self._identity_config()
                         )
                         if capacity is not None:
+                            settle(None, "")
                             raise TranslationContextCapacityError(
                                 f"{CONTEXT_CAPACITY_MARKER}API 请求超出模型上下文容量 "
                                 f"(HTTP {resp.status_code})",
@@ -634,16 +687,19 @@ class BaseAPI:
                             )
                             self._refresh_output_after_thinking_rejection()
                             logger.warning("服务不支持关闭思考参数，移除该参数后兼容重试一次")
+                            settle(None, "")
                             continue
                         retryable = self._is_retryable_status(resp.status_code)
                         retry_after = self._response_retry_after(resp)
                         if retryable and attempt < self._max_attempts - 1:
+                            settle(None, "")
                             self._record_retry(rate_limited=resp.status_code == 429)
                             self._notify_retryable_response(resp.status_code, retry_after)
                             self._cancel_event.wait(self._retry_delay(attempt, resp))
                             continue
                         if resp.status_code == 429:
                             self._record_rate_limit()
+                        settle(None, "")
                         if raise_errors:
                             raise TranslationRequestError(
                                 f"API 请求失败：HTTP {resp.status_code}",
@@ -653,9 +709,16 @@ class BaseAPI:
                                 ),
                             )
                         return None
+            except AccountingBlocked as exc:
+                if usage_context is not None:
+                    usage_context.release(usage_attempt)
+                raise TranslationRequestError(str(exc)) from exc
             except TranslationRequestError:
                 raise
             except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as exc:
+                if usage_context is not None and usage_attempt is not None:
+                    usage_context.complete_unknown(usage_attempt, meter_source="transport_failure")
+                    usage_attempt = None
                 if self._cancel_event.is_set():
                     return None
                 if attempt < self._max_attempts - 1:
@@ -668,6 +731,9 @@ class BaseAPI:
                     raise TranslationRequestError("API 连接失败") from exc
                 return None
             except Exception as e:
+                if usage_context is not None and usage_attempt is not None:
+                    usage_context.complete_unknown(usage_attempt, meter_source="request_failure")
+                    usage_attempt = None
                 if not self._cancel_event.is_set():
                     logger.error("翻译请求失败: %s", e)
                     if raise_errors:
@@ -920,6 +986,18 @@ class BaseAPI:
             return {"thinking": {"type": "disabled"}}
         return {}
 
+    @staticmethod
+    def _reservation_cap(
+        usage_context: UsageAccountingContext, output_cap: object, input_tokens: int
+    ) -> int:
+        if isinstance(output_cap, int) and output_cap > 0:
+            return output_cap
+        if usage_context.budget_mode == "strict":
+            raise AccountingBlocked(
+                "no_output_limit", "严格预算模式需要明确的输出上限，请求未发送。"
+            )
+        return max(512, input_tokens * 2)
+
     def _output_request_fields(self) -> Dict[str, Any]:
         limit = getattr(self._request_local, "output_token_limit", None)
         if limit is None:
@@ -939,6 +1017,7 @@ class BaseAPI:
         output_token_limit: int | None = None,
         expected_identity_digest: str | None = None,
         refresh_output_token_limit: Callable[[], int | None] | None = None,
+        usage_context: UsageAccountingContext | None = None,
     ) -> str | None:
         """Document transport; only the translator may approve cache writes.
 
@@ -952,7 +1031,11 @@ class BaseAPI:
         self._request_local.document_request = True
         try:
             return self.translate_stream_enhanced(
-                text, callback, context, system_prompt=system_prompt
+                text,
+                callback,
+                context,
+                system_prompt=system_prompt,
+                usage_context=usage_context,
             )
         finally:
             self._request_local.output_token_limit = None
@@ -978,11 +1061,66 @@ class BaseAPI:
         """
         return getattr(self._request_local, "last_finish_reason", None)
 
+    def translate_stream_enhanced(
+        self,
+        text: str,
+        callback: Callable[[str], None] | None = None,
+        context: Dict[str, Any] | None = None,
+        stream_id: str | None = None,
+        system_prompt: str | None = None,
+        usage_context: UsageAccountingContext | None = None,
+    ) -> str | None:
+        # Admission precedes every cache lookup/replay, including hit paths.
+        self._require_request_identity(context)
+        self._reset_response_metadata()
+        if self.cache:
+            cached = self.cache.get(text, context)
+            if cached:
+                if usage_context is not None:
+                    usage_context.record_cache_hit()
+                self._request_local.metadata.update(
+                    from_cache=True, stream_complete=True, finish_reason="stop"
+                )
+                self._request_local.last_finish_reason = "stop"
+                if callback:
+                    # 缓存命中应在返回前同步回放，避免后台回调在任务已经
+                    # 完成后继续修改 UI。
+                    callback(cached)
+                return cached
+        if not self.enable_stream:
+            direct_context = dict(context or {})
+            direct_context["system_prompt"] = system_prompt
+            result = self._direct_translate(
+                text,
+                direct_context,
+                raise_errors=getattr(self._request_local, "document_request", False),
+                usage_context=usage_context,
+            )
+            if callback and result:
+                callback(result)
+            return result
+        if stream_id and callback:
+            self.stream_callbacks[stream_id] = callback
+        try:
+            result = self.translate_stream(
+                text,
+                callback,
+                system_prompt=system_prompt,
+                usage_context=usage_context,
+            )
+            # The caller validates alignment and truncation before committing.
+            return result
+        finally:
+            if stream_id:
+                self.stream_callbacks.pop(stream_id, None)
+
     def translate_stream(
         self,
         text: str,
         callback: Callable[[str], None] | None = None,
         system_prompt: str | None = None,
+        *,
+        usage_context: UsageAccountingContext | None = None,
     ) -> str | None:
         if self._cancel_event.is_set():
             return None
@@ -997,6 +1135,25 @@ class BaseAPI:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": text})
         input_tokens = estimate_tokens((system_prompt or "") + "\n" + text)
+        physical_attempt_no = 0
+        usage_attempt = None
+
+        def settle(usage_value: object, output_text: str) -> None:
+            nonlocal usage_attempt
+            if usage_context is not None and usage_attempt is not None:
+                usage_context.complete_with_usage(
+                    usage_attempt,
+                    usage_value,
+                    estimated_input_tokens=input_tokens,
+                    estimated_output_tokens=estimate_tokens(output_text or ""),
+                )
+                usage_attempt = None
+
+        def settle_unknown(meter_source: str) -> None:
+            nonlocal usage_attempt
+            if usage_context is not None and usage_attempt is not None:
+                usage_context.complete_unknown(usage_attempt, meter_source=meter_source)
+                usage_attempt = None
 
         for attempt in range(self._max_attempts + 1):
             # The extra iteration exists only for the one-time thinking
@@ -1008,6 +1165,7 @@ class BaseAPI:
             started_at = time.perf_counter()
             first_token_at = None
             content_parts: List[str] = []
+            usage_attempt = None
             self._reset_response_metadata()
             self._record_attempt(input_tokens)
             try:
@@ -1024,6 +1182,23 @@ class BaseAPI:
                     )
                     self._require_request_identity()
                     self._notify_request_started(thinking_fields)
+                    output_fields = self._output_request_fields()
+                    output_cap = output_fields.get(
+                        "max_tokens", output_fields.get("max_completion_tokens")
+                    )
+                    if usage_context is not None:
+                        physical_attempt_no += 1
+                        usage_attempt = usage_context.begin_physical_attempt(
+                            physical_attempt_no,
+                            input_tokens=input_tokens,
+                            max_output_tokens=self._reservation_cap(
+                                usage_context, output_cap, input_tokens
+                            ),
+                        )
+                        if self._cancel_event.is_set():
+                            usage_context.release(usage_attempt)
+                            return None
+                        usage_context.mark_sent(usage_attempt)
                     with client.stream(
                         "POST",
                         f"{normalize_openai_base_url(self.base_url)}/chat/completions",
@@ -1033,7 +1208,7 @@ class BaseAPI:
                             "messages": messages,
                             "temperature": self.temperature,
                             "stream": True,
-                            **self._output_request_fields(),
+                            **output_fields,
                             **(
                                 {"stream_options": {"include_usage": True}}
                                 if self.config.get(
@@ -1052,6 +1227,7 @@ class BaseAPI:
                                 status_code, response.text, request_profile=self._identity_config()
                             )
                             if capacity is not None:
+                                settle(None, "")
                                 raise TranslationContextCapacityError(
                                     f"{CONTEXT_CAPACITY_MARKER}API 请求超出模型上下文容量 "
                                     f"(HTTP {status_code})",
@@ -1081,6 +1257,7 @@ class BaseAPI:
                                 )
                                 self._refresh_output_after_thinking_rejection()
                                 logger.warning("服务不支持关闭思考参数，移除该参数后兼容重试一次")
+                                settle(None, "")
                                 continue
                             rate_limited = status_code == 429
                             retry_after_seconds = self._response_retry_after(response)
@@ -1088,6 +1265,7 @@ class BaseAPI:
                                 self._is_retryable_status(status_code)
                                 and attempt < self._max_attempts - 1
                             ):
+                                settle(None, "")
                                 self._record_retry(rate_limited=rate_limited)
                                 self._notify_retryable_response(status_code, retry_after_seconds)
                                 delay = self._retry_delay(attempt, response)
@@ -1104,6 +1282,7 @@ class BaseAPI:
                                 self._record_rate_limit()
                             # P1-5：响应正文走有界摘要 + 脱敏，用于异常消息
                             body = _summarize_response_body(response.text)
+                            settle(None, "")
                             # 队列并发优化（§8.2）：把 Retry-After 透传给上层
                             # 共享 ProviderLimiter，使其在 Provider 范围统一 cooldown。
                             raise TranslationRequestError(
@@ -1115,6 +1294,7 @@ class BaseAPI:
                         # PERF-001：用列表累积避免字符串拼接 O(n²)
                         for line in response.iter_lines():
                             if self._cancel_event.is_set():
+                                settle_unknown("cancelled_after_send")
                                 return None
                             if line.startswith("data: "):
                                 data_str = line[6:]
@@ -1147,10 +1327,12 @@ class BaseAPI:
                                     continue
                         result = "".join(content_parts)
                         if self.last_finish_reason() == "content_filter":
+                            settle(self._request_local.metadata.get("usage"), result)
                             raise TranslationRequestError(
                                 "服务商拒绝输出译文（content_filter），请检查内容或更换模型"
                             )
                         if not result:
+                            settle(self._request_local.metadata.get("usage"), "")
                             if attempt < self._max_attempts - 1:
                                 self._record_retry()
                                 self._cancel_event.wait(self._retry_delay(attempt))
@@ -1161,11 +1343,21 @@ class BaseAPI:
                             first_token_at=first_token_at or time.perf_counter(),
                             output_text=result,
                         )
+                        settle(self._request_local.metadata.get("usage"), result)
                         return result
 
+            except AccountingBlocked as exc:
+                if usage_context is not None and usage_attempt is not None:
+                    usage_context.release(usage_attempt)
+                    usage_attempt = None
+                raise TranslationRequestError(str(exc)) from exc
             except TranslationRequestError:
+                if usage_context is not None and usage_attempt is not None:
+                    usage_context.complete_unknown(usage_attempt, meter_source="request_error")
+                    usage_attempt = None
                 raise
             except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as e:
+                settle_unknown("transport_failure")
                 if self._cancel_event.is_set():
                     return None
                 # 已产生内容时不重试，避免把同一批译文重复回放到 UI。
@@ -1191,6 +1383,7 @@ class BaseAPI:
                     continue
                 raise TranslationRequestError(f"网络请求失败: {e}") from e
             except Exception as e:
+                settle_unknown("stream_failure")
                 if self._cancel_event.is_set():
                     return None
                 detail = str(e).strip() or e.__class__.__name__
@@ -1282,50 +1475,6 @@ class BaseAPI:
         if result and self.cache:
             self.cache.set(text, result, context)
         return result
-
-    def translate_stream_enhanced(
-        self,
-        text: str,
-        callback: Callable[[str], None] | None = None,
-        context: Dict[str, Any] | None = None,
-        stream_id: str | None = None,
-        system_prompt: str | None = None,
-    ) -> str | None:
-        # Admission precedes every cache lookup/replay, including hit paths.
-        self._require_request_identity(context)
-        self._reset_response_metadata()
-        if self.cache:
-            cached = self.cache.get(text, context)
-            if cached:
-                self._request_local.metadata.update(
-                    from_cache=True, stream_complete=True, finish_reason="stop"
-                )
-                self._request_local.last_finish_reason = "stop"
-                if callback:
-                    # 缓存命中应在返回前同步回放，避免后台回调在任务已经
-                    # 完成后继续修改 UI。
-                    callback(cached)
-                return cached
-        if not self.enable_stream:
-            direct_context = dict(context or {})
-            direct_context["system_prompt"] = system_prompt
-            result = self._direct_translate(
-                text,
-                direct_context,
-                raise_errors=getattr(self._request_local, "document_request", False),
-            )
-            if callback and result:
-                callback(result)
-            return result
-        if stream_id and callback:
-            self.stream_callbacks[stream_id] = callback
-        try:
-            result = self.translate_stream(text, callback, system_prompt=system_prompt)
-            # The caller validates alignment and truncation before committing.
-            return result
-        finally:
-            if stream_id:
-                self.stream_callbacks.pop(stream_id, None)
 
     def _simulate_stream_output(
         self, text: str, callback: Callable[[str], None], chunk_size: int = 3, delay: float = 0.05

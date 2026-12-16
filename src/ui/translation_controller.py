@@ -10,6 +10,7 @@ import time
 import tkinter as tk
 import uuid
 from collections import deque
+from collections.abc import Iterable
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import TYPE_CHECKING, Any, Callable, List, Tuple, cast
@@ -99,6 +100,10 @@ class TranslationController:
     _term_run_finished_callback: (
         Callable[[str, BatchTranslationResult | None, str], None] | None
     ) = None
+    #: C2/C3：主窗口注入的逐请求账本提供者；测试替身保持 None。
+    usage_ledger_provider: Callable[[], object] | None = None
+    #: S2：系列三层规则读取回调 (book_id, language) -> rules；无系列时返回空。
+    series_rules_provider: Callable[[str, str], object] | None = None
 
     def __init__(
         self,
@@ -136,6 +141,7 @@ class TranslationController:
         capture_export_snapshot: Callable[[], EpubDocumentSnapshot] | None = None,
         get_session_id: Callable[[], str | None] | None = None,
         get_chapter_ids: Callable[[], tuple[str, ...]] | None = None,
+        on_document_rows_changed: Callable[[Iterable[int]], None] | None = None,
     ):
         from ..application.feature_availability import get_default_feature_availability
 
@@ -179,6 +185,7 @@ class TranslationController:
         self._preflight_callback = preflight_callback
         self._on_run_terminal = on_run_terminal or (lambda _result, _mode: None)
         self._on_retranslated = on_retranslated or (lambda _indices: None)
+        self._on_document_rows_changed = on_document_rows_changed or (lambda _indices: None)
 
         # Translation state
         self.is_translating = False
@@ -416,7 +423,7 @@ class TranslationController:
         ):
             runtime = self._create_glossary_runtime()
             self._run_glossary_runtime = runtime
-            if mode in ("retranslate", "term_recheck"):
+            if mode in ("retranslate", "term_recheck", "quality_recheck"):
                 self._write_glossary_runtime = runtime
                 snapshot = runtime.snapshot(self._result_target_language)
                 self._write_glossary_digest = snapshot.execution_digest()
@@ -644,7 +651,7 @@ class TranslationController:
         source_lines, _target_lines = self.get_table_data()
         valid = [
             index
-            for index in indices
+            for index in dict.fromkeys(indices)
             if isinstance(index, int)
             and 0 <= index < len(source_lines)
             and source_lines[index].strip()
@@ -800,14 +807,7 @@ class TranslationController:
                 self.context_menu.grab_release()
 
     def translate_selected_rows(self):
-        """翻译选中的行
-
-        新墟功能：
-        1. 获取用户选中的所有行
-        2. 提取这些行的原文
-        3. 单独翻译这些行
-        4. 将翻译结果写回对应的译文栏
-        """
+        """先按文档原文准备选区，预检通过后才切换到运行状态。"""
         if not self._can_start_translation():
             return
 
@@ -822,34 +822,36 @@ class TranslationController:
             messagebox.showwarning("配置警告", "请先配置API设置")
             self.open_settings()
             return
-        if not self._confirm_preflight("selected"):
-            return
-
-        # 提取选中行的原文和位置信息
+        # Treeview.item(item)["values"] 会将 "00123" 自动转换为整数。
+        # 与回写一样按适配器映射到文档，只有独立控制器才回退到原始 Tcl 字符串。
         selected_data = []
+        doc = getattr(self, "_document", None)
+        adapter = getattr(self, "_table_adapter", None)
         for item in selection:
-            values = self.translation_table.item(item)["values"]
-            if values:
-                line_num = values[0]  # 行号
-                source_text = values[1]  # 原文
-                selected_data.append(
-                    {"item": item, "line_num": line_num, "source_text": source_text}
-                )
+            if doc is not None and adapter is not None:
+                index = adapter.find_row_index(item)
+                if not 0 <= index < doc.row_count:
+                    continue
+                source = doc.row(index).source
+                line_num = index + 1
+            else:
+                values = self.translation_table.item(item, "values")
+                if len(values) < 2:
+                    continue
+                line_num, source = values[0], str(values[1])
+            if source.strip():
+                selected_data.append({"item": item, "line_num": line_num, "source_text": source})
 
         if not selected_data:
             messagebox.showwarning("翻译警告", "选中的行没有内容")
             return
+        combined_source = "\n".join(row["source_text"] for row in selected_data)
+        if not self._confirm_preflight("selected"):
+            return
 
-        # 更新界面状态
         self.is_translating = True
         self._set_control_states(tk.DISABLED, tk.DISABLED, tk.NORMAL)
-
-        # 保存选中的数据（用于渲染时定位）
         self._selected_translation_data = selected_data
-
-        # 提取原文内容
-        source_texts = [item["source_text"] for item in selected_data]
-        combined_source = "\n".join(source_texts)
 
         # P0-4：在主线程生成 run_id 并通过参数传入工作线程
         run_id = self._begin_run("selected")
@@ -878,9 +880,11 @@ class TranslationController:
             return GlossaryRuntime(
                 self.config_manager,
                 store_getter(),
+                book_id=str(getattr(context, "book_id", "") or ""),
                 source_lines=sources,
                 chapter_ids=chapters,
                 usage_sink=sink,
+                series_rules_provider=getattr(self, "series_rules_provider", None),
             )
         getter = getattr(self, "get_mapping_dir", None)
         raw_mapping = getter() if callable(getter) else None
@@ -891,11 +895,13 @@ class TranslationController:
             source_lines=sources,
             chapter_ids=chapters,
             usage_sink=sink,
+            series_rules_provider=getattr(self, "series_rules_provider", None),
         ) or GlossaryRuntime(
             self.config_manager,
             source_lines=sources,
             chapter_ids=chapters,
             usage_sink=sink,
+            series_rules_provider=getattr(self, "series_rules_provider", None),
         )
 
     def _prepare_glossary_runtime(self, run_id: str | None = None) -> None:
@@ -927,6 +933,32 @@ class TranslationController:
             engine.target_language_override = getattr(self, "_run_target_language_override", None)
             engine.force_glossary_injection = getattr(
                 self, "_run_term_consistency_enabled", self._term_consistency_enabled()
+            )
+            provider = getattr(self, "usage_ledger_provider", None)
+            if callable(provider):
+                try:
+                    engine.usage_ledger = provider()
+                except Exception as exc:  # noqa: BLE001 - accounting failure must be visible later
+                    logger.warning("初始化费用账本失败: %s", exc)
+                    engine.usage_ledger = None
+            from ..application.usage_ledger import (
+                FEATURE_QUALITY,
+                FEATURE_SELECTED,
+                FEATURE_TERM_PATCH,
+                FEATURE_TEXT,
+            )
+
+            mode = str(getattr(self, "_current_mode", "") or "")
+            engine.usage_feature = {
+                "selected": FEATURE_SELECTED,
+                "term_recheck": FEATURE_TERM_PATCH,
+                "quality_recheck": FEATURE_QUALITY,
+            }.get(mode, FEATURE_TEXT)
+            engine.usage_origin = "editor"
+            session_getter = getattr(self, "_get_session_id", None)
+            session_id = session_getter() if callable(session_getter) else None
+            engine.usage_session_scope = (
+                f"session:{session_id}" if session_id else "session-unscoped"
             )
         self._active_glossary_runtime = runtime
 
@@ -1296,6 +1328,11 @@ class TranslationController:
             and self._discard_progress_for_run == getattr(self, "_current_run_id", None)
         ):
             return {}
+        if getattr(self, "_current_mode", None) == "quality_recheck":
+            empty = {index for index, value in updates.items() if not value.strip()}
+            if empty:
+                self._skipped_write_indices.update(empty)
+                updates = {index: value for index, value in updates.items() if index not in empty}
         accepted: dict[int, str] = {}
         committed_updates: dict[int, str] = {}
         retranslated_indices: set[int] = set()
@@ -1465,6 +1502,10 @@ class TranslationController:
                 f"{getattr(self, '_current_run_id', '')}:{getattr(self, '_committing_batch_start', 0)}",
                 **extra,
             )
+        if accepted:
+            rows_changed = getattr(self, "_on_document_rows_changed", None)
+            if callable(rows_changed):
+                rows_changed(tuple(accepted))
         return accepted
 
     def _revert_streaming_preview(self) -> None:
@@ -1559,6 +1600,18 @@ class TranslationController:
         try:
             result = self._take_pending_result(event.run_id)
             if result is None:
+                # Keep the quality queue from waiting forever on a worker exception.
+                if mode == "quality_recheck":
+                    self._on_run_terminal(
+                        BatchTranslationResult(
+                            status=TranslationStatus.CANCELLED
+                            if is_cancelled
+                            else TranslationStatus.FAILED,
+                            lines=[],
+                            error_message=event.message or "未收到重译结果",
+                        ),
+                        mode,
+                    )
                 # worker 异常时只发布了 RUN_FAILED 事件，没有结构化结果
                 if is_failed:
                     self._handle_translation_failed(event.message or "未知错误")
@@ -1732,6 +1785,21 @@ class TranslationController:
             else:
                 self.progress_var.set(100)
                 self.status_updater("术语补修翻译完成，正在核验一致性")
+            return
+
+        if getattr(self, "_current_mode", None) == "quality_recheck":
+            # Q3: only the confirmed sparse set runs; never auto-start the
+            # missing-translation flow for unrelated rows.
+            if result.status == TranslationStatus.PARTIAL:
+                self.progress_var.set(min(99.0, self.progress_var.get()))
+                self.status_updater(
+                    f"质检定向重译部分完成（{len(result.failed_indices)} 行失败），正在复检"
+                )
+            else:
+                self.progress_var.set(100)
+                self.status_updater("质检定向重译完成，正在复检")
+            if result.status != TranslationStatus.CANCELLED and not result.is_failed:
+                self.schedule_save(delay_ms=0)
             return
 
         # 成功或部分成功：存在未可信完成的行时不得显示最终的 100%。
@@ -2559,7 +2627,12 @@ class TranslationController:
                 return
 
             image_map = (
-                load_image_translation_result(current_mapping_dir) if current_mapping_dir else None
+                load_image_translation_result(
+                    current_mapping_dir,
+                    target_language=self.config_manager.get_app_config().get("target_language", ""),
+                )
+                if current_mapping_dir
+                else None
             )
             image_text_map = (
                 load_image_text_translations(current_mapping_dir) if current_mapping_dir else None
@@ -2663,9 +2736,8 @@ class TranslationController:
             messagebox.showwarning("导出警告", rejection)
             return
 
-        language_tag = resolve_language_tag(
-            str(self.config_manager.get_app_config().get("target_language", "") or "")
-        )
+        export_language = str(self.config_manager.get_app_config().get("target_language", "") or "")
+        language_tag = resolve_language_tag(export_language)
         options = EpubExportOptions(
             text_mode=EpubTextMode.BILINGUAL,
             target_language_tag=language_tag,
@@ -2675,7 +2747,9 @@ class TranslationController:
         def export_to(temporary_path: Path) -> Path | str:
             # 图片记录在 worker 的准备阶段读取为本次导出的私有副本，
             # 主线程不解析 JSON，也不把 UI 的可变字典传入后台。
-            image_map = load_image_translation_result(snapshot.mapping_dir)
+            image_map = load_image_translation_result(
+                snapshot.mapping_dir, target_language=export_language
+            )
             image_text_map = load_image_text_translations(snapshot.mapping_dir)
             return self.epub_processor.export_epub(
                 str(snapshot.mapping_dir),

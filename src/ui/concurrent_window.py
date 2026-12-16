@@ -232,6 +232,7 @@ class ConcurrentWindow:
         # 右键菜单
         self.ctx_menu = tk.Menu(self.win, tearoff=0)
         self.ctx_menu.add_command(label="开始/恢复", command=self._ctx_start)
+        self.ctx_menu.add_command(label="请求明细与预算…", command=self._ctx_budget)
         self.ctx_menu.add_command(label="立即重试写入权限", command=self._ctx_start)
         self.ctx_menu.add_command(label="取消等待", command=self._ctx_cancel)
         self.ctx_menu.add_command(label="暂停", command=self._ctx_pause)
@@ -806,6 +807,10 @@ class ConcurrentWindow:
         total = len(completed)
         original_title = self.win.title()
         out_path = Path(out_dir)
+        config = getattr(self, "config_manager", None)
+        target_language = (
+            config.get_app_config().get("target_language", "") if config is not None else ""
+        )
 
         def run():
             success, fail, cancelled = 0, 0, 0
@@ -837,18 +842,11 @@ class ConcurrentWindow:
                             mapping_p = Path(task.mapping_dir)
                             epub_out = out_path / f"{Path(task.file_path).stem}_译文.epub"
 
-                            image_map: dict[str, str] | None = None
-                            result_file = mapping_p / "image_translation_result.json"
-                            if result_file.exists():
-                                try:
-                                    raw = json.loads(result_file.read_text(encoding="utf-8"))
-                                    # R2-BUG-018：兼容新旧格式
-                                    if isinstance(raw, dict) and "result_map" in raw:
-                                        image_map = _coerce_image_map(raw["result_map"])
-                                    else:
-                                        image_map = _coerce_image_map(raw)
-                                except Exception:
-                                    pass
+                            from .export_helpers import load_image_translation_result
+
+                            image_map = load_image_translation_result(
+                                mapping_p, target_language=target_language
+                            )
 
                             image_text_map: dict[str, dict[str, object]] | None = None
                             text_trans_file = mapping_p / "image_text_translations.json"
@@ -971,6 +969,17 @@ class ConcurrentWindow:
         ):
             return
 
+        from .usage_window import image_batch_estimate
+
+        if isinstance(self.win, tk.Misc) and not messagebox.askyesno(
+            "队列图片费用预览",
+            image_batch_estimate(
+                self.config_manager, [task.mapping_dir for task in epub_tasks], ocr_configured
+            )
+            + "\n确认开始？",
+            parent=self.win,
+        ):
+            return
         target_lang = self.config_manager.get_app_config().get("target_language", "中文")
         total_tasks = len(epub_tasks)
         original_title = self.win.title()
@@ -983,10 +992,10 @@ class ConcurrentWindow:
         self._set_image_button_busy(True)
 
         def run():
-            from ..core.image_text_translator import ImageTextTranslator
+            from ..core.image_text_translator import ImageTextTranslator, image_run_status
             from ..domain.errors import ImageTranslationCancelled
 
-            success, fail, cancelled = 0, 0, 0
+            success, partial, fail, skipped, cancelled = 0, 0, 0, 0, 0
 
             try:
                 for idx, task in enumerate(epub_tasks, 1):
@@ -1006,6 +1015,10 @@ class ConcurrentWindow:
                         )
 
                         translator = ImageTextTranslator(self.config_manager)
+                        translator.usage_ledger = getattr(
+                            getattr(self, "manager", None), "usage_ledger", None
+                        )
+                        translator.usage_origin = "queue"
                         self._image_translator = translator
 
                         def on_progress(current, total, label, _i=idx):
@@ -1021,10 +1034,16 @@ class ConcurrentWindow:
                             target_lang,
                             on_progress,
                             cancel_event=self._image_cancel_event,
+                            skip_ocr=not ocr_configured,
+                            require_ocr=ocr_configured,
                         )
-                        summary = translator.last_summary
-                        if summary["total"] and summary["failed"] == summary["total"]:
+                        status = image_run_status(translator.last_summary)
+                        if status == "failed":
                             fail += 1
+                        elif status == "partial":
+                            partial += 1
+                        elif status == "empty":
+                            skipped += 1
                         else:
                             success += 1
                     except ImageTranslationCancelled:
@@ -1049,9 +1068,11 @@ class ConcurrentWindow:
                     except Exception:
                         pass
                     cancelled_note = f"，已取消: {cancelled}" if cancelled else ""
-                    messagebox.showinfo(
-                        "图片翻译完成",
-                        f"成功: {success}，失败: {fail}{cancelled_note}",
+                    show = messagebox.showwarning if fail or partial else messagebox.showinfo
+                    show(
+                        "图片翻译结果",
+                        f"成功 {success} 本，部分成功 {partial} 本，失败 {fail} 本，"
+                        f"无需翻译 {skipped} 本{cancelled_note}",
                         parent=self.win,
                     )
 
@@ -1156,6 +1177,16 @@ class ConcurrentWindow:
             return None
         vals = self.tree.item(sel[0])["values"]
         return str(vals[0]) if vals else None
+
+    def _ctx_budget(self):
+        from .usage_window import show_usage
+
+        tid = self._selected_task_id()
+        task = self.manager.get_task(tid) if tid else None
+        if task:
+            show_usage(
+                self.win, self.manager.usage_ledger, task.billing_book_id, self.config_manager
+            )
 
     def _ctx_start(self):
         tid = self._selected_task_id()

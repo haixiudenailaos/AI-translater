@@ -40,7 +40,6 @@ _BEAUTIFUL_SOUP_ATTRIBUTE = "BeautifulSoup"
 _EPUB_ATTRIBUTE = "epub"
 _EPUB_IMAGE_ATTRIBUTE = "EpubImage"
 _ITEM_DOCUMENT_ATTRIBUTE = "ITEM_DOCUMENT"
-_PIL_IMAGE_ATTRIBUTE = "Image"
 
 
 def get_document_content(item) -> bytes:
@@ -161,6 +160,8 @@ def add_translated_images(
     book,
     image_map: Dict[str, str],
     mapping_dir: Path,
+    *,
+    reasons: dict[str, str] | None = None,
 ) -> Tuple[Dict[str, str], int]:
     """将翻译后的图片添加到 EPUB book。
 
@@ -190,6 +191,8 @@ def add_translated_images(
 
     for orig_path, new_path_value in image_map.items():
         if any(_paths_equivalent(orig_path, path) for path in protected_cover_paths):
+            if reasons is not None:
+                reasons[orig_path] = "封面受保护，保留原图"
             logger.info("封面图片保持原样，不应用批量插图翻译结果: %s", orig_path)
             continue
 
@@ -231,6 +234,10 @@ def add_translated_images(
             # 旧实现使用 `img_{Path(new_filename).stem}`，
             # 不同目录同名文件会产生重复 UID，导致 manifest 冲突。
             new_id = _generate_image_uid(orig_path)
+            if new_epub_path in path_mapping.values():
+                new_epub_path = _normalize_epub_image_path(
+                    orig_p.parent, new_id + "_" + new_filename
+                )
 
             image_item_factory = getattr(epub, _EPUB_IMAGE_ATTRIBUTE)
             img_item = image_item_factory(
@@ -255,6 +262,8 @@ def add_translated_images(
     if failed_images:
         print(f"⚠ 警告：{len(failed_images)} 张翻译图片添加失败")
         for orig, expected, reason in failed_images:
+            if reasons is not None:
+                reasons[orig] = reason
             print(f"  - 原路径: {orig}, 期望文件: {expected}, 原因: {reason}")
 
     return path_mapping, len(failed_images)
@@ -376,7 +385,7 @@ def _prepare_replacement_image(data: bytes) -> tuple[bytes | None, str | None, s
         return data, media_type, ""
 
     try:
-        Image = getattr(importlib.import_module("PIL"), _PIL_IMAGE_ATTRIBUTE)
+        Image = importlib.import_module("PIL.Image")
     except ImportError:
         if media_type is None:
             return None, None, "无法识别结果图片格式"

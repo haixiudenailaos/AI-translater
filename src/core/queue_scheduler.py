@@ -20,7 +20,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
+import json
 import threading
 import time
 import uuid
@@ -53,6 +55,7 @@ from ..application.translation_admission import (
     supports_thinking_disable,
 )
 from ..application.translation_recovery import plan_recovery
+from ..application.usage_ledger import AccountingBlocked
 from ..config.translation_profile import (
     MAX_QUEUE_CUSTOM_CONCURRENCY,
     SMALL_MODEL_MODE_CONFIG_KEY,
@@ -83,6 +86,7 @@ from ..infrastructure.project_repository import (
     compute_file_fingerprint,
     compute_project_id,
 )
+from ..utils.file_handler import write_json_atomic
 from ..utils.logger import get_logger
 from ..utils.token_estimator import estimate_tokens
 from .queue_checkpoint import (
@@ -280,6 +284,7 @@ class BatchOutcome:
     finish_reason: str | None = None
     #: Typed capacity rejection: no verbatim retry, but bounded content split.
     capacity_recoverable: bool = False
+    budget_blocked: bool = False
     #: One non-blocking "thinking may be slow" notice for this attempt.
     thinking_notice: str | None = None
 
@@ -698,7 +703,24 @@ def execute_batch_job(
             capacity_recoverable=True,
             thinking_notice=_take_notice(),
         )
-    except TranslationRequestError as exc:
+    except (TranslationRequestError, AccountingBlocked) as exc:
+        blocked = exc if isinstance(exc, AccountingBlocked) else exc.__cause__
+        if isinstance(blocked, AccountingBlocked):
+            return BatchOutcome(
+                task_id=job.task_id,
+                attempt_id=job.attempt_id,
+                batch_id=job.batch_id,
+                source_indices=job.source_indices,
+                translated_lines=(),
+                failed_relative_indices=(),
+                retry_count=_retry_count,
+                rate_limited=False,
+                retry_after_seconds=None,
+                request_seconds=time.monotonic() - started_at,
+                budget_blocked=True,
+                error_message=f"等待预算：{blocked} 调整本书预算或计价设置后继续。",
+            )
+        assert isinstance(exc, TranslationRequestError)
         request_seconds = time.monotonic() - started_at
         rate_limited = exc.status_code == 429
         # Hooks report intermediate attempts only. This exception represents
@@ -822,6 +844,9 @@ class _TaskSlot:
     checkpoint: CheckpointCoordinator | None = None
     # 检查点 generation（单调递增）
     checkpoint_generation: int = 0
+    budget_wait: str = ""
+    billing_book_id: str = ""
+    wait_path: Path | None = None
     # 统计
     completed_lines: int = 0
     total_to_translate: int = 0
@@ -915,6 +940,7 @@ class QueueTranslationCoordinator:
         project_repository=None,
         fingerprint_mismatch_callback=None,
         cache_dir=None,
+        usage_ledger=None,
     ) -> None:
         self._config_manager = config_manager
         self._policy = policy
@@ -923,6 +949,8 @@ class QueueTranslationCoordinator:
         self._app_paths = app_paths
         # STORAGE-7：后台队列与主编辑器使用同一解析后的缓存目录。
         self._cache_dir = cache_dir
+        # C2：可选逐请求账本；与主编辑器共享同一 books_dir 账本库。
+        self._usage_ledger = usage_ledger
 
         # P1-UX-2：TXT 跨重启续传仓库。None 时降级为旧行为（仅写 _译文.txt）。
         self._project_repository = project_repository
@@ -1321,6 +1349,37 @@ class QueueTranslationCoordinator:
             slot.write_lease = output_lease
             slot.wait_reason = f"等待书籍写入权限：{blocked_reason}" if blocked_reason else ""
             slot.refresh_after_lease = bool(blocked_reason)
+            directory = getattr(self._usage_ledger, "directory", None)
+            if isinstance(directory, Path | str):
+                key = hashlib.sha256(
+                    json.dumps(
+                        [
+                            str(Path(file_path).resolve()),
+                            str(mapping_dir),
+                            source_fingerprint
+                            or hashlib.sha256("\n".join(source_lines).encode()).hexdigest(),
+                        ],
+                        ensure_ascii=False,
+                        default=str,
+                    ).encode()
+                ).hexdigest()
+                slot.wait_path = Path(directory) / "queue_wait" / (key + ".json")
+                if slot.wait_path.is_file() and not blocked_reason:
+                    try:
+                        saved = json.loads(slot.wait_path.read_text(encoding="utf8"))
+                        if (
+                            isinstance(saved, dict)
+                            and saved.get("version") == 1
+                            and saved.get("pending")
+                            and self._compute_missing_indices_locked(slot)
+                        ):
+                            slot.billing_book_id = str(saved.get("book_id", ""))
+                            slot.state = QueueTaskState.PAUSED
+                            slot.wait_reason = slot.budget_wait = (
+                                "等待预算：请核对预算和价格后继续未完成行。"
+                            )
+                    except (OSError, ValueError):
+                        logger.warning("无法读取预算暂停记录，请核对预算后继续。")
             if lock_error is not None:
                 self._mark_output_error_locked(slot, lock_error)
             self._tasks[task_id] = slot
@@ -1770,14 +1829,32 @@ class QueueTranslationCoordinator:
         )
 
         try:
+            project = slot.project
+            series_books_dir = None
+            if self._project_repository is not None:
+                series_books_dir = getattr(self._project_repository, "books_dir", None)
+            if series_books_dir is None and self._app_paths is not None:
+                data_dir = getattr(self._app_paths, "data_dir", None)
+                if data_dir is not None:
+                    from pathlib import Path
+
+                    series_books_dir = Path(str(data_dir)) / "books"
+
+            def series_provider(book_id: str, language: str):
+                if series_books_dir is None:
+                    return ()
+                from ..application.series_service import load_series_rules_for_book
+
+                return load_series_rules_for_book(series_books_dir, book_id, language)
+
             if slot.file_type == "epub" and slot.mapping_dir:
                 return runtime_for_mapping_dir(
                     self._config_manager,
                     slot.mapping_dir,
                     source_lines=slot.source_lines,
                     chapter_ids=getattr(slot.project, "line_chapter_ids", ()) or (),
+                    series_rules_provider=series_provider,
                 )
-            project = slot.project
             if project is not None and self._project_repository is not None:
                 return runtime_for_project(
                     self._config_manager,
@@ -1786,6 +1863,7 @@ class QueueTranslationCoordinator:
                     books_dir=getattr(self._project_repository, "books_dir", None),
                     source_lines=slot.source_lines,
                     chapter_ids=getattr(project, "line_chapter_ids", ()) or (),
+                    series_rules_provider=series_provider,
                 )
         except Exception as exc:  # noqa: BLE001 - 术语运行时失败不阻断任务
             logger.warning("任务 %s 的本书术语运行时构建失败: %s", slot.task_id, exc)
@@ -1817,6 +1895,7 @@ class QueueTranslationCoordinator:
         slot.finalization_complete = False
         slot.final_state_hint = None
         slot.thinking_notice = None
+        slot.budget_wait = ""
         slot.wait_reason = ""
         # Boundary 2: admission is resolved before planning and before any
         # cache/HTTP work.  A denied model becomes a terminal ERROR; other
@@ -1871,6 +1950,32 @@ class QueueTranslationCoordinator:
         # 实体术语方案 §5/§8：本书规则只作用于本书任务，绝不跨书污染。
         # TXT 任务挂在项目 ID 上，EPUB 任务挂在其映射目录（书籍身份）上。
         engine.glossary_runtime = self._glossary_runtime_for_slot(slot)
+        engine.usage_ledger = self._usage_ledger
+        engine.usage_origin = "queue"
+        try:
+            from ..application.usage_ledger import FEATURE_TEXT
+
+            engine.usage_feature = FEATURE_TEXT
+        except Exception:  # noqa: BLE001 - 旧兼容替身不阻断准备
+            pass
+        engine.consumption_run_id = f"queue:{slot.task_id}:{slot.attempt_id}"
+        book_identity = getattr(engine.glossary_runtime, "book_id", "") or getattr(
+            slot.project, "book_id", ""
+        )
+        if not book_identity:
+            if slot.file_type == "txt" and slot.project is not None:
+                book_identity = str(slot.project.project_id)
+            elif slot.mapping_dir:
+                from ..application.image_workflow import book_id_for_mapping
+
+                book_identity = book_id_for_mapping(slot.mapping_dir)
+            else:
+                book_identity = (
+                    f"queue:{slot.wait_path.stem}" if slot.wait_path else f"queue:{slot.task_id}"
+                )
+        slot.billing_book_id = str(book_identity)
+        engine.term_book_id = book_identity
+        engine.usage_session_scope = f"queue:{slot.task_id}"
         slot.engine = engine
         slot.session_owned = True
         preparation_error: Exception | None = None
@@ -2300,6 +2405,14 @@ class QueueTranslationCoordinator:
             if job is None:
                 return
 
+            if outcome.budget_blocked:
+                slot.budget_wait = slot.wait_reason = outcome.error_message or "等待预算"
+                slot.start_requested = False
+                slot.state = QueueTaskState.PAUSE_REQUESTED
+                self._unregister_limiter_consumer_locked(slot)
+                self._schedule_checkpoint_save_locked(slot)
+                self._check_pause_completed_locked(slot)
+                return
             # 写回：按 source_indices 写入固定位置
             written = 0
             committed: dict[int, str] = {}
@@ -2482,7 +2595,13 @@ class QueueTranslationCoordinator:
     def _check_pause_completed_locked(self, slot: _TaskSlot) -> None:
         """PAUSE_REQUESTED 且 in_flight==0 时转为 PAUSED（§9.1）。"""
         if slot.state == QueueTaskState.PAUSE_REQUESTED and not slot.in_flight_batches:
-            slot.state = QueueTaskState.PAUSED
+            if slot.budget_wait:
+                slot.pending_batches.clear()
+                slot.final_state_hint = QueueTaskState.PAUSED
+                slot.state = QueueTaskState.FINALIZING
+                self._schedule_checkpoint_save_locked(slot)
+            else:
+                slot.state = QueueTaskState.PAUSED
             self._unregister_limiter_consumer_locked(slot)
 
     def _check_task_completion_locked(self, slot: _TaskSlot) -> None:
@@ -2613,6 +2732,9 @@ class QueueTranslationCoordinator:
                         slot.actionable_error,
                         context={"task_id": slot.task_id, "phase": "checkpoint_flush"},
                     )
+                elif hint == QueueTaskState.PAUSED:
+                    slot.state = QueueTaskState.PAUSED
+                    slot.wait_reason = slot.budget_wait
                 elif hint == QueueTaskState.CANCELLED:
                     slot.state = QueueTaskState.CANCELLED
                 elif hint == QueueTaskState.ERROR:
@@ -2906,6 +3028,27 @@ class QueueTranslationCoordinator:
         )
 
     def _make_save_fn(self, slot: _TaskSlot, snapshot_data: dict):
+        save_body = self._body_save_fn(slot, snapshot_data)
+        marker = slot.wait_path
+        if marker is None or save_body is None:
+            return save_body
+        book_id = slot.billing_book_id
+        pending = self._compute_missing_indices_locked(slot) if slot.budget_wait else []
+
+        def save(generation: int) -> None:
+            save_body(generation)
+            if pending:
+                marker.parent.mkdir(exist_ok=True, parents=True)
+                write_json_atomic(
+                    marker,
+                    {"version": 1, "pending": pending, "reason": "budget", "book_id": book_id},
+                )
+            elif marker.is_file():
+                marker.unlink(missing_ok=True)
+
+        return save
+
+    def _body_save_fn(self, slot: _TaskSlot, snapshot_data: dict):
         """Construct a save function from a single immutable checkpoint payload.
 
         Called after debounce while the coordinator takes a short consistency
@@ -3163,7 +3306,9 @@ class QueueTranslationCoordinator:
             slot = self._tasks.get(task_id)
             if slot is None:
                 return None
-            return self._task_data_from_slot_locked(slot)
+            data = self._task_data_from_slot_locked(slot)
+            data["billing_book_id"] = slot.billing_book_id
+            return data
 
     def get_all_task_data(self) -> List[dict]:
         with self._lock:

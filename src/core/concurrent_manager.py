@@ -72,6 +72,7 @@ class TranslationTask:
     correlation_id: str | None = None
     failed_count: int = 0
     thinking_notice: str | None = None
+    billing_book_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +112,7 @@ class ConcurrentTranslationManager:
         *,
         limiter_registry=None,
         storage_paths=None,
+        usage_ledger=None,
     ):
         # ``max_concurrent`` 旧参数保留但不使用（新调度由 QueuePolicy.hard_request_cap 主导）。
         # 仅为向后兼容旧构造签名。
@@ -161,6 +163,29 @@ class ConcurrentTranslationManager:
         # 由 UI 层通过 set_fingerprint_mismatch_callback 注入。
         self._fingerprint_mismatch_callback: Callable | None = None
 
+        # C2：队列与主编辑器共享 books_dir/accounting/usage.sqlite3。
+        if usage_ledger is None:
+            try:
+                from pathlib import Path
+
+                from ..infrastructure.sqlite_usage_ledger import SqliteUsageLedger
+
+                books_dir = (
+                    storage_paths.books_dir
+                    if storage_paths is not None
+                    else (
+                        Path(app_paths.data_dir) / "books"
+                        if app_paths is not None and getattr(app_paths, "data_dir", None)
+                        else None
+                    )
+                )
+                if books_dir is not None:
+                    usage_ledger = SqliteUsageLedger(Path(books_dir) / "accounting")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("初始化队列费用账本失败: %s", exc)
+                usage_ledger = None
+
+        self.usage_ledger = usage_ledger
         # 构造 QueuePolicy 并启动 Coordinator
         app_config = config_manager.get_app_config()
         self._policy: QueuePolicy = build_queue_policy_from_app_config(app_config)
@@ -174,6 +199,7 @@ class ConcurrentTranslationManager:
             project_repository=self._project_repository,
             fingerprint_mismatch_callback=self._invoke_fingerprint_mismatch_callback,
             cache_dir=(storage_paths.cache_dir if storage_paths is not None else None),
+            usage_ledger=usage_ledger,
         )
         self._coordinator.start()
 
@@ -398,6 +424,7 @@ class ConcurrentTranslationManager:
             correlation_id=data.get("correlation_id"),
             failed_count=int(data.get("failed_count", 0)),
             thinking_notice=data.get("thinking_notice"),
+            billing_book_id=data.get("billing_book_id", ""),
         )
 
     def get_all_tasks(self) -> List[TranslationTask]:

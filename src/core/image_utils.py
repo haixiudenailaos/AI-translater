@@ -8,6 +8,7 @@
 import base64
 import io
 import logging
+import sys
 
 logger = logging.getLogger(__name__)
 
@@ -132,14 +133,22 @@ def canonicalize_for_ark_image_generation(raw: bytes, mime_type: str) -> tuple:
     return png_data, "image/png"
 
 
-def _convert_svg(raw: bytes) -> bytes | None:
-    """SVG转PNG，需要cairosvg库。"""
-    try:
-        import cairosvg
+def rasterize_svg(raw: bytes) -> bytes:
+    """Rasterize a static SVG without a system Cairo installation on Windows."""
+    if sys.platform == "win32":
+        from resvg_py import svg_to_bytes
 
-        return cairosvg.svg2png(bytestring=raw)
+        return svg_to_bytes(svg_string=raw.decode("utf-8-sig"))
+    import cairosvg
+
+    return cairosvg.svg2png(bytestring=raw, unsafe=False)
+
+
+def _convert_svg(raw: bytes) -> bytes | None:
+    try:
+        return rasterize_svg(raw)
     except ImportError:
-        logger.warning("cairosvg未安装，无法转换SVG图片。可通过 pip install cairosvg 安装。")
+        logger.warning("未安装 SVG 转换组件，请按 requirements.txt 安装项目依赖。")
         return None
     except Exception as e:
         logger.warning("SVG转PNG失败: %s", e)

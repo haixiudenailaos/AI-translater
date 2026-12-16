@@ -215,7 +215,16 @@ def export_epub(
     path_mapping: Dict[str, str] = {}
     if image_map:
         print(f"正在处理 {len(image_map)} 张图片的替换...")
-        path_mapping, failed_image_count = add_translated_images(book, image_map, mapping_dir_p)
+        from .image_export_report import source_version
+
+        try:
+            image_version = source_version(mapping_dir_p)
+        except OSError:
+            image_version = ""
+        reasons: dict[str, str] = {}
+        path_mapping, failed_image_count = add_translated_images(
+            book, image_map, mapping_dir_p, reasons=reasons
+        )
         if failed_image_count:
             logger.warning(
                 "有 %s 张翻译图片校验或添加失败，已保留原图",
@@ -391,6 +400,13 @@ def export_epub(
         )
         if on_report is not None:
             on_report(report)
+    if image_map and image_version:
+        from .image_export_report import write_report
+
+        try:
+            write_report(mapping_dir_p, out_path, image_version, image_map, path_mapping, reasons)
+        except Exception as exc:
+            logger.warning("EPUB 已生成，逐图报告写入失败：%s", exc)
     return str(out_path)
 
 

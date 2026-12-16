@@ -344,6 +344,75 @@ class _MockEpubProcessor:
 from pathlib import Path  # noqa: E402
 
 
+def test_budget_wait_survives_restart_and_only_dispatches_missing_rows(
+    tmp_path, tmp_config_manager, monkeypatch
+):
+    import time
+
+    from src.application.usage_ledger import AccountingBlocked
+    from src.infrastructure.sqlite_usage_ledger import SqliteUsageLedger
+
+    calls = []
+    blocked = True
+
+    class Engine(MockEngine):
+        def _translate_batch(self, batch_lines, *args, **kwargs):
+            calls.extend(batch_lines)
+            if blocked and "second" in batch_lines:
+                raise AccountingBlocked("limit", "budget exceeded")
+            return super()._translate_batch(batch_lines, None, 0)
+
+    monkeypatch.setattr("src.core.queue_scheduler.TranslatorEngine", lambda _: Engine())
+
+    def create():
+        coord = QueueTranslationCoordinator(
+            tmp_config_manager,
+            _make_policy(max_batch_lines=1),
+            file_handler=_MockFileHandler(),
+            epub_processor=_MockEpubProcessor(),
+            usage_ledger=SqliteUsageLedger(tmp_path / "ledger"),
+        )
+        coord.start()
+        return coord
+
+    def wait_for(task, state):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if coord.get_task_data(task)["status"] == state:
+                return
+            time.sleep(0.01)
+        raise AssertionError(coord.get_task_data(task))
+
+    path = str(tmp_path / "a.txt")
+    coord = create()
+    try:
+        assert coord.add_task("a", path, "a.txt", "txt", None, ["first", "second"], ["", ""])
+        assert coord.add_task("b", str(tmp_path / "b.txt"), "b.txt", "txt", None, ["other"], [""])
+        coord.submit_command("start", "a")
+        coord.submit_command("start", "b")
+        wait_for("a", "paused")
+        wait_for("b", "completed")
+        assert "等待预算" in coord.get_task_data("a")["wait_reason"]
+        book_id = coord.get_task_data("a")["billing_book_id"]
+    finally:
+        coord.close()
+    saved = (tmp_path / "a_译文.txt").read_text(encoding="utf8").split("\n")
+    assert saved == ["译:first", ""]
+    calls.clear()
+    blocked = False
+    coord = create()
+    try:
+        assert coord.add_task("new", path, "a.txt", "txt", None, ["first", "second"], saved)
+        wait_for("new", "paused")
+        coord.submit_command("resume", "new")
+        wait_for("new", "completed")
+        assert calls == ["second"]
+        assert coord.get_task_data("new")["billing_book_id"] == book_id
+        assert not list((tmp_path / "ledger" / "queue_wait").glob("*.json"))
+    finally:
+        coord.close()
+
+
 class TestCoordinatorLifecycle:
     """Coordinator 状态机和生命周期测试。
 

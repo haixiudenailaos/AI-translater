@@ -45,6 +45,8 @@ class ImageTranslationHandler:
         busy_state_updater: Callable[[bool], None] | None = None,
         **_legacy_options,
     ) -> None:
+        self.usage_ledger_provider: Callable[[], object] = lambda: None
+        self.book_id_provider: Callable[[], str] = lambda: ""
         self.root = root
         self.config_manager = config_manager
         self.status_updater = status_updater
@@ -55,8 +57,6 @@ class ImageTranslationHandler:
 
         self._worker_thread: threading.Thread | None = None
         self._cancel_event = threading.Event()
-        self._active_text_translator = None
-        self._active_image_translator = None
         self._closed = False
 
         self._ui_mailbox = UICallbackMailbox()
@@ -212,7 +212,19 @@ class ImageTranslationHandler:
         if self._worker_thread is not None and self._worker_thread.is_alive():
             messagebox.showinfo("图片翻译", "已有图片翻译任务正在运行，请等待完成")
             return
+        from .usage_window import image_batch_estimate
+
+        if not messagebox.askyesno(
+            "图片费用预览",
+            image_batch_estimate(self.config_manager, [mapping_dir], mode == "smart")
+            + "\n确认开始？",
+            parent=self.root,
+        ):
+            return
         self._cancel_event.clear()
+        self._image_book_id = getattr(self, "book_id_provider", lambda: "")()
+        self._image_ledger = getattr(self, "usage_ledger_provider", lambda: None)()
+        self._image_language = self.config_manager.get_app_config().get("target_language", "中文")
         self.status_updater(
             "正在启动智能图片翻译..." if mode == "smart" else "正在启动全部插图翻译..."
         )
@@ -228,7 +240,9 @@ class ImageTranslationHandler:
 
     def _translation_worker(self, mode: str, mapping_dir: Path) -> None:
         try:
-            target_lang = self.config_manager.get_app_config().get("target_language", "中文")
+            target_lang = getattr(
+                self, "_image_language", None
+            ) or self.config_manager.get_app_config().get("target_language", "中文")
 
             def progress_callback(current: int, total: int, name: str) -> None:
                 self._safe_after(
@@ -238,59 +252,48 @@ class ImageTranslationHandler:
                 )
                 self._safe_after(lambda c=current, t=total: self.image_progress_updater(f"{c}/{t}"))
 
-            if mode == "smart":
-                from ..core.image_text_translator import ImageTextTranslator
+            from ..core.image_text_translator import ImageTextTranslator, image_run_status
 
-                translator = ImageTextTranslator(self.config_manager)
-                self._active_text_translator = translator
-                result_map = translator.process_all_images(
+            translator = ImageTextTranslator(self.config_manager)
+            translator.usage_book_id = getattr(self, "_image_book_id", "")
+            translator.usage_ledger = getattr(self, "_image_ledger", None)
+            try:
+                translator.process_all_images(
                     str(mapping_dir),
                     target_lang,
                     progress_callback,
                     cancel_event=self._cancel_event,
+                    skip_ocr=mode == "all",
+                    require_ocr=mode == "smart",
                 )
                 summary = translator.last_summary
-            else:
-                from ..core.image_text_translator import ImageTextTranslator
-                from ..core.image_translator import ImageTranslator
+            finally:
+                translator.close()
 
-                translator = ImageTranslator(self.config_manager)
-                self._active_image_translator = translator
-
-                def all_progress(success: int, total: int, current: str) -> None:
-                    progress_callback(success, total, f"[插图翻译] {current}")
-
-                result_map = translator.translate_images(
-                    str(mapping_dir),
-                    target_lang,
-                    all_progress,
-                    cancel_event=self._cancel_event,
-                )
-                ImageTextTranslator.write_image_translation_result(mapping_dir, result_map)
-                summary = {
-                    "total": self._image_count(mapping_dir),
-                    "detected": self._image_count(mapping_dir),
-                    "translated": len(result_map),
-                    "skipped": 0,
-                    "failed": 0,
-                }
-
-            count = len(result_map)
-            self._safe_after(
-                lambda c=count: self.status_updater(f"图片翻译完成: {c} 张图片已生成译图")
-            )
-            self._safe_after(lambda c=count: self.image_progress_updater(f"完成({c}张)"))
-
+            status = image_run_status(summary)
+            label = {
+                "succeeded": "完成",
+                "partial": "部分成功",
+                "failed": "失败",
+                "empty": "无需翻译" if summary["skipped"] else "没有图片",
+            }[status]
+            count = summary["translated"]
+            generation_failed = summary["detected"] - count
+            detection_failed = summary["failed"] - generation_failed
+            headline = f"图片翻译{label}：生成 {count} 张，跳过 {summary['skipped']} 张，失败 {summary['failed']} 张"
+            details = headline
+            if detection_failed:
+                details += f"\n读取或检测失败 {detection_failed} 张，请检查图片格式和 OCR 配置。"
+            if generation_failed:
+                details += f"\n生成或保存失败 {generation_failed} 张，请检查图片和图生图服务。"
             if count:
-                details = f"已完成 {count} 张图片的翻译。\n导出 EPUB 时将自动使用译图。"
-            elif summary.get("failed", 0):
-                details = (
-                    "没有生成译图。"
-                    f"\n视觉检测失败 {summary['failed']} 张，请检查视觉模型配置后重试。"
-                )
-            else:
-                details = "未检测到包含外文文字的图片，无需生成译图。"
-            self._safe_after(lambda text=details: messagebox.showinfo("图片翻译", text))
+                details += "\n导出 EPUB 时将自动使用已生成的译图。"
+            if summary["failed"]:
+                details += "\n未生成译图的页面保留原图。重新生成可能再次计费。"
+            show = messagebox.showwarning if summary["failed"] else messagebox.showinfo
+            self._safe_after(lambda: self.status_updater(headline))
+            self._safe_after(lambda: self.image_progress_updater(f"{label}({count}张)"))
+            self._safe_after(lambda: show("图片翻译", details))
         except ImageTranslationCancelled:
             self._safe_after(lambda: self.status_updater("图片翻译已取消"))
             self._safe_after(lambda: self.image_progress_updater("已取消"))
@@ -305,26 +308,8 @@ class ImageTranslationHandler:
                 )
             )
         finally:
-            for translator in (self._active_text_translator, self._active_image_translator):
-                if translator is not None:
-                    try:
-                        translator.close()
-                    except Exception:
-                        pass
-            self._active_text_translator = None
-            self._active_image_translator = None
             self._worker_thread = None
             self._safe_after(lambda: self.busy_state_updater(False))
-
-    @staticmethod
-    def _image_count(mapping_dir: Path) -> int:
-        try:
-            payload = json.loads(
-                resolve_mapping_file(mapping_dir, "images.json").read_text(encoding="utf-8")
-            )
-            return len(payload.get("image_mappings", {}))
-        except Exception:
-            return 0
 
     def cancel(self) -> None:
         """Cancel the current detection/generation run."""
@@ -349,14 +334,6 @@ class ImageTranslationHandler:
         worker = self._worker_thread
         if worker is not None and worker is not threading.current_thread() and worker.is_alive():
             worker.join(timeout=max(0.0, deadline - time.monotonic()))
-
-        if worker is None or not worker.is_alive():
-            for translator in (self._active_text_translator, self._active_image_translator):
-                if translator is not None:
-                    try:
-                        translator.close()
-                    except Exception:
-                        pass
 
         pump = self._ui_pump
         self._ui_pump = None

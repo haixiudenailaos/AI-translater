@@ -5,6 +5,7 @@
 """
 
 import hashlib
+import inspect
 import re
 import threading
 import uuid
@@ -45,6 +46,7 @@ from ..application.translation_admission import (
     supports_thinking_disable,
 )
 from ..application.translation_events import BatchConsumptionIdentity
+from ..application.translation_prompt import hunyuan_user_prompt, translation_system_prompt
 from ..application.translation_protocol_capabilities import (
     HUNYUAN_MT_CAPABILITIES,
     UNKNOWN_CAPABILITIES,
@@ -52,6 +54,15 @@ from ..application.translation_protocol_capabilities import (
     capabilities_from_api,
 )
 from ..application.translation_recovery import RecoveryGroup, plan_recovery
+from ..application.usage_ledger import (
+    BUDGET_MODE_OFF,
+    BUDGET_MODE_STRICT,
+    FEATURE_TEXT,
+    VALID_BUDGET_MODES,
+    AccountingBlocked,
+    UsageAccountingContext,
+    new_logical_request_id,
+)
 from ..config.translation_profile import (
     DEFAULT_OUTPUT_TOKEN_RESERVE,
     DEFAULT_QUEUE_TRANSLATION_BATCH_LINES,
@@ -74,6 +85,7 @@ from ..domain.errors import (
     TranslationResponseIncomplete,
 )
 from ..domain.glossary import GlossaryRule
+from ..domain.pricing import PriceScheme, configured_price_scheme
 from ..domain.translation_policy import (
     ContextMode,
     ResolvedContextBudget,
@@ -105,6 +117,18 @@ from .translation_result import (
 )
 
 logger = get_logger(__name__)
+
+
+def _callable_accepts_keyword(func: object, name: str) -> bool:
+    """Whether a transport test double accepts an optional keyword."""
+    try:
+        parameters = inspect.signature(func).parameters  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return name in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
+
 
 # PERF-001：预编译行号标记正则，避免在热路径重复编译。
 #
@@ -322,6 +346,11 @@ class TranslationRunContext:
     term_consistency_enabled: bool = False
     book_id: str = ""
     allow_manual_term_patches: bool = False
+    # C1-C3：冻结到本次运行的计费身份与价格方案；默认关闭预算控制。
+    price_scheme: PriceScheme | None = None
+    budget_mode: str = BUDGET_MODE_OFF
+    usage_feature: str = FEATURE_TEXT
+    usage_origin: str = "editor"
 
     @property
     def context_mode(self) -> ContextMode:
@@ -384,6 +413,17 @@ class TranslatorEngine:
         self.config_manager = config_manager
         self.api = None
         self.is_stopped = False
+        # C2/C3：可选逐请求账本由主窗口/队列在知道书籍身份后注入。
+        self.usage_ledger = None
+        self.usage_feature = FEATURE_TEXT
+        self.usage_origin = "editor"
+        self.usage_session_scope = ""
+        self.consumption_run_id = ""
+        self.term_book_id = ""
+        self.term_allow_manual_patches = False
+        self.normal_translation = False
+        self.target_language_override = None
+        self.dispatch_revision_provider = lambda: 0
         # 实体术语方案 §8：批次动态规则的来源。调用方（主界面/队列）在知道
         # 当前书籍项目后注入；``None`` 保持任务级冻结的全局术语提示词。
         self.glossary_runtime: GlossaryRuntime | None = None
@@ -530,6 +570,9 @@ class TranslatorEngine:
             or (api_admission if isinstance(api_admission, AdmissionDecision) else None)
             or resolve_translation_admission(api_config)
         )
+        budget_mode = str(app_config.get("budget_control_mode", BUDGET_MODE_OFF) or BUDGET_MODE_OFF)
+        if budget_mode not in VALID_BUDGET_MODES:
+            budget_mode = BUDGET_MODE_OFF
         return TranslationRunContext(
             provider=api_config.get("provider", ""),
             model_name=model_name,
@@ -552,6 +595,10 @@ class TranslatorEngine:
             term_consistency_enabled=force_injection,
             book_id=str(getattr(self, "term_book_id", "")),
             allow_manual_term_patches=bool(getattr(self, "term_allow_manual_patches", False)),
+            price_scheme=configured_price_scheme(api_config),
+            budget_mode=budget_mode,
+            usage_feature=str(getattr(self, "usage_feature", FEATURE_TEXT) or FEATURE_TEXT),
+            usage_origin=str(getattr(self, "usage_origin", "editor") or "editor"),
         )
 
     def _provider_input_budget_hint(self, configured: int) -> int | None:
@@ -1665,16 +1712,7 @@ class TranslatorEngine:
             return str(renderer(self.config_manager, target_language))
         return self.config_manager.get_glossary_prompt()
 
-    @staticmethod
-    def _translation_system_prompt(
-        target_language: str, base_prompt: str, glossary_prompt: str
-    ) -> str:
-        parts = [part.strip() for part in (base_prompt, glossary_prompt) if part.strip()]
-        parts.append(
-            f"将用户文本翻译为{target_language}。保留每个 [LINE_XXX] 标记，"
-            "逐行对应输出，除译文外不要添加说明。"
-        )
-        return "\n\n".join(parts)
+    _translation_system_prompt = staticmethod(translation_system_prompt)
 
     def _last_finish_reason(self) -> str | None:
         """读取**本线程**上次流式请求的结束原因。
@@ -1924,6 +1962,36 @@ class TranslatorEngine:
             recovery_exhausted=bool(unresolved),
         )
 
+    def _usage_context_for_transport(
+        self,
+        run_context: TranslationRunContext | None,
+        transport: object,
+        batch_start: int,
+    ) -> UsageAccountingContext | None:
+        ledger = getattr(self, "usage_ledger", None)
+        if run_context is None:
+            return None
+        if not _callable_accepts_keyword(transport, "usage_context"):
+            if run_context.budget_mode == BUDGET_MODE_STRICT:
+                raise AccountingBlocked(
+                    "unsupported_transport", "当前接口无法执行严格预算控制，请求未发送。"
+                )
+            return None
+        if ledger is None and run_context.budget_mode != BUDGET_MODE_STRICT:
+            return None
+        session_scope = str(getattr(self, "usage_session_scope", "") or "session-unscoped")
+        return UsageAccountingContext(
+            ledger=ledger,
+            book_id=run_context.book_id or session_scope,
+            run_id=(getattr(self, "consumption_run_id", "") or f"run:{uuid.uuid4().hex[:12]}"),
+            logical_request_id=new_logical_request_id(f"batch:{batch_start}"),
+            feature=run_context.usage_feature,
+            origin=run_context.usage_origin,
+            model_id=run_context.model_name,
+            price_scheme=run_context.price_scheme,
+            budget_mode=run_context.budget_mode,
+        )
+
     def _translate_batch(
         self,
         batch_lines: List[str],
@@ -1998,7 +2066,7 @@ class TranslatorEngine:
         if is_hunyuan:
             # Hunyuan-MT 专用：不加行号标记，不加复杂提示词
             batch_content = "\n".join(batch_lines)
-            user_prompt = f"将以下文本翻译为{target_language}：\n{batch_content}"
+            user_prompt = hunyuan_user_prompt(target_language, batch_content)
         else:
             # 通用 LLM：稳定指令放到 system，便于 provider 复用前缀缓存。
             marked_lines = []
@@ -2251,6 +2319,11 @@ class TranslatorEngine:
                             request_options["expected_identity_digest"] = (
                                 run_context.admission.identity_digest
                             )
+                    usage_context = self._usage_context_for_transport(
+                        run_context, transport, batch_start
+                    )
+                    if usage_context is not None:
+                        request_options["usage_context"] = usage_context
                     response = transport(
                         user_prompt,
                         stream_callback,
@@ -2259,6 +2332,10 @@ class TranslatorEngine:
                         **request_options,
                     )
                 else:
+                    if run_context is not None and run_context.budget_mode == BUDGET_MODE_STRICT:
+                        raise AccountingBlocked(
+                            "unsupported_transport", "旧接口无法执行严格预算控制，请求未发送。"
+                        )
                     # 旧 provider 不支持 system_prompt 时保持单字符串兼容。
                     legacy_prompt = (
                         f"{system_prompt}\n\n{user_prompt}" if system_prompt else user_prompt

@@ -28,7 +28,7 @@ import sys
 import threading
 import unicodedata
 from collections import Counter, OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -319,18 +319,23 @@ class GlossaryRuntime:
         source_lines: Sequence[str] = (),
         chapter_ids: Sequence[str] = (),
         usage_sink: object | None = None,
+        series_rules_provider: Callable[[str, str], Sequence[GlossaryRule]] | None = None,
+        book_id: str = "",
     ) -> None:
         self._config_manager = config_manager
         # ``book_provider`` is a BookGlossaryStore; typed loosely so unit tests
         # can pass lightweight fakes without importing infrastructure.
         self._book_provider = book_provider
+        self._series_rules_provider = series_rules_provider
+        self.book_id = book_id
+        self.series_error: str = ""
         self._core_limit = max(0, int(core_limit))
         self._lock = threading.Lock()
         self._snapshot_lock = threading.Lock()
         self._frequency_sources: frozenset[str] | None = None
         self._source_frequency: Counter[str] = Counter()
         self._payload_cache = _BatchPayloadCache()
-        self._cache_key: tuple[int, int, str] | None = None
+        self._cache_key: tuple[object, ...] | None = None
         self._cached: GlossaryRuleSnapshot | None = None
         self._book_stat: tuple[int, int] | None = None
         self._book_document: object | None = None
@@ -358,7 +363,13 @@ class GlossaryRuntime:
         language = normalize_target_language(target_language)
         revision, stat_key = self._book_state()
         global_version = self._global_version()
-        cache_key = (global_version, revision, language)
+        series_rules = self._series_rules(language)
+        series_digest = (
+            _rules_digest(series_rules, version="series-runtime-cache-v1")
+            if self._series_rules_provider is not None
+            else ""
+        )
+        cache_key = (global_version, revision, language, series_digest)
         with self._lock:
             if (
                 self._cached is not None
@@ -369,7 +380,7 @@ class GlossaryRuntime:
         # 规则读取与快照构建在锁外进行（幂等）；缓存键与快照对象必须
         # 在同一临界区原子发布——先写键后写值会让并发批次线程在规则
         # 变化后命中"新键 + 旧快照"窗口返回过期规则（审核发现 2）。
-        rules = self._effective_rules(language)
+        rules = self._effective_rules(language, series_rules=series_rules)
         frequency: Counter[str] = Counter()
         if self._source_lines and 0 < self._core_limit < len(rules):
             sources = frozenset(rule.source for rule in rules)
@@ -496,10 +507,42 @@ class GlossaryRuntime:
             logger.warning("读取本书术语规则失败: %s", exc)
             return ()
 
-    def _effective_rules(self, language: str) -> tuple[GlossaryRule, ...]:
+    def _series_rules(self, language: str) -> tuple[GlossaryRule, ...]:
+        provider = self._series_rules_provider
+        if provider is None or not callable(provider):
+            return ()
+        document = self._book_document
+        book_id = self.book_id or str(getattr(document, "book_id", "") or "")
+        if not book_id:
+            return ()
+        try:
+            raw = provider(book_id, language)
+            self.series_error = ""
+            return tuple(raw)
+        except Exception as exc:  # noqa: BLE001 - series unreadable must not apply as empty silently
+            self.series_error = str(exc)
+            raise ValueError(f"读取系列规则失败，请核对后重试：{exc}") from exc
+
+    def _effective_rules(
+        self,
+        language: str,
+        *,
+        series_rules: Sequence[GlossaryRule] | None = None,
+    ) -> tuple[GlossaryRule, ...]:
+        global_rules = self._global_rules(language)
+        book_rules = self._book_rules()
+        if self._series_rules_provider is not None:
+            from ..domain.series import resolve_series_effective_rules
+
+            resolved_series = (
+                tuple(series_rules) if series_rules is not None else self._series_rules(language)
+            )
+            return resolve_series_effective_rules(
+                global_rules, resolved_series, book_rules, language
+            )
         from ..domain.book_glossary import merge_effective_rules
 
-        return merge_effective_rules(self._global_rules(language), self._book_rules(), language)
+        return merge_effective_rules(global_rules, book_rules, language)
 
 
 def runtime_for_project(
@@ -512,6 +555,7 @@ def runtime_for_project(
     source_lines: Sequence[str] = (),
     chapter_ids: Sequence[str] = (),
     usage_sink: object | None = None,
+    series_rules_provider: Callable[[str, str], Sequence[GlossaryRule]] | None = None,
 ) -> GlossaryRuntime | None:
     """Build a runtime bound to one book project; ``None`` uses global-only."""
     if not project_id or projects_dir is None:
@@ -519,6 +563,13 @@ def runtime_for_project(
     from .book_glossary_store import BookGlossaryStore
 
     store = BookGlossaryStore.for_project(Path(projects_dir), str(project_id), books_dir=books_dir)
+    from .document_state_store import DocumentStateStore
+
+    manifest = (
+        DocumentStateStore.for_directory(store.path.parent).load()
+        if store.path.parent != Path(projects_dir)
+        else None
+    )
     return GlossaryRuntime(
         config_manager,
         store,
@@ -526,6 +577,8 @@ def runtime_for_project(
         source_lines=source_lines,
         chapter_ids=chapter_ids,
         usage_sink=usage_sink,
+        series_rules_provider=series_rules_provider,
+        book_id=manifest.book_id if manifest else "",
     )
 
 
@@ -537,13 +590,16 @@ def runtime_for_mapping_dir(
     source_lines: Sequence[str] = (),
     chapter_ids: Sequence[str] = (),
     usage_sink: object | None = None,
+    series_rules_provider: Callable[[str, str], Sequence[GlossaryRule]] | None = None,
 ) -> GlossaryRuntime | None:
     """Runtime bound to an EPUB book identity (its mapping directory)."""
     if not mapping_dir:
         return None
     from .book_glossary_store import BookGlossaryStore
+    from .document_state_store import DocumentStateStore
 
     store = BookGlossaryStore.for_directory(mapping_dir)
+    manifest = DocumentStateStore.for_directory(mapping_dir).load()
     return GlossaryRuntime(
         config_manager,
         store,
@@ -551,6 +607,8 @@ def runtime_for_mapping_dir(
         source_lines=source_lines,
         chapter_ids=chapter_ids,
         usage_sink=usage_sink,
+        series_rules_provider=series_rules_provider,
+        book_id=manifest.book_id if manifest else "",
     )
 
 

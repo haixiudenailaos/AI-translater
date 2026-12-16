@@ -172,6 +172,7 @@ class ConfigManager:
             "batch_max_input_characters": 8000,
             "batch_lines": DEFAULT_TRANSLATION_BATCH_LINES,
             "translation_concurrency": DEFAULT_TRANSLATION_CONCURRENCY,
+            "budget_control_mode": "off",
             SMALL_MODEL_MODE_CONFIG_KEY: False,
             "queue_batch_lines": DEFAULT_QUEUE_TRANSLATION_BATCH_LINES,
             "queue_translation_concurrency": DEFAULT_QUEUE_TRANSLATION_CONCURRENCY,

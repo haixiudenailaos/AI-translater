@@ -141,6 +141,15 @@ class SmartCache:
             self._hits += 1
             return item["value"]
 
+    def probe(self, text: str, context: Dict[str, Any] | None = None) -> bool:
+        """Read-only cache lookup without LRU/stat/persistence side effects (C1)."""
+        key = self._make_key(text, context)
+        with self._lock:
+            item = self._store.get(key)
+            if not item:
+                return False
+            return not self._is_expired(item)
+
     def set(self, text: str, value: str, context: Dict[str, Any] | None = None) -> None:
         key = self._make_key(text, context)
         with self._lock:

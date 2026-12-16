@@ -321,3 +321,138 @@ def test_v15_vision_model_is_the_fallback():
     translator = ImageTextTranslator(config)
 
     assert translator._get_vision_model() == "PaddlePaddle/PaddleOCR-VL-1.5"
+
+
+class _OcrConfig:
+    def is_image_ocr_configured(self):
+        return True
+
+    def get_volc_key(self):
+        return "test"
+
+    def get_app_config(self):
+        return {"target_language": "中文"}
+
+
+@pytest.mark.parametrize("mode", ["smart", "all"])
+@pytest.mark.parametrize(
+    "count,status,label",
+    [(0, "failed", "失败"), (1, "partial", "部分成功"), (2, "succeeded", "完成")],
+)
+def test_image_worker_reports_generation_outcomes(
+    tmp_path, monkeypatch, mode, count, status, label
+):
+    _write_images(tmp_path)
+    handler = ImageTranslationHandler.__new__(ImageTranslationHandler)
+    handler.config_manager = _OcrConfig()
+    handler._cancel_event = threading.Event()
+    handler._safe_after = lambda callback: callback()
+    handler.status_updater = MagicMock()
+    handler.image_progress_updater = MagicMock()
+    handler.busy_state_updater = MagicMock()
+    dialog = MagicMock()
+    monkeypatch.setattr("src.ui.image_translation_handler.messagebox", dialog)
+    monkeypatch.setattr(
+        "src.core.image_utils.convert_to_png_bytes", lambda data, mime: (data, mime)
+    )
+    detection = MagicMock(return_value={"status": DETECTION_FOREIGN_TEXT})
+    monkeypatch.setattr(ImageTextTranslator, "detect_text_in_image", detection)
+    generated = {
+        name: f"{i}.png"
+        for i, name in enumerate(["images/foreign.png", "images/plain.png"][:count])
+    }
+    with patch("src.core.image_translator.ImageTranslator") as generator:
+        generator.return_value.translate_images.return_value = generated
+        handler._translation_worker(mode, tmp_path)
+        generator.return_value.close.assert_called_once()
+    assert detection.call_count == (2 if mode == "smart" else 0)
+    manifest = json.loads((tmp_path / "image_translation_result.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == status
+    assert manifest["result_map"] == generated
+    assert manifest["summary"]["failed"] == 2 - count
+    assert label in handler.status_updater.call_args.args[0]
+    handler.busy_state_updater.assert_called_once_with(False)
+    if count < 2:
+        dialog.showinfo.assert_not_called()
+        assert f"生成或保存失败 {2-count} 张" in dialog.showwarning.call_args.args[1]
+    else:
+        dialog.showinfo.assert_called_once()
+        dialog.showwarning.assert_not_called()
+
+
+def test_detection_and_generation_failures_accumulate(tmp_path, monkeypatch):
+    _write_images(tmp_path)
+    translator = ImageTextTranslator(_OcrConfig())
+    monkeypatch.setattr(
+        "src.core.image_utils.convert_to_png_bytes", lambda data, mime: (data, mime)
+    )
+    monkeypatch.setattr(
+        translator,
+        "detect_text_in_image",
+        MagicMock(side_effect=[{"status": "failed"}, {"status": DETECTION_FOREIGN_TEXT}]),
+    )
+    with patch("src.core.image_translator.ImageTranslator") as generator:
+        generator.return_value.translate_images.side_effect = RuntimeError("generation failed")
+        assert translator.process_all_images(str(tmp_path), "中文") == {}
+    assert translator.last_summary == {
+        "total": 2,
+        "failed": 2,
+        "detected": 1,
+        "skipped": 0,
+        "translated": 0,
+    }
+
+
+def test_queue_counts_partial_and_clean_skips_separately(monkeypatch):
+    from types import SimpleNamespace
+
+    from src.ui.concurrent_window import ConcurrentWindow
+
+    window = ConcurrentWindow.__new__(ConcurrentWindow)
+    window._image_translate_busy = False
+    window._image_translate_run_id = 0
+    window._image_cancel_event = threading.Event()
+    window.config_manager = MagicMock()
+    window._set_image_button_busy = MagicMock()
+    window.win = MagicMock()
+    window._submit_ui = lambda run_id, fn: fn()
+    window._get_task_summaries = lambda: [
+        SimpleNamespace(status="completed", file_type="epub", mapping_dir=str(i)) for i in range(4)
+    ]
+    monkeypatch.setattr(
+        "src.ui.concurrent_window.threading.Thread",
+        lambda target, daemon: SimpleNamespace(start=target),
+    )
+    dialog = MagicMock()
+    monkeypatch.setattr("src.ui.concurrent_window.messagebox", dialog)
+    with patch("src.core.image_text_translator.ImageTextTranslator") as translator:
+        translator.side_effect = [
+            MagicMock(last_summary={"translated": t, "failed": f})
+            for t, f in [(1, 0), (1, 1), (0, 1), (0, 0)]
+        ]
+        window._translate_all_images()
+    assert (
+        dialog.showwarning.call_args.args[1] == "成功 1 本，部分成功 1 本，失败 1 本，无需翻译 1 本"
+    )
+    assert not window._image_translate_busy
+
+
+def test_clean_skip_is_distinct_from_unreadable_image(tmp_path, monkeypatch):
+    _write_images(tmp_path)
+    translator = ImageTextTranslator(_OcrConfig())
+    monkeypatch.setattr(
+        "src.core.image_utils.convert_to_png_bytes", lambda data, mime: (data, mime)
+    )
+    monkeypatch.setattr(
+        translator, "detect_text_in_image", lambda *args: {"status": DETECTION_NO_TEXT}
+    )
+    manifest = tmp_path / "image_translation_result.json"
+    with patch("src.core.image_translator.ImageTranslator") as generator:
+        translator.process_all_images(str(tmp_path), "中文")
+        assert json.loads(manifest.read_text(encoding="utf-8"))["status"] == "empty"
+        assert translator.last_summary["skipped"] == 2
+        monkeypatch.setattr("src.core.image_text_translator.load_image_bytes", lambda *args: None)
+        translator.process_all_images(str(tmp_path), "中文")
+        assert json.loads(manifest.read_text(encoding="utf-8"))["status"] == "failed"
+        assert translator.last_summary["failed"] == 2 and translator.last_summary["skipped"] == 0
+        generator.assert_not_called()

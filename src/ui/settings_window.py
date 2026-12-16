@@ -660,6 +660,7 @@ class SettingsWindow:
                 for key in (
                     "input_price_per_million",
                     "output_price_per_million",
+                    "cached_input_price_per_million",
                     "price_currency",
                 ):
                     price_var = getattr(self, key + "_var", None)
@@ -688,9 +689,37 @@ class SettingsWindow:
         ttk.Entry(api_frame, textvariable=self.price_currency_var, width=30).grid(
             row=11, column=1, sticky=tk.EW, padx=10, pady=6
         )
+        for row, key, label in (
+            (16, "image_generation_price", "图片生成固定单价 / 张"),
+            (17, "image_ocr_price", "OCR 固定单价 / 张"),
+        ):
+            value = self.api_config.get(key)
+            variable = tk.StringVar(value="" if value is None else str(value))
+            setattr(self, key + "_var", variable)
+            ttk.Label(api_frame, text=label + "（可选）").grid(
+                row=row, column=0, sticky=tk.W, padx=10, pady=6
+            )
+            ttk.Entry(api_frame, textvariable=variable, width=30).grid(
+                row=row, column=1, sticky=tk.EW, padx=10, pady=6
+            )
         ttk.Label(
             api_frame,
-            text="单价可全部留空；仅用于估算，请按当前模型价格填写。",
+            text="图片仅支持固定单价，沿用上方币种。按 Token 或分辨率收费时请留空。",
+            foreground=COLORS["muted"],
+        ).grid(row=18, column=0, columnspan=3, sticky=tk.W, padx=10)
+        cached_price = self.api_config.get("cached_input_price_per_million")
+        self.cached_input_price_per_million_var = tk.StringVar(
+            value="" if cached_price is None else str(cached_price)
+        )
+        ttk.Label(api_frame, text="缓存输入单价 / 百万 token（可选）:").grid(
+            row=15, column=0, sticky=tk.W, padx=10, pady=6
+        )
+        ttk.Entry(api_frame, textvariable=self.cached_input_price_per_million_var, width=30).grid(
+            row=15, column=1, sticky=tk.EW, padx=10, pady=6
+        )
+        ttk.Label(
+            api_frame,
+            text="单价可全部留空；仅用于估算，请按当前模型价格填写。缓存单价留空表示未知，不按 0 计。",
             foreground=COLORS["muted"],
         ).grid(row=12, column=0, columnspan=3, sticky=tk.W, padx=10, pady=6)
 
@@ -1020,6 +1049,43 @@ class SettingsWindow:
             variable=self.glossary_injection_var,
         ).grid(row=11, column=0, columnspan=2, sticky=tk.W, padx=10, pady=8)
         self._create_long_context_section(trans_frame, start_row=12)
+        self._create_budget_section(trans_frame, start_row=19)
+
+    def _create_budget_section(self, parent, *, start_row: int) -> None:
+        """C3：可选预算控制，默认关闭；只影响新请求，不清除账本。"""
+        ttk.Separator(parent, orient=tk.HORIZONTAL).grid(
+            row=start_row, column=0, columnspan=2, sticky=tk.EW, padx=10, pady=(10, 4)
+        )
+        ttk.Label(
+            parent,
+            text="费用控制（默认关闭）",
+            font=("TkDefaultFont", 9, "bold"),
+        ).grid(row=start_row + 1, column=0, columnspan=2, sticky=tk.W, padx=10, pady=(0, 2))
+        current_mode = str(self.app_config.get("budget_control_mode", "off") or "off")
+        labels = {
+            "off": "关闭（仅统计）",
+            "remind": "提醒（达到或超过预算时提示）",
+            "strict": "严格（超额或缺少价格时阻止发送）",
+        }
+        self.budget_control_mode_var = tk.StringVar(value=labels.get(current_mode, labels["off"]))
+        ttk.Label(parent, text="预算控制模式:").grid(
+            row=start_row + 2, column=0, sticky=tk.W, padx=10, pady=(6, 2)
+        )
+        ttk.Combobox(
+            parent,
+            textvariable=self.budget_control_mode_var,
+            values=list(labels.values()),
+            state="readonly",
+            width=32,
+        ).grid(row=start_row + 2, column=1, sticky=tk.EW, padx=10, pady=(6, 2))
+        note = ttk.Label(
+            parent,
+            text=("预算按书与币种分别设置，关闭控制不会清除已有账本；" "服务商最终出账仍需核账。"),
+            foreground=COLORS["muted"],
+            justify=tk.LEFT,
+        )
+        note.grid(row=start_row + 3, column=0, columnspan=2, sticky=tk.EW, padx=10, pady=(0, 8))
+        note.bind("<Configure>", lambda event: note.configure(wraplength=event.width - 4))
 
     # ── 超长上下文翻译设置（实现指南 §3.1） ────────────────
 
@@ -1936,12 +2002,34 @@ class SettingsWindow:
                 raise ValueError("输入和输出单价必须为有限的非负数字")
             config[key] = price
             price_values.append(price)
+        from ..domain.pricing import parse_price
+
+        for key in ("image_generation_price", "image_ocr_price"):
+            variable = getattr(self, key + "_var", None)
+            if variable is not None:
+                raw = variable.get().strip()
+                config[key] = str(parse_price(raw, field=key)) if raw else None
+        cached_variable = getattr(self, "cached_input_price_per_million_var", None)
+        if cached_variable is not None:
+            cached_text = cached_variable.get().strip()
+            try:
+                cached_price = float(cached_text) if cached_text else None
+            except ValueError as exc:
+                raise ValueError("缓存输入单价必须为非负数字，未知时请留空") from exc
+            if cached_price is not None and (not math.isfinite(cached_price) or cached_price < 0):
+                raise ValueError("缓存输入单价必须为有限的非负数字")
+            config["cached_input_price_per_million"] = cached_price
         if len(price_values) == 2 and (price_values[0] is None) != (price_values[1] is None):
             raise ValueError("请同时填写输入、输出单价，或全部留空")
         currency = getattr(self, "price_currency_var", None)
         if currency is not None:
             config["price_currency"] = currency.get().strip()[:24]
-            if any(price is not None for price in price_values) and not config["price_currency"]:
+            if (
+                any(price is not None for price in price_values)
+                or any(
+                    config.get(k) is not None for k in ("image_generation_price", "image_ocr_price")
+                )
+            ) and not config["price_currency"]:
                 raise ValueError("填写单价时请同时填写币种（如 CNY / USD）")
         return config
 
@@ -2065,11 +2153,20 @@ class SettingsWindow:
             long_context_tokens = parse_positive_int_text(self.long_context_tokens_var.get())
             if long_context_tokens is None:
                 raise ValueError("单次上下文大小必须是不含空值/0/负数/小数的正整数")
+            budget_mode_label = getattr(self, "budget_control_mode_var", None)
+            budget_mode = "off"
+            if budget_mode_label is not None:
+                budget_mode = {
+                    "关闭（仅统计）": "off",
+                    "提醒（达到或超过预算时提示）": "remind",
+                    "严格（超额或缺少价格时阻止发送）": "strict",
+                }.get(budget_mode_label.get(), "off")
             new_app_config.update(
                 {
                     "target_language": self.target_lang_var.get(),
                     "batch_lines": self.batch_lines_var.get(),
                     "translation_concurrency": self.translation_concurrency_var.get(),
+                    "budget_control_mode": budget_mode,
                     "auto_save": self.auto_save_var.get(),
                     "ui_font_size": self.ui_font_size_var.get(),
                     "translation_prompt": self.prompt_text.get(1.0, tk.END).strip(),

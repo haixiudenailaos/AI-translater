@@ -130,5 +130,32 @@ class FilterOrderTests(unittest.TestCase):
         self.assertEqual(visible, tuple(original_order))
 
 
+def test_repeated_quality_check_inserts_earlier_rows_and_clears_stale_results():
+    from unittest.mock import Mock
+
+    from src.domain.project import TranslationProject
+
+    window = FilterOrderTests()._make_window({k: (k, k) for k in "ABC"})
+    window._review_filter_var = Mock()
+    window._review_filter_var.get.return_value = "质检问题"
+    window._table_adapter = SimpleNamespace(item_id=lambda i: "ABC"[i])
+    window.translation_table.selection_set = Mock()
+    window.translation_table.see = Mock()
+    window.config_manager = Mock()
+    window._effective_glossary_rules = lambda: ()
+    window.update_status = Mock()
+    project = TranslationProject("p", "f", "sha", "txt", "", list("ABC"), ["甲", "", ""])
+    window._build_runtime_project = lambda: project
+    for targets, visible in [
+        (["甲", "", ""], "BC"),
+        (["", "", ""], "ABC"),
+        (["甲", "乙", "丙"], ""),
+    ]:
+        project.translated_lines = targets
+        window.run_quality_check()
+        assert window.translation_table.get_children() == tuple(visible)
+        assert window._hidden_items == set("ABC") - set(visible)
+
+
 if __name__ == "__main__":
     unittest.main()

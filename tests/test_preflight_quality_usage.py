@@ -239,3 +239,102 @@ def test_main_window_records_usage_from_cumulative_api_metrics():
         "output_tokens": 90,
         "estimated_cost": 0.0,
     }
+
+
+def test_selected_preflight_and_worker_use_same_nonblank_rows(monkeypatch):
+    from unittest.mock import Mock
+
+    from src.application.translation_document import TranslationDocument
+    from src.ui.translation_controller import TranslationController
+    from src.ui.translation_table_adapter import TranslationTableAdapter
+
+    project = _project(["00123", "あ" * 2200, "  ", "第二行"], ["已译", "", "", ""])
+    project.manually_edited_indices.add(0)
+    window = _preflight_window(project, {"target_language": "中文"})
+    window.translation_table = Mock()
+    window.translation_table.selection.return_value = ("a", "c", "d")
+    window.translation_table.item.side_effect = AssertionError("must use the document")
+    window._table_adapter = TranslationTableAdapter(window.translation_table)
+    window._table_adapter.set_items(list("abcd"))
+    controller = TranslationController.__new__(TranslationController)
+    controller._document = TranslationDocument()
+    controller._document.replace(project.original_lines, project.translated_lines)
+    controller._table_adapter = window._table_adapter
+    controller.translation_table = window.translation_table
+    controller.config_manager = Mock()
+    controller._preflight_callback = window._run_preflight
+    controller.is_translating = False
+    controller._begin_run = lambda mode: "test"
+    controller._start_liveness_ticker = Mock()
+    controller._set_control_states = Mock()
+    thread = Mock()
+    monkeypatch.setattr("src.ui.translation_controller.threading.Thread", thread)
+    prompt = Mock(return_value=False)
+    monkeypatch.setattr("src.ui.main_window.messagebox.askyesno", prompt)
+    controller.translate_selected_rows()
+    prompt.assert_not_called()
+    report = window._last_preflight_report
+    assert report.pending_lines == 2 and not report.issues
+    assert thread.call_args.kwargs["args"] == ("00123\n第二行", "test")
+    assert [row["item"] for row in controller._selected_translation_data] == ["a", "d"]
+    thread.return_value.start.assert_called_once()
+
+
+def test_selected_preflight_warns_only_for_selected_translated_long_line(monkeypatch):
+    project = _project(["x" * 2100, "y" * 2300], ["", "已有译文"])
+    window = _preflight_window(project, {"target_language": "中文"})
+    window._selected_row_indices = lambda: [1]
+    monkeypatch.setattr("src.ui.main_window.messagebox.askyesno", lambda *a, **kw: False)
+    assert not window._run_preflight("selected")
+    assert window._last_preflight_report.issues[0].line_indices == (1,)
+    assert project.translated_lines[1] == "已有译文"
+
+
+def test_preflight_counts_cjk_markers_and_fixed_prompt_per_batch():
+    from src.application.batch_planner import compute_protocol_overhead, estimate_batch_input_tokens
+    from src.utils.token_estimator import estimate_tokens
+
+    project = _project(["日" * 1000, "A日B"], ["", ""])
+    window = _preflight_window(
+        project, {"target_language": "中文", "translation_prompt": "测试", "small_model_mode": True}
+    )
+    assert window._run_preflight("full")
+    prompt = TranslatorEngine._translation_system_prompt("中文", "测试", "")
+    expected = sum(
+        estimate_batch_input_tokens(
+            project.original_lines, [i], protocol=compute_protocol_overhead(prompt)
+        )
+        for i in range(2)
+    )
+    report = window._last_preflight_report
+    assert report.estimated_input_tokens == expected > 1000
+    assert report.estimated_output_tokens == expected - 2 * estimate_tokens(prompt)
+
+
+def test_preflight_hunyuan_excludes_markers_and_unused_prompt():
+    from src.utils.token_estimator import estimate_tokens
+
+    report = build_preflight_report(
+        _project(["あ", "本"], ["", ""]),
+        TranslationOptions("中文", "test"),
+        base_prompt="unused",
+        is_hunyuan=True,
+    )
+    assert report.estimated_input_tokens == estimate_tokens("将以下文本翻译为中文：\nあ\n本")
+    assert report.estimated_output_tokens == estimate_tokens("あ\n本")
+
+
+def test_long_preflight_uses_one_shared_budget_and_rejects_oversized_row(monkeypatch):
+    from unittest.mock import Mock
+
+    project = _project(["日" * 10000], [""])
+    window = _preflight_window(project, {"target_language": "中文"})
+    window.config_manager.get_long_context_window_tokens = Mock(return_value=8192)
+    error = Mock()
+    monkeypatch.setattr("src.ui.main_window.messagebox.showerror", error)
+    assert not window._run_preflight("long_context")
+    assert "第 1 行" in error.call_args.args[1]
+    window.config_manager.get_long_context_window_tokens.assert_called_once()
+    project.original_lines = ["第一行"]
+    assert window._run_preflight("long_context")
+    assert window._last_preflight_report.pending_lines == 1

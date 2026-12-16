@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-translater"
-version = "1.6.5"
+version = "1.6.6"
 description = "轻小说翻译器：EPUB/TXT 文学翻译与图片翻译工具"
 # 应用支持 Python 3.10 及以上；质量门禁覆盖多个主流 Python 版本。
 requires-python = ">=3.10,!=3.11.*"
@@ -19,6 +19,7 @@ dependencies = [
     "Pillow>=9.0.0",
     # 在线图片翻译的 SVG 输入需要转换为 PNG；不能只在运行时提示安装。
     "CairoSVG>=2.7.0,<3.0",
+    "resvg-py==0.5.0; sys_platform == 'win32'",
     # 7.x mypyc pipeline extensions crash in PyInstaller onefile builds on Windows.
     "chardet==5.2.0",
     # 火山方舟数据面官方 SDK，AI 图片翻译使用其原生 images.generate(image=...)。

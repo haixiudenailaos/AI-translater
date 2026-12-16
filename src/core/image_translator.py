@@ -149,12 +149,9 @@ def _rasterize_safe_svg(data: bytes) -> bytes:
             if attribute in _SVG_HREF_ATTRIBUTES and value and not value.startswith("#"):
                 raise ImageDownloadError("SVG 不允许外部资源引用")
     try:
-        import cairosvg
+        from .image_utils import rasterize_svg
 
-        rasterized = cairosvg.svg2png(
-            bytestring=ElementTree.tostring(root),
-            unsafe=False,
-        )
+        rasterized = rasterize_svg(ElementTree.tostring(root, encoding="utf-8"))
         if not isinstance(rasterized, bytes):
             raise ImageDownloadError("SVG 栅格化未返回图片字节")
         return rasterized
@@ -304,6 +301,9 @@ def _safe_download_image(url: str, *, timeout: int = 60) -> bytes:
             return _read_validated_stream(stream)
 
 
+safe_download_image = _safe_download_image
+
+
 def _read_validated_stream(response: httpx.Response) -> bytes:
     """流式读取并校验 Content-Type 与字节数上限。
 
@@ -398,6 +398,7 @@ class ImageTranslator:
         # PERF-005：复用火山方舟官方 SDK 客户端，仅在 API Key 变化时重建
         self._client: Ark | None = None
         self._client_api_key: str | None = None
+        self.image_workflow: Any = None
         self._last_error = ""
 
     def _get_api_key(self) -> str:
@@ -626,6 +627,55 @@ class ImageTranslator:
                 )
                 continue
 
+            workflow = getattr(self, "image_workflow", None)
+            workflow_handle = None
+            if workflow is not None:
+                try:
+                    precheck = workflow.precheck(name, raw_bytes)
+                except Exception as exc:  # noqa: BLE001 - store failure surfaces as failure
+                    self._last_error = f"图片任务库不可用: {exc}"
+                    logger.error("[translate_images] %s", self._last_error)
+                    continue
+                if precheck.state == "reuse" and precheck.relative_path:
+                    result_mapping[name] = precheck.relative_path
+                    success_count += 1
+                    processed_count += 1
+                    if progress_callback:
+                        progress_callback(success_count, total_images, name)
+                    continue
+                if precheck.state == "pending_download" and precheck.attempt is not None:
+                    recovered = workflow.recover_pending(
+                        precheck.attempt,
+                        downloader=_safe_download_image,
+                        image_path=name,
+                        source_sha256=precheck.source_sha256,
+                    )
+                    processed_count += 1
+                    if recovered:
+                        result_mapping[name] = recovered
+                        success_count += 1
+                    if progress_callback:
+                        progress_callback(success_count, total_images, name)
+                    continue
+                if precheck.state != "proceed":
+                    self._last_error = precheck.reason_code or precheck.state
+                    logger.warning(
+                        "[translate_images] 跳过未决/损坏项 %s: state=%s reason=%s",
+                        name,
+                        precheck.state,
+                        precheck.reason_code,
+                    )
+                    processed_count += 1
+                    if progress_callback:
+                        progress_callback(success_count, total_images, name)
+                    continue
+                try:
+                    workflow_handle = workflow.begin_attempt(name, raw_bytes, precheck)
+                except Exception as exc:  # noqa: BLE001
+                    self._last_error = f"记录图片尝试失败: {exc}"
+                    logger.error("[translate_images] %s", self._last_error)
+                    continue
+
             mime_type = info.get("mime_type", "image/png")
             from .image_utils import canonicalize_for_ark_image_generation
 
@@ -634,6 +684,10 @@ class ImageTranslator:
                 raw_bytes, mime_type
             )
             if converted_bytes is None:
+                if workflow_handle is not None:
+                    workflow_handle.mark_generation_failed(
+                        "图片格式转换失败", possibly_billed=False
+                    )
                 logger.warning("[translate_images] 格式转换失败，跳过: %s (%s)", name, mime_type)
                 print(f"[插图翻译] 跳过不支持的图片格式: {name} ({mime_type})")
                 continue
@@ -666,6 +720,7 @@ class ImageTranslator:
                 mime_type=converted_mime,
                 original_path=original_path,
                 cancel_event=cancel_event,
+                workflow_handle=workflow_handle,
             )
 
             if res:
@@ -697,6 +752,7 @@ class ImageTranslator:
         mime_type: str = "image/png",
         original_path: str | None = None,
         cancel_event: threading.Event | None = None,
+        workflow_handle: Any = None,
     ) -> tuple[str, str] | None:
         """处理单张图片：上传 -> 生成 -> 下载 -> 保存
 
@@ -740,15 +796,22 @@ class ImageTranslator:
         except ValueError as exc:
             self._last_error = f"输入图片无效: {exc}"
             logger.error("[_process_single_image] %s: %s", self._last_error, original_name)
+            if workflow_handle is not None:
+                workflow_handle.mark_generation_failed(self._last_error, possibly_billed=False)
             return None
         b64_str = data_uri.split(",", 1)[1]
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("[_process_single_image] 构造的 data URI: %s...", data_uri[:80])
 
+        from ..application.image_workflow import image_request
+        from ..application.usage_ledger import FEATURE_IMAGE_GEN, AccountingBlocked
+
         for attempt in range(self.max_retries):
             # P1-8：每次重试前检查取消令牌
             if cancel_event is not None and cancel_event.is_set():
                 logger.info("[_process_single_image] 取消令牌已触发，停止重试: %s", original_name)
+                if workflow_handle is not None:
+                    workflow_handle.mark_cancelled()
                 raise ImageTranslationCancelled(f"图片翻译在处理 {original_name} 时被取消")
 
             logger.debug(
@@ -756,23 +819,34 @@ class ImageTranslator:
             )
             try:
                 logger.debug("[_process_single_image] 调用火山引擎API生成图片...")
-                images_response = client.images.generate(
-                    model=self.volc_model,
-                    prompt=prompt,
-                    size=_IMAGE_GENERATION_SIZE,
-                    response_format="url",
-                    image=data_uri,
-                    watermark=True,
-                )
+                context = None
+                if workflow_handle is not None:
+                    workflow = workflow_handle.workflow
+                    context = workflow.accounting(
+                        FEATURE_IMAGE_GEN, workflow.provider, self.volc_model, workflow.endpoint_id
+                    )
+                with image_request(context, cancel_event=cancel_event):
+                    if workflow_handle is not None:
+                        workflow_handle.mark_sent()
+                    images_response = client.images.generate(
+                        model=self.volc_model,
+                        prompt=prompt,
+                        size=_IMAGE_GENERATION_SIZE,
+                        response_format="url",
+                        image=data_uri,
+                        watermark=True,
+                    )
+                    if (
+                        not images_response
+                        or not images_response.data
+                        or not images_response.data[0].url
+                    ):
+                        raise ValueError("响应中没有图片数据")
                 logger.debug("[_process_single_image] API响应类型: %s", type(images_response))
 
-                if not images_response or not images_response.data:
-                    logger.error("[_process_single_image] 响应中没有数据: %s", original_name)
-                    print(f"No data in response for {original_name}")
-                    return None
-
                 image_url = images_response.data[0].url
-                logger.debug("[_process_single_image] 获取图片URL: %s...", image_url[:80])
+                if workflow_handle is not None:
+                    workflow_handle.mark_generated_pending_download(image_url)
 
                 logger.debug("[_process_single_image] 开始下载图片...")
                 # P1-8：下载前检查取消令牌
@@ -791,6 +865,14 @@ class ImageTranslator:
                 path_for_hash = original_path or original_name
                 path_hash = hashlib.sha256(path_for_hash.encode("utf-8")).hexdigest()[:8]
                 real_format = _detect_image_format(new_img_data)
+                if workflow_handle is not None:
+                    # P1-8：落盘前检查取消令牌（取消后不写新产物）
+                    if cancel_event is not None and cancel_event.is_set():
+                        workflow_handle.mark_cancelled()
+                        raise ImageTranslationCancelled(f"图片翻译在保存 {original_name} 前被取消")
+                    relative = workflow_handle.mark_ready(new_img_data, real_format)
+                    self._last_error = ""
+                    return original_name, relative
                 real_ext = _FORMAT_TO_EXT.get(real_format, ".png")
                 new_filename = f"{p.stem}_{path_hash}_translated{real_ext}"
                 save_path = output_dir / new_filename
@@ -813,20 +895,36 @@ class ImageTranslator:
 
             except ImageTranslationCancelled:
                 # P1-8：取消异常不重试，直接向上传递
+                if workflow_handle is not None:
+                    if workflow_handle.pending_url:
+                        workflow_handle.mark_download_failed("cancelled")
+                    else:
+                        workflow_handle.mark_cancelled()
                 raise
+            except AccountingBlocked as exc:
+                self._last_error = str(exc)
+                if workflow_handle is not None:
+                    workflow_handle.mark_generation_failed(self._last_error, possibly_billed=False)
+                return None
             except ArkBadRequestError as exc:
                 # 参数错误（尤其是图片编码/尺寸）不会因重试而恢复。
                 self._last_error = f"火山方舟图片参数错误: {str(exc)[:240]}"
                 logger.error("[_process_single_image] %s", self._last_error)
+                if workflow_handle is not None:
+                    workflow_handle.mark_generation_failed(self._last_error, possibly_billed=False)
                 return None
             except ArkAuthenticationError:
                 self._last_error = "火山方舟 API Key 无效或格式错误，请在设置中重新保存。"
                 logger.error("[_process_single_image] 火山方舟鉴权失败")
+                if workflow_handle is not None:
+                    workflow_handle.mark_generation_failed(self._last_error, possibly_billed=False)
                 return None
             except ImageDownloadError as exc:
                 # 生成已经产生费用；下载或解码失败时直接跳过，避免再次调用生成 API。
                 self._last_error = f"生成图片下载或解码失败: {str(exc)[:240]}"
                 logger.error("[_process_single_image] %s", self._last_error)
+                if workflow_handle is not None:
+                    workflow_handle.mark_download_failed(str(exc))
                 return None
             except (ArkAPIConnectionError, ArkAPITimeoutError) as e:
                 self._last_error = self._connection_error_message(e)
@@ -837,13 +935,30 @@ class ImageTranslator:
                     self._last_error,
                     exc_info=True,
                 )
-                if attempt == self.max_retries - 1:
+                if workflow_handle is not None or attempt == self.max_retries - 1:
+                    if workflow_handle is not None:
+                        workflow_handle.mark_generation_failed(
+                            self._last_error,
+                            possibly_billed=True,
+                            status="sent_unknown",
+                        )
                     return None
                 self._discard_client(client)
                 replacement = self._get_client()
                 if replacement is not None:
                     client = replacement
             except Exception as e:
+                # A response, transfer or local publish failure never authorizes
+                # another paid generation. Keep a completed download recoverable.
+                if workflow_handle is not None:
+                    self._last_error = f"图片处理失败：{type(e).__name__}"
+                    if workflow_handle.pending_url:
+                        workflow_handle.mark_download_failed(self._last_error)
+                    else:
+                        workflow_handle.mark_generation_failed(
+                            self._last_error, possibly_billed=True, status="sent_unknown"
+                        )
+                    return None
                 logger.error(
                     "[_process_single_image] 异常 (尝试 %d/%d): %s: %s",
                     attempt + 1,
@@ -857,6 +972,10 @@ class ImageTranslator:
                     print(
                         f"Failed to process {original_name} after {self.max_retries} attempts: {e}"
                     )
+                    if workflow_handle is not None:
+                        workflow_handle.mark_generation_failed(
+                            self._last_error, possibly_billed=True
+                        )
                     return None
 
                 wait_time = 2**attempt
