@@ -367,7 +367,13 @@ class TranslationController:
             and getattr(self, "_discard_progress_for_run", None) is not None
         )
 
-    def _new_run_id(self, mode: str, *, target_language: str | None = None) -> str:
+    def _new_run_id(
+        self,
+        mode: str,
+        *,
+        target_language: str | None = None,
+        write_indices: Iterable[int] | None = None,
+    ) -> str:
         """生成新 run_id，丢弃旧任务的事件。
 
         在主线程开始新翻译时调用。旧任务的迟到事件会被事件泵的
@@ -380,16 +386,31 @@ class TranslationController:
         self._current_mode = mode
         document = getattr(self, "_document", None)
         self._write_document = document
-        self._activity_sources = tuple(document.source_lines()) if document is not None else ()
-        self._activity_chapters = getattr(self, "_get_chapter_ids", lambda: ())()
-        self._write_rows = (
-            tuple(
-                (document.row(i), document.row(i).edit_revision, document.row(i).metadata_revision)
-                for i in range(document.row_count)
-            )
+        source_snapshot = getattr(document, "source_snapshot", None)
+        self._activity_sources = (
+            source_snapshot()
+            if callable(source_snapshot)
+            else tuple(document.source_lines())
             if document is not None
             else ()
         )
+        self._activity_chapters = getattr(self, "_get_chapter_ids", lambda: ())()
+        if document is None:
+            self._write_rows = ()
+        elif write_indices is not None:
+            # Sparse operations only write these rows. Freezing the whole book
+            # here made a one-row quality repair pay an O(book size) UI cost.
+            frozen_rows = {}
+            for index in dict.fromkeys(write_indices):
+                if 0 <= index < document.row_count:
+                    row = document.row(index)
+                    frozen_rows[index] = (row, row.edit_revision, row.metadata_revision)
+            self._write_rows = frozen_rows
+        else:
+            self._write_rows = tuple(
+                (document.row(i), document.row(i).edit_revision, document.row(i).metadata_revision)
+                for i in range(document.row_count)
+            )
         session_getter = getattr(self, "_get_session_id", lambda: None)
         self._write_session_id = session_getter()
         self._skipped_write_indices: set[int] = set()
@@ -451,16 +472,27 @@ class TranslationController:
             return False
         return True
 
-    def _begin_run(self, mode: str, *, target_language: str | None = None) -> str | None:
+    def _begin_run(
+        self,
+        mode: str,
+        *,
+        target_language: str | None = None,
+        write_indices: Iterable[int] | None = None,
+    ) -> str | None:
         """All text entry points share admission, book registration and write ownership."""
         try:
             if not self._check_term_protocol():
                 raise ValueError("当前请求格式不能执行术语一致性翻译")
-            run_id = (
-                self._new_run_id(mode)
-                if target_language is None
-                else self._new_run_id(mode, target_language=target_language)
-            )
+            if target_language is None and write_indices is None:
+                run_id = self._new_run_id(mode)
+            elif write_indices is None:
+                run_id = self._new_run_id(mode, target_language=target_language)
+            elif target_language is None:
+                run_id = self._new_run_id(mode, write_indices=write_indices)
+            else:
+                run_id = self._new_run_id(
+                    mode, target_language=target_language, write_indices=write_indices
+                )
             callback = getattr(self, "_term_run_start_callback", None)
             if callable(callback) and not callback(run_id, mode, self._result_target_language):
                 raise ValueError("书籍运行准备未完成，请检查写占用或术语状态")
@@ -648,14 +680,37 @@ class TranslationController:
         """
         if not self._can_start_translation():
             return False
-        source_lines, _target_lines = self.get_table_data()
-        valid = [
-            index
-            for index in dict.fromkeys(indices)
-            if isinstance(index, int)
-            and 0 <= index < len(source_lines)
-            and source_lines[index].strip()
-        ]
+        document = getattr(self, "_document", None)
+        source_snapshot = getattr(document, "source_snapshot", None)
+        if document is not None and hasattr(document, "row_count"):
+            source_lines = cast(
+                tuple[str, ...] | None,
+                source_snapshot() if callable(source_snapshot) else None,
+            )
+            if source_lines is not None:
+                source_at: Callable[[int], str] = source_lines.__getitem__
+            else:
+
+                def get_document_source(index: int) -> str:
+                    return document.row(index).source
+
+                source_at = get_document_source
+
+            row_count = document.row_count
+        else:
+            source_lines, _target_lines = self.get_table_data()
+
+            def get_table_source(index: int) -> str:
+                return source_lines[index]
+
+            source_at = get_table_source
+            row_count = len(source_lines)
+        valid = []
+        for index in dict.fromkeys(indices):
+            if not isinstance(index, int) or not 0 <= index < row_count:
+                continue
+            if source_at(index).strip():
+                valid.append(index)
         if not valid:
             return False
 
@@ -664,15 +719,15 @@ class TranslationController:
         self._continue_start_line = 0
         self._continue_missing_indices = list(valid)
 
-        run_id = (
-            self._begin_run(run_label)
-            if target_language is None
-            else self._begin_run(run_label, target_language=target_language)
+        run_id = self._begin_run(
+            run_label,
+            **({} if target_language is None else {"target_language": target_language}),
+            write_indices=valid,
         )
         if run_id is None:
             return False
         self._start_liveness_ticker(f"正在重译 {len(valid)} 行…")
-        source_content = "\n".join(source_lines[index] for index in valid)
+        source_content = "\n".join(source_at(index) for index in valid)
         self._run_context_policies[run_id] = None
         translation_thread = threading.Thread(
             target=self._translate_worker, args=(source_content, run_id)
@@ -1369,13 +1424,20 @@ class TranslationController:
                 if not 0 <= row_index < self._document.row_count:
                     continue
                 row = self._document.row(row_index)
+                frozen = (
+                    guard.get(row_index)
+                    if isinstance(guard, dict)
+                    else guard[row_index]
+                    if row_index < len(guard)
+                    else None
+                )
                 unchanged = (
-                    row_index < len(guard)
-                    and guard[row_index][0] is row
-                    and guard[row_index][1] == row.edit_revision
+                    frozen is not None
+                    and frozen[0] is row
+                    and frozen[1] == row.edit_revision
                     and (
-                        len(guard[row_index]) < 3
-                        or guard[row_index][2] == row.metadata_revision
+                        len(frozen) < 3
+                        or frozen[2] == row.metadata_revision
                         or getattr(self, "_committed_metadata_versions", {}).get(row_index)
                         == (row.row_id, row.edit_revision, row.metadata_revision)
                     )

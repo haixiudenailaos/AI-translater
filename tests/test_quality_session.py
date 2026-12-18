@@ -12,6 +12,7 @@ from src.application.quality_review import (
     QualityCheckCancelled,
     QualityIssueType,
     QualitySeverity,
+    unchanged_similarity,
 )
 from src.application.quality_session import (
     QualityCheckRunner,
@@ -21,6 +22,16 @@ from src.application.quality_session import (
     write_report_file,
 )
 from src.domain.glossary import GlossaryRule, TargetMatchMode
+
+
+def test_unchanged_similarity_shortcuts_exact_and_clearly_different_text():
+    assert unchanged_similarity("This sentence is unchanged.", "This sentence is unchanged.") == (
+        True,
+        1.0,
+    )
+    unchanged, similarity = unchanged_similarity("Hello world", "你好世界")
+    assert not unchanged
+    assert similarity < 0.92
 
 
 def _snapshot(

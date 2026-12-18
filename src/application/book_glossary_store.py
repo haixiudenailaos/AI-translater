@@ -108,6 +108,29 @@ class BookGlossaryStore:
         self.unsupported_error: str = ""
         #: 最近一次成功读取到的磁盘 schema 版本；用于升级前备份（§4.5）。
         self.loaded_schema_version = BOOK_GLOSSARY_SCHEMA_VERSION
+        # Translation batches commonly arrive faster than the glossary file
+        # can change. Reuse the last validated document while its file
+        # signature is unchanged, while still observing external edits.
+        self._cached_document: BookGlossaryDocument | None = None
+        self._cached_signature: tuple[int, int, int, int] | None = None
+        self._cached_manifest_signature: tuple[int, int, int, int] | None = None
+
+    def _file_signature(self) -> tuple[int, int, int, int] | None:
+        try:
+            stat = self.path.stat()
+            return stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_ctime_ns
+        except FileNotFoundError:
+            return None
+
+    def _manifest_signature(self) -> tuple[int, int, int, int] | None:
+        if self.path.name != GLOSSARY_FILENAME:
+            return None
+        manifest = self.path.parent / "document_state.json"
+        try:
+            stat = manifest.stat()
+            return stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_ctime_ns
+        except FileNotFoundError:
+            return None
 
     @classmethod
     def for_project(
@@ -159,9 +182,21 @@ class BookGlossaryStore:
             from .format_receipts import read_publication, resume_publication, validate_publication
 
             resume_publication(self.path.parent, path=self.path)
+            signature = self._file_signature()
+            manifest_signature = self._manifest_signature()
+            if (
+                self._cached_document is not None
+                and signature is not None
+                and signature == self._cached_signature
+                and manifest_signature == self._cached_manifest_signature
+            ):
+                return self._cached_document
             if not self.path.exists():
                 if read_publication(self.path.parent, artifact=self.path.name):
                     raise ValueError("已发布的本书术语表缺失，请恢复新版备份。")
+                self._cached_document = None
+                self._cached_signature = None
+                self._cached_manifest_signature = None
                 return None
             data: object = json.loads(self.path.read_text(encoding="utf-8"))
             if not _str_key_mapping(data):
@@ -177,14 +212,23 @@ class BookGlossaryStore:
                 manifest = DocumentStateStore(self.path.parent / "document_state.json").load()
                 if manifest is not None and document.book_id != manifest.book_id:
                     raise ValueError("词表与登记书籍身份不符，请恢复新版备份或显式导入。")
+            self._cached_document = document
+            self._cached_signature = signature
+            self._cached_manifest_signature = manifest_signature
             return document
         except UnsupportedBookGlossaryVersion as exc:
             # 未来版本只读：不隔离、不重建、不当成损坏。
             self.unsupported_error = str(exc)
+            self._cached_document = None
+            self._cached_signature = None
+            self._cached_manifest_signature = None
             logger.error("本书术语表版本过新，已进入只读状态: %s", exc)
             return None
         except Exception as exc:  # noqa: BLE001 - any parse/shape error is corruption
             self.corrupt_error = str(exc)
+            self._cached_document = None
+            self._cached_signature = None
+            self._cached_manifest_signature = None
             logger.error("本书术语表 %s 损坏，已保留原文件: %s", self.path.name, exc)
             return None
 
@@ -258,6 +302,11 @@ class BookGlossaryStore:
             write_bytes_atomic(self.previous_path, self.path.read_bytes())
         prepare_publication(self.path.parent, self.path, document.to_dict(), upgrade_id=upgrade_id)
         write_json_atomic(self.path, document.to_dict())
+        # Drop any cached parse so the next load reflects the persisted schema
+        # migration and warning normalization applied by ``from_dict``.
+        self._cached_document = None
+        self._cached_signature = None
+        self._cached_manifest_signature = None
         try:
             record_publication(self.path.parent, upgrade_id, self.path, document.schema_version)
         except Exception as exc:

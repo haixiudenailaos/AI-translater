@@ -19,7 +19,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from ..domain.glossary import GlossaryRule, normalize_target_language
 from ..domain.term_candidate import CandidateDocument, TermOccurrence
@@ -27,6 +27,9 @@ from ..infrastructure.atomic_file import write_json_atomic, write_text_atomic
 from ..infrastructure.project_repository import compute_text_fingerprint
 from .glossary_matching import GlossaryMatcher
 from .translation_evidence import EvidenceSourceIndex, TranslationEvidenceAligner
+
+if TYPE_CHECKING:
+    from .candidate_store import CandidateStore
 
 logger = logging.getLogger(__name__)
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="book-evidence")
@@ -149,6 +152,7 @@ class BookActivity:
         self._recall: tuple[CandidateDocument, list[TermOccurrence]] | None = None
         self._occurrences_by_line: dict[int, list[TermOccurrence]] = {}
         self._source_index = EvidenceSourceIndex(self.source_lines)
+        self._candidate_store: CandidateStore | None = None
         self._aligners: dict[str, TranslationEvidenceAligner] = {}
         self._evidence_stat: tuple[int, int, int, int] | None = None
         self._evidence_loaded = False
@@ -477,10 +481,13 @@ class BookActivity:
                 self.source_lines, chapter_ids=self.chapter_ids or None
             )
             self._recall = (replace(document, source_fingerprint=self.fingerprint), occurrences)
+            self._source_index.seed_from_scan(document.candidates, occurrences)
             for row in occurrences:
                 self._occurrences_by_line.setdefault(row.line_index, []).append(row)
         fresh, occurrences = self._recall
-        store = CandidateStore(self.directory)
+        if self._candidate_store is None:
+            self._candidate_store = CandidateStore(self.directory)
+        store = self._candidate_store
         for language in sorted(languages):
             targets = self._targets[language]
             aligner = self._aligners.get(language)

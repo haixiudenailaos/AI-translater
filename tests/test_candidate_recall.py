@@ -75,6 +75,14 @@ def test_honorific_attaches_preceding_word():
     assert any(candidate.source == "桐" for candidate in document.candidates)
 
 
+def test_honorific_scan_is_not_multiplied_by_quoted_segments():
+    document, _ = recall_candidates(["「Alice」 and 「Bob」, Aliceさん。"])
+    alice = next(candidate for candidate in document.candidates if candidate.source == "Alice")
+    # One quoted occurrence, one capitalized occurrence and one honorific
+    # occurrence. The honorific pass itself contributes exactly once.
+    assert alice.frequency == 3
+
+
 def test_repeated_ngram_emits_han_candidate():
     lines = ["北境之王带队前行。", "北境之王的旗帜飘扬。", "他自称北境之王。", "他们高呼北境之王。"]
     document, _ = recall_candidates(lines)

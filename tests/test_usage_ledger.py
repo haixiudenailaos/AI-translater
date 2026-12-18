@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import tkinter as tk
 from decimal import Decimal
 
 import pytest
@@ -31,6 +32,18 @@ from src.application.usage_ledger import (
 )
 from src.domain.pricing import PriceScheme, PricingError
 from src.infrastructure.sqlite_usage_ledger import SqliteUsageLedger
+
+
+def _tk_display_available() -> bool:
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        return False
+    root.destroy()
+    return True
+
+
+requires_display = pytest.mark.skipif(not _tk_display_available(), reason="需要可用的 Tk 显示环境")
 
 U = 10**12
 PRICE = PriceScheme(
@@ -86,8 +99,8 @@ def _request(
     )
 
 
+@requires_display
 def test_invoice_window_reconciles_once_and_sets_budget(ledger, monkeypatch):
-    import tkinter as tk
     from tkinter import ttk
     from unittest.mock import Mock
 

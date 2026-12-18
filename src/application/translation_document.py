@@ -108,6 +108,7 @@ class TranslationDocument:
         self._version: int = 0
         self._dirty_indices: set[int] = set()
         self._structure_pending = False
+        self._source_snapshot_cache: tuple[str, ...] | None = None
 
     @property
     def version(self) -> int:
@@ -153,6 +154,17 @@ class TranslationDocument:
         """返回所有原文的列表副本。"""
         return [row.source for row in self._rows]
 
+    def source_snapshot(self) -> tuple[str, ...]:
+        """Return a cached immutable source snapshot for translation workers.
+
+        Source text changes far less often than target text. Reusing this tuple
+        avoids rescanning and reallocating the whole book for each sparse
+        retranslation run while keeping worker input immutable.
+        """
+        if self._source_snapshot_cache is None:
+            self._source_snapshot_cache = tuple(row.source for row in self._rows)
+        return self._source_snapshot_cache
+
     def target_lines(self) -> List[str]:
         """返回所有译文的列表副本。"""
         return [row.target for row in self._rows]
@@ -192,6 +204,7 @@ class TranslationDocument:
                 )
             )
         self._rows = rows
+        self._source_snapshot_cache = None
         self._index_rows()
         self._version += 1
         self._dirty_indices.clear()
@@ -388,7 +401,10 @@ class TranslationDocument:
         if row.edit_revision != edit_revision or row.metadata_revision != metadata_revision:
             return False
         authorization = row.term_authorization_revisions
+        source_changed = row.source != state.source
         row.source, row.target = state.source, state.target
+        if source_changed:
+            self._source_snapshot_cache = None
         row.target_language, row.language_source = state.language, state.language_source
         row.manually_edited = state.manual
         row.edit_revision += 1
@@ -412,6 +428,7 @@ class TranslationDocument:
         if row.source == value:
             return False
         row.source = value
+        self._source_snapshot_cache = None
         row.edit_revision += 1
         row.target_language = ""
         row.language_source = ""

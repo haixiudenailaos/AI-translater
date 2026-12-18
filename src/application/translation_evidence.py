@@ -17,8 +17,9 @@ import unicodedata
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 
-from ..domain.term_candidate import CandidateDocument, TermCandidate
+from ..domain.term_candidate import CandidateDocument, TermCandidate, TermOccurrence
 
 #: Minimum translated lines containing the candidate before any suggestion.
 MIN_ALIGNMENT_LINES = 2
@@ -35,6 +36,7 @@ _CJK_NGRAM_RANGE = (2, 4)
 _TOKENS_PER_LINE_CAP = 200
 
 
+@lru_cache(maxsize=4096)
 def _continuous(character: str) -> bool:
     """Continuous-script letters whose words are n-grammed instead of split."""
     return bool(
@@ -102,18 +104,70 @@ class EvidenceSourceIndex:
         self.source_lines = tuple(source_lines)
         self.hits: dict[str, tuple[int, ...]] = {}
         self.by_line: dict[int, list[str]] = {}
+        self._complete: set[str] = set()
+
+    def seed_from_scan(
+        self,
+        candidates: Sequence[TermCandidate],
+        occurrences: Sequence[TermOccurrence],
+        *,
+        occurrence_cap: int = 200,
+    ) -> None:
+        """Seed literal hits from the candidate scanner's bounded index.
+
+        Candidate recall already found these source occurrences. Reusing them
+        avoids a second candidate-by-line substring scan on the first evidence
+        commit. Candidates whose scanner occurrence list hit its cap remain
+        incomplete and are verified lazily by :meth:`ensure`.
+        """
+        source_by_id = {candidate.id: candidate for candidate in candidates}
+        lines_by_source: dict[str, set[int]] = {}
+        occurrence_counts: Counter[str] = Counter()
+        for occurrence in occurrences:
+            candidate = source_by_id.get(occurrence.candidate_id)
+            if candidate is None:
+                continue
+            source = candidate.source
+            lines_by_source.setdefault(source, set()).add(occurrence.line_index)
+            occurrence_counts[source] += 1
+        for candidate in candidates:
+            source = candidate.source
+            if not source.strip() or source in self._complete:
+                continue
+            hits = tuple(sorted(lines_by_source.get(source, ())))
+            if hits:
+                self.hits[source] = hits
+                for index in hits:
+                    self.by_line.setdefault(index, []).append(source)
+            # Scanner entries are complete until their bounded occurrence list
+            # says otherwise. N-grams and very frequent terms are verified by
+            # ensure, preserving the old exact-hit semantics for those cases.
+            if (
+                occurrence_counts[source] < occurrence_cap
+                and occurrence_counts[source] >= candidate.frequency
+            ):
+                self._complete.add(source)
 
     def ensure(self, candidates: Sequence[TermCandidate]) -> None:
         background = threading.current_thread() is not threading.main_thread()
         scanned = 0
         for candidate in candidates:
             source = candidate.source
-            if not source.strip() or source in self.hits:
+            if not source.strip() or source in self._complete:
                 continue
             hits = tuple(i for i, line in enumerate(self.source_lines) if source in line)
+            previous_hits = self.hits.get(source, ())
+            if previous_hits:
+                for index in previous_hits:
+                    sources = self.by_line.get(index)
+                    if sources is not None:
+                        self.by_line[index] = [item for item in sources if item != source]
+                        if not self.by_line[index]:
+                            self.by_line.pop(index, None)
             self.hits[source] = hits
             for index in hits:
                 self.by_line.setdefault(index, []).append(source)
+            self._complete.add(source)
             scanned += 1
             if background and scanned % 8 == 0:
                 # This derived index can scan millions of source/candidate pairs.
@@ -154,6 +208,12 @@ class TranslationEvidenceAligner:
         if self._prepared:
             return
         for index, source in enumerate(self._source_lines):
+            if (
+                threading.current_thread() is not threading.main_thread()
+                and index
+                and index % 64 == 0
+            ):
+                time.sleep(0.001)
             if not source.strip():
                 continue
             tokens = self._tokens_for(index)
@@ -197,7 +257,10 @@ class TranslationEvidenceAligner:
         self._source_index.ensure(candidates)
         suggestions: dict[str, tuple[str, int]] = {}
         evaluated: list[str] = []
-        for candidate in candidates:
+        background = threading.current_thread() is not threading.main_thread()
+        for candidate_index, candidate in enumerate(candidates):
+            if background and candidate_index and candidate_index % 64 == 0:
+                time.sleep(0.001)
             source = candidate.source
             if not source.strip():
                 continue

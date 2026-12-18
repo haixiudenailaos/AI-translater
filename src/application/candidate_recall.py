@@ -31,6 +31,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from unicodedata import normalize
 
 from ..domain.term_candidate import (
@@ -78,7 +79,12 @@ _SCRIPTS = (
     "lao",
 )
 
+# Only scripts with case distinctions can produce capitalized phrase signals.
+# Avoid running the relatively expensive spaced-word pass for Han/Thai/etc.
+_CASED_SCRIPTS = frozenset({"latin", "cyrillic", "greek"})
 
+
+@lru_cache(maxsize=4096)
 def _script_of(character: str) -> str | None:
     code = ord(character)
     if 0x0041 <= code <= 0x005A or 0x0061 <= code <= 0x007A or 0x00C0 <= code <= 0x024F:
@@ -118,6 +124,7 @@ def _script_of(character: str) -> str | None:
 _SCRIPT_LETTER_CATEGORIES = ("Lu", "Ll", "Lt", "Lm", "Lo")
 
 
+@lru_cache(maxsize=4096)
 def _is_letter(character: str) -> bool:
     return unicodedata.category(character) in _SCRIPT_LETTER_CATEGORIES
 
@@ -278,6 +285,9 @@ class CandidateScanner:
 
     def _scan_line(self, index: int, line: str, chapter_id: str) -> None:
         segments = _split_quoted(line)
+        # Honorifics are line-level signals. Scanning the complete line once
+        # per quoted segment multiplied the work for dialogue-heavy text.
+        self._scan_honorifics(line, 0, index, chapter_id)
         for text, offset, quoted in segments:
             if not text.strip():
                 continue
@@ -289,10 +299,10 @@ class CandidateScanner:
                 if script in {"han", "thai", "myanmar", "khmer", "lao"}:
                     self._scan_ngrams(text, offset, index, chapter_id, script)
             self._scan_runs(text, offset, index, chapter_id, scripts)
-            self._scan_spaced(text, offset, index, chapter_id)
+            if any(script in _CASED_SCRIPTS for script in scripts):
+                self._scan_spaced(text, offset, index, chapter_id)
             if quoted:
                 self._scan_quoted(text, offset, index, chapter_id)
-            self._scan_honorifics(line, 0, index, chapter_id)
 
     # 混排：少数文字的连续串（§6）
     def _scan_runs(

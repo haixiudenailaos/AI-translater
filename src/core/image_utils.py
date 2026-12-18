@@ -141,7 +141,10 @@ def rasterize_svg(raw: bytes) -> bytes:
         return svg_to_bytes(svg_string=raw.decode("utf-8-sig"))
     import cairosvg
 
-    return cairosvg.svg2png(bytestring=raw, unsafe=False)
+    result = cairosvg.svg2png(bytestring=raw, unsafe=False)
+    if result is None:
+        raise RuntimeError("SVG 渲染未返回图像数据")
+    return result
 
 
 def _convert_svg(raw: bytes) -> bytes | None:

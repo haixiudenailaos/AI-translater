@@ -58,12 +58,32 @@ def line_marker_tokens(text: str) -> list[str]:
 
 
 def unchanged_similarity(source: str, target: str) -> tuple[bool, float]:
-    """Return whether source/target look unchanged and the normalized ratio."""
+    """Return whether source/target look unchanged and the exact ratio."""
     normalized_source = normalize_line_text(source)
     normalized_target = normalize_line_text(target)
     if len(normalized_source) < 4:
         return False, 0.0
     ratio = SequenceMatcher(None, normalized_source, normalized_target).ratio()
+    return ratio >= 0.92, ratio
+
+
+def _quality_unchanged_similarity(source: str, target: str) -> tuple[bool, float]:
+    """Fast quality-path variant that preserves the detector decision.
+
+    ``quick_ratio`` is an upper bound. When it is below the threshold, the
+    row cannot produce an unchanged finding, so the matching-block pass and
+    its diagnostic ratio are unnecessary.
+    """
+    normalized_source = normalize_line_text(source)
+    normalized_target = normalize_line_text(target)
+    if len(normalized_source) < 4:
+        return False, 0.0
+    if normalized_source == normalized_target:
+        return True, 1.0
+    matcher = SequenceMatcher(None, normalized_source, normalized_target)
+    if matcher.quick_ratio() < 0.92:
+        return False, 0.0
+    ratio = matcher.ratio()
     return ratio >= 0.92, ratio
 
 
@@ -324,7 +344,7 @@ def inspect_quality_rows(
             )
             continue
 
-        unchanged, similarity = unchanged_similarity(source, target)
+        unchanged, similarity = _quality_unchanged_similarity(source, target)
         if unchanged:
             add(
                 QualityIssueType.UNCHANGED_TRANSLATION,

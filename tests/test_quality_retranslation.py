@@ -328,7 +328,11 @@ def test_controller_quality_recheck_deduplicates_and_passes_language():
     controller.root = object()
     controller.config_manager = SimpleNamespace(is_api_configured=lambda: True)
     controller.open_settings = lambda: None
-    controller.get_table_data = lambda: (["one", "", "three"], ["old", "", "manual"])
+    controller._document = TranslationDocument()
+    controller._document.replace(["one", "", "three"], ["old", "", "manual"])
+    controller.get_table_data = lambda: (_ for _ in ()).throw(
+        AssertionError("sparse retranslation must not copy every table row")
+    )
     controller._confirm_preflight = lambda action: True
     controller.start_btn = SimpleNamespace(config=lambda **_kwargs: None)
     controller.translate_btn = controller.start_btn
@@ -366,7 +370,7 @@ def test_controller_quality_recheck_deduplicates_and_passes_language():
         assert controller.retranslate_indices(
             [2, 0, 2], run_label="quality_recheck", target_language="en"
         )
-    assert begin_calls == [("quality_recheck", {"target_language": "en"})]
+    assert begin_calls == [("quality_recheck", {"target_language": "en", "write_indices": [2, 0]})]
     assert controller._continue_missing_indices == [2, 0]
     assert started and started[0][1] == ("three\none", "run-1")
 

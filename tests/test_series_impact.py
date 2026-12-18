@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import tkinter as tk
+
 import pytest
 
 from src.application.series_service import SeriesService
@@ -13,6 +15,18 @@ from src.domain.book_glossary import (
 from src.domain.glossary import GlossaryRule, TargetMatchMode
 from src.domain.series import SeriesRuleConflict
 from src.infrastructure.series_store import SeriesConflict
+
+
+def _tk_display_available() -> bool:
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        return False
+    root.destroy()
+    return True
+
+
+requires_display = pytest.mark.skipif(not _tk_display_available(), reason="需要可用的 Tk 显示环境")
 
 
 def _document(book_id="book-1", entities=()):
@@ -407,10 +421,10 @@ def test_revert_after_rename_and_partial_scan(tmp_path):
     assert svc.store.get_active_snapshot(sid).canonical_rules == ()
 
 
+@requires_display
 def test_series_history_offline_pagination_resume_and_revert(tmp_path, monkeypatch):
     import gc
     import time
-    import tkinter as tk
     from tkinter import ttk
     from types import SimpleNamespace
 
@@ -469,9 +483,8 @@ def test_series_history_offline_pagination_resume_and_revert(tmp_path, monkeypat
         gc.collect()
 
 
+@requires_display
 def test_series_window_membership_promotion_archive(tmp_path, monkeypatch):
-    import tkinter as tk
-
     from src.ui.series_window import SeriesWindow
 
     root = tk.Tk()

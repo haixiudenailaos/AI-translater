@@ -3429,9 +3429,22 @@ class MainWindow:
             logger.debug("定向重译后捕获快照失败: %s", exc)
         from ..application.quality_session import QualityCheckRunner, QualitySession
 
+        previous_result = getattr(self, "_quality_last_result", None)
+        previous_snapshot = None
+        previous_report = None
+        if isinstance(previous_result, tuple) and len(previous_result) >= 3:
+            previous_snapshot = previous_result[1]
+            previous_report = previous_result[2]
+        changed_row_ids = tuple(
+            target.row_id
+            for target in results.get("processed", ())
+            if getattr(target, "row_id", "")
+        )
+
         if snapshot is None or not results["processed"]:
             self._show_quality_retranslation_report(results, None)
             return
+        final_session = QualitySession(store=MainWindow._quality_store_for_snapshot(self, snapshot))
         if isinstance(self.root, tk.Misc):
             runner = QualityCheckRunner()
             self._quality_final_runner = runner
@@ -3455,7 +3468,13 @@ class MainWindow:
                 self._show_quality_retranslation_report(results, report)
 
             try:
-                runner.start(snapshot)
+                runner.start(
+                    snapshot,
+                    previous=previous_report,
+                    previous_snapshot=previous_snapshot,
+                    changed_row_ids=changed_row_ids,
+                    session=final_session,
+                )
                 self.root.after(40, poll)
                 return
             except Exception as exc:
@@ -3466,7 +3485,15 @@ class MainWindow:
                 self._show_quality_retranslation_report(results, None)
                 return
         try:
-            report = QualitySession().inspect(snapshot)
+            if previous_report is not None and previous_snapshot is not None and changed_row_ids:
+                report = final_session.refresh(
+                    previous_report,
+                    snapshot,
+                    changed_row_ids,
+                    previous_snapshot=previous_snapshot,
+                )
+            else:
+                report = final_session.inspect(snapshot)
         except Exception as exc:
             logger.debug("定向重译后复检失败: %s", exc)
             report = None

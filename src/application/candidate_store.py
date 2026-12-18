@@ -106,6 +106,38 @@ class CandidateStore:
         self.corrupt_error: str = ""
         #: 未来版本只读原因；与 ``corrupt_error`` 互斥。
         self.unsupported_error: str = ""
+        # BookActivity reuses one store for many small commits. Cache the
+        # last validated document and guard it with the on-disk signature so
+        # edits from the UI or another process are still observed.
+        self._cached_document: CandidateDocument | None = None
+        self._cached_signature: tuple[int, int, int, int] | None = None
+
+    def _file_signature(self) -> tuple[int, int, int, int] | None:
+        try:
+            stat = self.candidates_path.stat()
+            return stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_ctime_ns
+        except FileNotFoundError:
+            return None
+
+    def _cache_published_document(self, document: CandidateDocument) -> None:
+        """Cache only documents that a disk reload would return unchanged.
+
+        ``from_dict`` migrates legacy schema-1 suggestions in place. Caching
+        such a document directly would hide that migration from later loads.
+        """
+        legacy_migration = any(
+            candidate.suggested_target and not candidate.language_states
+            for candidate in document.candidates
+        )
+        unscoped_repair = not document.suggestion_language and any(
+            "" in candidate.language_states for candidate in document.candidates
+        )
+        if legacy_migration or unscoped_repair:
+            self._cached_document = None
+            self._cached_signature = None
+            return
+        self._cached_document = document
+        self._cached_signature = self._file_signature()
 
     # ── 候选文档 ──────────────────────────────────
 
@@ -122,9 +154,18 @@ class CandidateStore:
             from .format_receipts import read_publication, resume_publication, validate_publication
 
             resume_publication(self.directory, path=self.candidates_path)
+            signature = self._file_signature()
+            if (
+                self._cached_document is not None
+                and signature is not None
+                and signature == self._cached_signature
+            ):
+                return self._cached_document
             if not self.candidates_path.exists():
                 if read_publication(self.directory, artifact=self.candidates_path.name):
                     raise ValueError("已发布的候选文件缺失，请恢复新版备份。")
+                self._cached_document = None
+                self._cached_signature = None
                 return None
             data: object = json.loads(self.candidates_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
@@ -133,14 +174,20 @@ class CandidateStore:
             validate_publication(
                 self.directory, self.candidates_path, cast("dict[str, object]", data)
             )
+            self._cached_document = document
+            self._cached_signature = signature
             return document
         except UnsupportedCandidateVersion as exc:
             # 未来版本只读：禁止沿“损坏→重扫覆盖”路径清空未知字段。
             self.unsupported_error = str(exc)
+            self._cached_document = None
+            self._cached_signature = None
             logger.error("候选文件版本过新，保持只读: %s", exc)
             return None
         except Exception as exc:  # noqa: BLE001 - 解析/结构错误都按损坏处理
             self.corrupt_error = str(exc)
+            self._cached_document = None
+            self._cached_signature = None
             logger.error("候选文件 %s 损坏，已保留原文件: %s", self.candidates_path.name, exc)
             return None
 
@@ -173,6 +220,7 @@ class CandidateStore:
             self.directory, self.candidates_path, document.to_dict(), upgrade_id=upgrade_id or ""
         )
         write_json_atomic(self.candidates_path, document.to_dict())
+        self._cache_published_document(document)
         record_publication(
             self.directory, upgrade_id or "", self.candidates_path, document.schema_version
         )

@@ -15,7 +15,7 @@ from src.core.translator import TranslatorEngine
 from src.domain.glossary import GlossaryRule
 from tests.test_image_resume import _Config, _png, _write_images
 from tests.test_quality_retranslation import _FakeController
-from tests.test_quality_window import _acceptance_window
+from tests.test_quality_window import _acceptance_window, requires_display
 
 
 @pytest.mark.parametrize("change", ["none", "row", "model", "session"])
@@ -276,6 +276,7 @@ def test_same_book_image_jobs_and_adoptions_are_exclusive(tmp_path, monkeypatch)
     generate.assert_not_called()
 
 
+@requires_display
 @pytest.mark.parametrize("change", ["none", "edit", "session"])
 def test_tk_recheck_is_async_and_discards_stale_results(monkeypatch, change):
     import time

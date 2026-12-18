@@ -6,7 +6,7 @@ from src.application import translation_evidence
 from src.application.candidate_store import CandidateStore
 from src.application.glossary_activity import BookActivity
 from src.application.translation_evidence import EvidenceSourceIndex, TranslationEvidenceAligner
-from src.domain.term_candidate import TermCandidate
+from src.domain.term_candidate import TermCandidate, TermOccurrence
 
 
 def test_background_source_index_keeps_literal_hits_and_reuses_cached_entries():
@@ -24,6 +24,31 @@ def test_background_source_index_keeps_literal_hits_and_reuses_cached_entries():
     assert actual.hits == expected.hits
     assert actual.by_line == expected.by_line
     assert all(actual.hits[key] is hits for key, hits in first_hits.items())
+
+
+def test_source_index_can_seed_complete_scan_hits_without_rescanning_lines():
+    lines = ("Alice arrived", "Bob arrived", "Alice left")
+    candidates = (TermCandidate("alice", "Alice", frequency=2),)
+    occurrences = [
+        TermOccurrence("alice", 0, start=0, end=5),
+        TermOccurrence("alice", 2, start=0, end=5),
+    ]
+    index = EvidenceSourceIndex(lines)
+    index.seed_from_scan(candidates, occurrences)
+    with patch.object(index, "source_lines", ("incorrect",)):
+        index.ensure(candidates)
+    assert index.hits["Alice"] == (0, 2)
+    assert index.by_line[0] == ["Alice"]
+
+
+def test_source_index_verifies_scanner_truncated_occurrences():
+    lines = tuple("Alice arrived" for _ in range(3))
+    candidate = TermCandidate("alice", "Alice", frequency=201)
+    occurrences = [TermOccurrence("alice", 0, start=0, end=5)]
+    index = EvidenceSourceIndex(lines)
+    index.seed_from_scan((candidate,), occurrences)
+    index.ensure((candidate,))
+    assert index.hits["Alice"] == (0, 1, 2)
 
 
 def test_incremental_alignment_matches_full_rebuild_and_tokenizes_only_changed_rows():

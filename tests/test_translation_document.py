@@ -30,6 +30,44 @@ def test_replace_aligns_source_and_target():
     assert doc.version == 1
 
 
+def test_source_snapshot_is_reused_until_source_changes():
+    doc = TranslationDocument()
+    doc.replace(["A", "B"], ["", ""])
+    first = doc.source_snapshot()
+    assert first is doc.source_snapshot()
+    assert doc.update_target(0, "甲")
+    assert first is doc.source_snapshot()
+    assert doc.update_source(1, "C")
+    refreshed = doc.source_snapshot()
+    assert refreshed == ("A", "C")
+    assert refreshed is doc.source_snapshot()
+
+
+def test_sparse_run_freezes_write_guard_only_for_requested_rows():
+    from src.ui.translation_controller import TranslationController
+
+    doc = TranslationDocument()
+    doc.replace([f"source-{i}" for i in range(1000)], [""] * 1000)
+    accessed: list[int] = []
+    original_row = doc.row
+
+    def tracked_row(index):
+        accessed.append(index)
+        return original_row(index)
+
+    doc.row = tracked_row
+    controller = TranslationController.__new__(TranslationController)
+    controller._current_run_id = None
+    controller._document = doc
+    controller.config_manager = None
+    controller._get_chapter_ids = lambda: ()
+    controller._get_session_id = lambda: None
+    controller._new_run_id("quality_recheck", write_indices=(719,))
+
+    assert controller._write_rows.keys() == {719}
+    assert accessed == [719]
+
+
 def test_clearing_target_clears_language_metadata():
     """§4.4：清空译文则清语言，空译文不能继续声称属于某个语言。"""
     doc = TranslationDocument()
