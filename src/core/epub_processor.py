@@ -968,6 +968,7 @@ class EPUBProcessor:
         options: "EpubExportOptions | None" = None,
         snapshot: "EpubDocumentSnapshot | None" = None,
         on_report: "Callable[[BilingualExportReport], None] | None" = None,
+        translated_lines: tuple[str, ...] | None = None,
     ) -> str:
         """根据mapping重建并导出EPUB（委托到 infrastructure.exporter）。
 
@@ -983,7 +984,7 @@ class EPUBProcessor:
 
         返回输出文件路径
         """
-        if options is None and snapshot is None and on_report is None:
+        if options is None and snapshot is None and on_report is None and translated_lines is None:
             # 保持原四参数委托方式，兼容既有 mock/monkeypatch 与调用方。
             return _export_epub_impl(mapping_dir, output_path, image_map, image_text_map)
         return _export_epub_impl(
@@ -994,4 +995,5 @@ class EPUBProcessor:
             options=options,
             snapshot=snapshot,
             on_report=on_report,
+            translated_lines=translated_lines,
         )

@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import posixpath
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from ..domain.epub_export import (
@@ -208,6 +208,7 @@ def render_bilingual_document(
     *,
     language_tag: str | None,
     stylesheet_name: str,
+    yield_if_busy: Callable[[], None] | None = None,
 ) -> BilingualDocumentPlan:
     """Insert translations into one parsed document and return its render plan."""
     if has_bilingual_markers(soup):
@@ -227,6 +228,8 @@ def render_bilingual_document(
     untranslated: list[str] = []
 
     for node, record in zip(blocks, records, strict=False):
+        if yield_if_busy is not None:
+            yield_if_busy()
         pair_id = build_pair_id(record.get("line_number"))
         text = str(record.get("translated_text") or "").strip()
         # 不参与双语呈现的节点先计入 preserved，其余再区分已译/未译。

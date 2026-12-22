@@ -2672,7 +2672,7 @@ class TranslationController:
                 messagebox.showwarning("导出警告", "当前会话并非EPUB映射，无法导出EPUB")
                 return
 
-            _, target_lines = self.get_table_data()
+            start_session_id = self._get_session_id()
             current_source_path = self.get_source_path()
             default_filename = build_default_epub_filename(current_source_path)
 
@@ -2688,42 +2688,50 @@ class TranslationController:
                 messagebox.showinfo("导出进行中", "已有导出或保存任务正在处理，请稍后再试。")
                 return
 
-            image_map = (
-                load_image_translation_result(
-                    current_mapping_dir,
-                    target_language=self.config_manager.get_app_config().get("target_language", ""),
-                )
-                if current_mapping_dir
-                else None
-            )
-            image_text_map = (
-                load_image_text_translations(current_mapping_dir) if current_mapping_dir else None
-            )
+            if (
+                self._get_session_id() != start_session_id
+                or self.get_mapping_dir() != current_mapping_dir
+            ):
+                messagebox.showwarning("导出已取消", "保存对话框打开期间文档已切换，请重新导出。")
+                return
+            # Freeze after the modal dialog, which may have processed edits or a
+            # late batch. The export worker never publishes a mapping generation.
+            capture = self._capture_export_snapshot
+            if capture is not None:
+                snapshot = capture()
+                if start_session_id is not None and snapshot.session_id != start_session_id:
+                    messagebox.showwarning("导出已取消", "文档已切换，请重新导出。")
+                    return
+                target_snapshot = snapshot.target_lines
+            else:
+                target_snapshot = tuple(self.get_table_data()[1])
+            language = str(self.config_manager.get_app_config().get("target_language", "") or "")
             mapping_dir = str(current_mapping_dir)
-            target_snapshot = tuple(target_lines)
-
-            def save_mapping() -> None:
-                self.epub_processor.save_translations(mapping_dir, list(target_snapshot))
 
             def export_to(temporary_path: Path) -> Path | str:
+                image_map = load_image_translation_result(
+                    current_mapping_dir, target_language=language
+                )
+                image_text_map = load_image_text_translations(current_mapping_dir)
                 return self.epub_processor.export_epub(
                     mapping_dir,
                     str(temporary_path),
                     image_map,
                     image_text_map,
+                    translated_lines=target_snapshot,
                 )
 
             from ..application.export_job import ExportJob
 
             self._export_job = ExportJob(
                 output_path=Path(out_path),
-                save_mapping=save_mapping,
+                save_mapping=None,
                 export_to=export_to,
                 backup_existing=self._backup_existing_output,
             )
             self._export_kind = "EPUB 导出"
             self._export_success_callback = None
-            self._export_session_id = None
+            self._export_session_id = start_session_id
             self._export_report_queue = None
             self._export_job.start()
             self.status_updater("EPUB 导出已开始，可继续使用界面")

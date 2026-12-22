@@ -21,6 +21,8 @@ import importlib
 import json
 import os
 import re
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from shutil import copyfileobj
@@ -124,6 +126,7 @@ def export_epub(
     options: EpubExportOptions | None = None,
     snapshot: EpubDocumentSnapshot | None = None,
     on_report: Callable[[BilingualExportReport], None] | None = None,
+    translated_lines: tuple[str, ...] | None = None,
 ) -> str:
     """根据 mapping 重建并导出 EPUB。
 
@@ -145,6 +148,7 @@ def export_epub(
         options: 呈现选项；``None`` 等价于既有纯译文导出
         snapshot: 双语模式必需的主线程文档快照
         on_report: 双语模式通过增强校验后回调一次不可变统计
+        translated_lines: 纯译文导出的当前译文副本，只覆盖本次导出的内存映射
 
     Returns:
         输出文件路径
@@ -157,9 +161,22 @@ def export_epub(
     bilingual = options is not None and options.text_mode is EpubTextMode.BILINGUAL
     if bilingual and snapshot is None:
         raise BilingualEpubExportError("双语 EPUB 导出缺少文档快照，已拒绝使用磁盘旧译文")
+    if bilingual and translated_lines is not None:
+        raise BilingualEpubExportError("双语 EPUB 导出只接受文档快照")
     if not bilingual and snapshot is not None:
         raise BilingualEpubExportError("文档快照仅用于双语 EPUB 导出")
     started_at = perf_counter()
+    background = threading.current_thread() is not threading.main_thread()
+    next_yield = started_at + 0.010
+
+    def yield_if_busy() -> None:
+        # Short chapters need no delay. On Windows a zero-duration sleep can
+        # let this worker immediately reacquire the GIL ahead of Tk.
+        nonlocal next_yield
+        if background and perf_counter() >= next_yield:
+            time.sleep(0.0001)
+            next_yield = perf_counter() + 0.010
+
     bilingual_job_id = uuid4().hex[:8] if bilingual else ""
 
     try:
@@ -171,15 +188,31 @@ def export_epub(
         raise Exception("需要安装ebooklib和beautifulsoup4库来支持EPUB导出")
 
     mapping_dir_p = Path(mapping_dir)
-    if bilingual:
-        assert snapshot is not None
+    if bilingual or translated_lines is not None:
         content_obj = read_content_mapping_snapshot(mapping_dir_p)
         items = content_obj.get("content_mappings", {})
         project_info = content_obj.get("project_info", {})
         if not isinstance(items, dict) or not isinstance(project_info, dict):
-            raise BilingualEpubExportError("映射文件格式无效，无法导出双语 EPUB")
-        ordered_records = _validate_bilingual_snapshot(mapping_dir_p, project_info, items, snapshot)
-        _overlay_snapshot_targets(ordered_records, snapshot)
+            raise BilingualEpubExportError("映射文件格式无效，无法导出 EPUB")
+        if snapshot is not None:
+            ordered_records = _validate_bilingual_snapshot(
+                mapping_dir_p, project_info, items, snapshot
+            )
+            _overlay_snapshot_targets(ordered_records, snapshot)
+        elif translated_lines is not None:
+            # The generation may change during autosave. Work only with this
+            # private, stable read and the lines captured by the UI.
+            if len(items) != len(translated_lines):
+                raise SegmentCountMismatchError("EPUB 映射与译文行数不一致，请重新导入。")
+            seen = bytearray(len(translated_lines))
+            for record in items.values():
+                raw_line = record.get("line_number")
+                line = _mapping_int(raw_line, default=0) if isinstance(raw_line, int | str) else 0
+                if not 1 <= line <= len(seen) or seen[line - 1]:
+                    raise SegmentCountMismatchError("EPUB 映射行号重复或越界，请重新导入。")
+                seen[line - 1] = 1
+                record["line_number"] = line
+                record["translated_text"] = translated_lines[line - 1]
     else:
         content_file = resolve_mapping_file(mapping_dir_p, "content_mapping.json")
         if not content_file.exists():
@@ -240,11 +273,25 @@ def export_epub(
             items.items(), key=lambda entry: entry[1].get("line_number", 999999)
         )
     ]
-    parsed_docs = []
+    use_locators = bool(sorted_records) and all(
+        record.get("chapter_id")
+        and record.get("block_index") is not None
+        and record.get("source_checksum")
+        for record in sorted_records
+    )
+    records_by_chapter = _index_records_by_chapter(sorted_records)
+    consumed_records = 0
+    consumed_legacy_chapters: set[str] = set()
+    bilingual_documents: list[BilingualDocumentPlan] = []
+    # Keep just one chapter's HTML/XML trees live. Release the cyclic soup
+    # structures as soon as the serialized chapter has been handed to ebooklib.
+    render_seconds = 0.0
     for item in spine_docs:
+        yield_if_busy()
         doc_name = get_item_name(item)
         html = get_document_content(item).decode("utf-8", errors="ignore")
         mapping_soup = beautiful_soup(html, "html.parser")
+        yield_if_busy()
         soup = beautiful_soup(html, "xml")
         mapping_blocks = _collect_text_blocks(mapping_soup)
         output_blocks = _collect_text_blocks(soup)
@@ -264,25 +311,7 @@ def export_epub(
                         f"章节 {normalize_chapter_id(doc_name)} 第 {block_index} 段 "
                         "的 HTML/XML 文本不一致"
                     )
-        parsed_docs.append((item, doc_name, soup, mapping_blocks, output_blocks))
-    parsed_at = perf_counter()
-
-    use_locators = bool(sorted_records) and all(
-        record.get("chapter_id")
-        and record.get("block_index") is not None
-        and record.get("source_checksum")
-        for record in sorted_records
-    )
-    if use_locators:
-        records_by_chapter = _index_records_by_chapter(sorted_records)
-        consumed_records = 0
-    else:
-        records_by_chapter = _index_records_by_chapter(sorted_records)
-        consumed_legacy_chapters: set[str] = set()
-
-    # PERF-007：单次 DOM 解析，合并正文替换、图片引用替换、figcaption 和空白清理
-    bilingual_documents: list[BilingualDocumentPlan] = []
-    for item, doc_name, soup, mapping_blocks, output_blocks in parsed_docs:
+        render_started = perf_counter()
         if use_locators:
             chapter_id = normalize_chapter_id(doc_name)
             chapter_records = records_by_chapter.get(chapter_id, [])
@@ -308,10 +337,12 @@ def export_epub(
                         output_blocks,
                         language_tag=language_tag,
                         stylesheet_name=stylesheet_name,
+                        yield_if_busy=yield_if_busy,
                     )
                 )
         else:
             for node, record in zip(output_blocks, records, strict=False):
+                yield_if_busy()
                 translation = str(record.get("translated_text", "")).strip()
                 original = str(record.get("original_text", "")).strip()
                 if translation and translation != original:
@@ -338,7 +369,11 @@ def export_epub(
                         attribute = "xlink:href" if image_tag.has_attr("xlink:href") else "href"
                         image_tag[attribute] = new_rel_path
 
+        yield_if_busy()
         set_document_content(item, str(soup).encode("utf-8"))
+        mapping_soup.decompose()
+        soup.decompose()
+        render_seconds += perf_counter() - render_started
     rendered_at = perf_counter()
 
     if use_locators and consumed_records != len(sorted_records):
@@ -392,8 +427,8 @@ def export_epub(
             report.paired_segments,
             report.untranslated_segments,
             report.preserved_segments,
-            parsed_at - started_at,
-            rendered_at - parsed_at,
+            rendered_at - started_at - render_seconds,
+            render_seconds,
             written_at - rendered_at,
             validated_at - written_at,
             validated_at - started_at,

@@ -1,6 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
-轻小说翻译器 V1.6.6 PyInstaller 规格文件
+轻小说翻译器 V1.6.7 PyInstaller 规格文件
 
 包含 TXT/EPUB 文本翻译，以及 V1.5 风格的视觉检测和在线图片翻译。
 默认生成单文件便携版。Windows 可通过 -- --with-onedir 额外生成目录版。
@@ -169,7 +169,7 @@ a = Analysis(
 pyz = PYZ(a.pure, a.zipped_data)
 
 # Both Windows editions share the same analysis, bundled modules and runtime hooks.
-app_name = 'LightNovelTranslatorV1.6.6'
+app_name = 'LightNovelTranslatorV1.6.7'
 exe_options = dict(
     debug=False,
     bootloader_ignore_signals=False,

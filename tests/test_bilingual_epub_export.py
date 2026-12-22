@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import queue
+import threading
 import tkinter as tk
 from pathlib import Path
 from types import SimpleNamespace
@@ -760,6 +761,123 @@ def test_plain_epub_export_still_cancels_a_running_job(monkeypatch):
     assert cancelled == [True]
     assert controller._export_job is running_job
     assert statuses == ["正在取消导出…"]
+
+
+def test_plain_export_uses_dialog_completion_snapshot_without_publishing_mapping(
+    imported, source_epub, tmp_path, monkeypatch
+):
+    from src.application.book_output_revision import read_output_revision
+
+    processor, mapping_dir, originals = imported
+    before = read_output_revision(None, mapping_dir)
+    targets = _translated_targets(originals)
+    output = tmp_path / "plain.epub"
+    controller = _new_controller()
+    controller.get_mapping_dir = lambda: mapping_dir
+    controller.get_source_path = lambda: source_epub
+    controller.epub_processor = processor
+    controller._backup_dir = None
+    controller.status_updater = lambda _message: None
+    controller._poll_export_job = lambda: None
+    controller._capture_export_snapshot = lambda: _snapshot(
+        source_epub, mapping_dir, originals, targets
+    )
+    messages = []
+    _patch_dialogs(monkeypatch, messages)
+
+    def dialog(**_kwargs):
+        targets[1] = "last change"
+        return str(output)
+
+    ready = threading.Event()
+    resume = threading.Event()
+    workers = []
+
+    def read_images(*_args, **_kwargs):
+        workers.append(threading.get_ident())
+        ready.set()
+        assert resume.wait(5)
+
+    monkeypatch.setattr(controller_module.filedialog, "asksaveasfilename", dialog)
+    monkeypatch.setattr(controller_module, "load_image_translation_result", read_images)
+    controller.export_epub_file()
+    job = controller._export_job
+    try:
+        assert not messages and job is not None
+        assert ready.wait(5) and workers[0] != threading.get_ident()
+        assert read_output_revision(None, mapping_dir) == before
+        # Simulate a subsequent autosave publishing another generation.
+        targets[1] = "later edit"
+        processor.save_translations(str(mapping_dir), targets)
+        saved = read_output_revision(None, mapping_dir)
+    finally:
+        resume.set()
+    job._thread.join(5)
+    assert any(isinstance(event, ExportResult) and event.succeeded for event in job.drain_events())
+    assert read_output_revision(None, mapping_dir) == saved
+    assert load_content_mapping(str(mapping_dir))[1] == targets
+    with ZipFile(output) as archive:
+        chapter = _document(archive, "Text/chapter1.xhtml")
+        text = "".join(chapter.itertext())
+        assert "last change" in text and "later edit" not in text
+
+
+def test_plain_export_rejects_changed_session_during_dialog(monkeypatch):
+    controller = _new_controller()
+    messages = []
+    _patch_dialogs(monkeypatch, messages)
+
+    def dialog(**_kwargs):
+        controller._get_session_id = lambda: "another-session"
+        return "output.epub"
+
+    monkeypatch.setattr(controller_module.filedialog, "asksaveasfilename", dialog)
+    controller.export_epub_file()
+    assert controller._export_job is None
+    assert messages and messages[0][0] == "warning"
+
+
+def test_plain_export_rejects_misaligned_lines(imported, tmp_path):
+    from src.infrastructure.exporter import SegmentCountMismatchError
+
+    processor, mapping_dir, originals = imported
+    output = tmp_path / "mismatch.epub"
+    with pytest.raises(SegmentCountMismatchError):
+        processor.export_epub(str(mapping_dir), str(output), translated_lines=tuple(originals[:-1]))
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("invalid_number", [2, 0, 999, 1.5, True, None])
+def test_plain_export_rejects_invalid_line_numbers(imported, tmp_path, monkeypatch, invalid_number):
+    from src.infrastructure import exporter
+
+    processor, mapping_dir, originals = imported
+    data = exporter.read_content_mapping_snapshot(mapping_dir)
+    first = next(r for r in data["content_mappings"].values() if r["line_number"] == 1)
+    first["line_number"] = invalid_number
+    monkeypatch.setattr(exporter, "read_content_mapping_snapshot", lambda _path: data)
+    output = tmp_path / "invalid.epub"
+    with pytest.raises(exporter.SegmentCountMismatchError):
+        processor.export_epub(str(mapping_dir), str(output), translated_lines=tuple(originals))
+    assert not output.exists()
+
+
+def test_plain_export_aligns_legacy_string_line_numbers(imported, tmp_path, monkeypatch):
+    from src.infrastructure import exporter
+
+    processor, mapping_dir, originals = imported
+    data = exporter.read_content_mapping_snapshot(mapping_dir)
+    records = data["content_mappings"]
+    for record in records.values():
+        record["line_number"] = str(record["line_number"])
+    data["content_mappings"] = dict(reversed(records.items()))
+    monkeypatch.setattr(exporter, "read_content_mapping_snapshot", lambda _path: data)
+    targets = tuple(_translated_targets(originals))
+    output = tmp_path / "legacy.epub"
+    processor.export_epub(str(mapping_dir), str(output), translated_lines=targets)
+    with ZipFile(output) as archive:
+        chapter = _document(archive, "Text/chapter1.xhtml")
+        assert targets[1] in "".join(chapter.itertext())
 
 
 def _run_poll(controller, events, *, current_session_id, export_session_id):
