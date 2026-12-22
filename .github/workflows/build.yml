@@ -161,7 +161,9 @@ jobs:
 
   build-macos:
     needs: quality
-    runs-on: macos-latest
+    # Pin the arm64 macOS 15 image: macos-latest (macos-26-arm64) frequently
+    # stays queued and is cancelled after 15 minutes due to runner capacity.
+    runs-on: macos-15
     steps:
       - name: Check out source
         uses: actions/checkout@v4

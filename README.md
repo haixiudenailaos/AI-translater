@@ -40,7 +40,7 @@ python main.py
 
 图片翻译提供两种方式：推荐的“OCR 预筛选 + 火山图生图”，以及直接处理全部图片。可在“图片翻译设置”中填写自定义 OpenAI 兼容 OCR 地址、模型和独立 Key；地址留空且已保存硅基流动 Key 时，默认使用硅基流动 PaddleOCR-VL-1.5 和该 Key。未配置可用 OCR 时，无文字图片也会进入 AI 图生图，调用次数和花销会更高。构建产物会作为 V1.6 分支推送和 Pull Request 的 GitHub Actions artifact 保存 30 天。
 
-> macOS 产物为当前 `macos-latest` runner 的架构，不是 Universal 二进制。
+> macOS 产物为 `macos-15` (arm64) runner 的架构，不是 Universal 二进制。
 
 ## 🔧 配置说明
 
