@@ -185,6 +185,7 @@ class _BookUsageSink:
 
 class MainWindow:
     _term_plan_worker: threading.Thread | None = None
+    _term_completed_plan_cache: tuple[TranslationDocument, int, str, Any] | None = None
 
     def __init__(self, root, config_manager, app_paths=None, *, storage_paths=None):
         self.root = root
@@ -5532,6 +5533,7 @@ class MainWindow:
         self._term_cell_paused_groups = set()
         self._term_cell_interrupted_runs = set()
         self._term_run_followups = set()
+        self._auto_term_document_version = -1
         self.translation_controller._term_commit_callback = self._on_term_rows_committed
         self.translation_controller._term_prepare_write_callback = (
             self._prepare_term_translation_writes
@@ -8177,6 +8179,21 @@ class MainWindow:
         availability = getattr(self, "feature_availability", None)
         if availability is None or not availability.allows_translation_repair:
             return
+        # The terminal watcher owns the post-save check (including its exact
+        # paid/scoped permissions). Wake it without waiting for its next retry.
+        if self._document.version == getattr(self, "_auto_term_document_version", -1):
+            return
+        for run_id, binding in getattr(self, "_term_run_bindings", {}).items():
+            if (
+                binding[0] is self._current_book_context()
+                and binding[1] is self._document
+                and run_id in getattr(self, "_term_finished_runs", {})
+                and getattr(self, "_term_committed_rows", {}).get(run_id, (-1,))[0]
+                == self._document.version
+                and run_id not in getattr(self, "_term_run_followups", set())
+            ):
+                self._watch_term_open_run(run_id)
+                return
         store = self._book_glossary_store_for_state()
         document = store.load() if store is not None else None
         if document is None or not document.consistency.enabled:
@@ -8185,8 +8202,6 @@ class MainWindow:
         if flow is not None and flow.job is not None:
             return
         if getattr(self.translation_controller, "is_translating", False):
-            return
-        if self._document.version == getattr(self, "_auto_term_document_version", -1):
             return
         self._auto_term_document_version = self._document.version
         self._auto_term_running = True
@@ -8280,11 +8295,8 @@ class MainWindow:
             history_revision = (stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns)
         except FileNotFoundError:
             history_revision = ()
-        rules = (
-            select_glossary_rules(book.confirmed_rules(), language)
-            if legacy
-            else self._effective_glossary_rules(language)
-        )
+        effective = self._effective_glossary_rules(language)
+        rules = select_glossary_rules(book.confirmed_rules(), language) if legacy else effective
         book_rule_keys = {
             item.key for item in select_glossary_rules(book.confirmed_rules(), language)
         }
@@ -8304,7 +8316,7 @@ class MainWindow:
                 if durable and manifest
                 else (id(self._document), self._document.version),
                 rule_execution_digest(rules),
-                rule_execution_digest(self._effective_glossary_rules(language)),
+                rule_execution_digest(effective),
                 [
                     (rule.key, rule.retired_targets)
                     for entity in book.entities
@@ -8515,6 +8527,33 @@ class MainWindow:
                     keep_full_check=keep_full_check,
                 )
                 return
+            if (
+                auto
+                and not check_only
+                and runtime is not None
+                and selected_row_ids is None
+                and not isinstance(result, Exception)
+                and result.plan.retranslation_indices
+            ):
+                from dataclasses import replace
+
+                from ..application.term_run_guard import repair_attempt_entries
+
+                # Only Tk reads mutable document rows. Revalidate the complete
+                # plan after matching and SQLite lookups finish.
+                frozen = tuple(
+                    replace(captured_document.row(i)) for i in result.plan.retranslation_indices
+                )
+
+                def lookup():
+                    entries = repair_attempt_entries(frozen, result.plan.language, effective_rules)
+                    return runtime.available_term_attempts(entries)
+
+                self._run_term_plan_task(lookup, lambda available: receive(result, available))
+                return
+            receive(result)
+
+        def receive(result, available=None):
             latest = store.load()
             if (
                 latest is None
@@ -8613,10 +8652,23 @@ class MainWindow:
                     legacy=legacy,
                     apply_manual=manual,
                     allow_auto_paid=allow_auto_paid,
+                    _background=auto,
+                    _available=available,
                     **({"explicit_retry": True} if explicit_retry else {}),
                 )
 
         def work():
+            # On Windows a CPU-bound scan can repeatedly win the GIL while Tk
+            # schedules its next callback. Yield at existing cancellation points.
+            next_yield = time.perf_counter() + 0.010
+
+            def check_stop():
+                nonlocal next_yield
+                if time.perf_counter() >= next_yield:
+                    time.sleep(0.0001)
+                    next_yield = time.perf_counter() + 0.010
+                return cancelled.is_set()
+
             try:
                 for change in _book_pending_changes(document, context).values():
                     source, _, lang = change.rule_key.partition("\x1f")
@@ -8642,7 +8694,7 @@ class MainWindow:
                             retired_targets=retired,
                             allow_manual_patches=document.consistency.allow_manual_term_patches
                             and self.feature_availability.allows_manual_learning,
-                            cancelled=cancelled.is_set,
+                            cancelled=check_stop,
                         )
                     )
                     return
@@ -8663,7 +8715,7 @@ class MainWindow:
                         and self.feature_availability.allows_manual_learning,
                         budget_seconds=10.0 if len(rules) <= 100 else 30.0,
                         started_at=started,
-                        cancelled=cancelled.is_set,
+                        cancelled=check_stop,
                     )
                 )
             except Exception as exc:
@@ -9254,6 +9306,8 @@ class MainWindow:
         allow_auto_paid=False,
         explicit_retry=False,
         _patch_result=None,
+        _background=False,
+        _available=None,
     ) -> None:
         from dataclasses import replace
 
@@ -9277,19 +9331,16 @@ class MainWindow:
             return
         runtime = getattr(coordinator_store, "runtime", None)
         if runtime is not None and plan.retranslation_indices:
-            from ..application.term_consistency import rule_execution_digest
-            from ..application.term_run_guard import RelevantRules, repair_attempt_entry
+            available = _available
+            if available is None:
+                from ..application.term_run_guard import repair_attempt_entries
 
-            rule_index = RelevantRules(self._effective_glossary_rules(plan.language))
-            entries = tuple(
-                repair_attempt_entry(
-                    self._document.row(i),
+                entries = repair_attempt_entries(
+                    tuple(self._document.row(i) for i in plan.retranslation_indices),
                     plan.language,
-                    rule_execution_digest(rule_index.for_source(self._document.row(i).source)),
+                    self._effective_glossary_rules(plan.language),
                 )
-                for i in plan.retranslation_indices
-            )
-            available = runtime.available_term_attempts(entries)
+                available = runtime.available_term_attempts(entries)
             if explicit_retry:
                 available = tuple(not unused for unused in available)
             blocked = tuple(
@@ -9326,7 +9377,6 @@ class MainWindow:
             document = latest
         self._last_term_plan = plan
 
-        language = plan.language
         if not document.consistency.enabled and not legacy:
             self.update_status("检查完成（仅预览）：请启用术语一致性后执行补修。")
             return
@@ -9413,13 +9463,48 @@ class MainWindow:
                         allow_auto_paid=allow_auto_paid,
                         explicit_retry=explicit_retry,
                         _patch_result=counts,
+                        _background=_background,
                     ),
                 )
                 return
             applied = _patch_result["applied"]
-        recorded = self._record_term_check(
-            document, plan, applied=applied, **({"legacy": True} if legacy else {})
-        )
+
+        def complete(recorded):
+            self._complete_term_plan(
+                document,
+                plan,
+                applied=applied,
+                recorded=recorded,
+                auto=auto,
+                legacy=legacy,
+                allow_auto_paid=allow_auto_paid,
+                explicit_retry=explicit_retry,
+                background=_background,
+            )
+
+        if _background:
+            self._record_term_check(document, plan, applied=applied, on_recorded=complete)
+        else:
+            complete(
+                self._record_term_check(
+                    document, plan, applied=applied, **({"legacy": True} if legacy else {})
+                )
+            )
+
+    def _complete_term_plan(
+        self,
+        document,
+        plan,
+        *,
+        applied,
+        recorded,
+        auto,
+        legacy,
+        allow_auto_paid,
+        explicit_retry,
+        background,
+    ):
+        language = plan.language
         if legacy:
             completion = (
                 "本书规则复检完成"
@@ -9458,7 +9543,7 @@ class MainWindow:
                 parent=self.root,
             )
             if proceed:
-                if self._paid_term_input_guard(plan) != paid_guard:
+                if not background and self._paid_term_input_guard(plan) != paid_guard:
                     self.update_status("确认期间译文、规则或保护已变化，未派发，请重新检查。")
                     return
                 # S2：付费派发前先把 open run 落库；完成/转待办后才清。
@@ -9474,6 +9559,16 @@ class MainWindow:
                 check_protocol = getattr(self.translation_controller, "_check_term_protocol", None)
                 if callable(check_protocol) and not check_protocol():
                     return
+                if background:
+                    self._begin_term_open_run(
+                        language,
+                        plan.signature,
+                        plan=plan,
+                        explicit_retry=explicit_retry,
+                        on_ready=lambda run_id: self._dispatch_term_repair(run_id, plan, legacy),
+                        paid_guard=paid_guard,
+                    )
+                    return
                 run_id = self._begin_term_open_run(
                     language,
                     plan.signature,
@@ -9482,47 +9577,52 @@ class MainWindow:
                 )
                 if not run_id:
                     return
-                self._prepared_term_open_run = run_id
-                scoped = bool(plan.execution_rule_digests)
-                try:
-                    accepted = self.translation_controller.retranslate_indices(
-                        plan.retranslation_indices,
-                        run_label="term_recheck",
-                        **({"target_language": language} if scoped else {}),
-                    )
-                finally:
-                    self._prepared_term_open_run = ""
-                if accepted:
-                    if legacy:
-                        legacy_runs = getattr(self, "_term_legacy_runs", set())
-                        legacy_runs.add(run_id)
-                        self._term_legacy_runs = legacy_runs
-                    if scoped:
-                        scopes = getattr(self, "_term_scoped_runs", {})
-                        scopes[run_id] = language
-                        self._term_scoped_runs = scopes
-                    controller_run = getattr(self.translation_controller, "_current_run_id", "")
-                    mapping = getattr(self, "_term_controller_runs", {})
-                    mapping[controller_run] = run_id
-                    self._term_controller_runs = mapping
-                    requests = getattr(self, "_term_requested_rows", {})
-                    requests[run_id] = set(plan.retranslation_indices)
-                    self._term_requested_rows = requests
-                    self._watch_term_open_run(run_id)
-                    self.update_status(
-                        f"开始重译 {len(plan.retranslation_indices)} 行（术语一致性）…"
-                    )
-                    self._set_term_ui_state("retranslating")
+                if self._dispatch_term_repair(run_id, plan, legacy):
                     return
-                # False is the controller's proof that no worker was accepted.
-                if runtime is not None:
-                    runtime.release_unstarted_term_attempts(run_id)
-                self._finish_term_open_run(run_id)
         self.update_status(message)
         if not plan.has_actionable_work and not auto:
             messagebox.showinfo(
                 "本书术语复检" if legacy else "补充术语修复", message, parent=self.root
             )
+
+    def _dispatch_term_repair(self, run_id, plan, legacy):
+        language = plan.language
+        runtime = getattr(getattr(self, "_book_save_coordinator", None), "runtime", None)
+        self._prepared_term_open_run = run_id
+        scoped = bool(plan.execution_rule_digests)
+        try:
+            accepted = self.translation_controller.retranslate_indices(
+                plan.retranslation_indices,
+                run_label="term_recheck",
+                **({"target_language": language} if scoped else {}),
+            )
+        finally:
+            self._prepared_term_open_run = ""
+        if accepted:
+            if legacy:
+                legacy_runs = getattr(self, "_term_legacy_runs", set())
+                legacy_runs.add(run_id)
+                self._term_legacy_runs = legacy_runs
+            if scoped:
+                scopes = getattr(self, "_term_scoped_runs", {})
+                scopes[run_id] = language
+                self._term_scoped_runs = scopes
+            controller_run = getattr(self.translation_controller, "_current_run_id", "")
+            mapping = getattr(self, "_term_controller_runs", {})
+            mapping[controller_run] = run_id
+            self._term_controller_runs = mapping
+            requests = getattr(self, "_term_requested_rows", {})
+            requests[run_id] = set(plan.retranslation_indices)
+            self._term_requested_rows = requests
+            self._watch_term_open_run(run_id)
+            self.update_status(f"开始重译 {len(plan.retranslation_indices)} 行（术语一致性）…")
+            self._set_term_ui_state("retranslating")
+            return True
+        # False is the controller's proof that no worker was accepted.
+        if runtime is not None:
+            runtime.release_unstarted_term_attempts(run_id)
+        self._finish_term_open_run(run_id)
+        return False
 
     @_term_feature_required(manual=False)
     def retry_selected_term_repairs(self, indices=None) -> None:
@@ -9563,7 +9663,14 @@ class MainWindow:
         )
 
     def _begin_term_open_run(
-        self, language: str, signature: str, *, plan=None, explicit_retry=False
+        self,
+        language: str,
+        signature: str,
+        *,
+        plan=None,
+        explicit_retry=False,
+        on_ready=None,
+        paid_guard=None,
     ) -> str:
         """付费补修派发前持久化 open run（S2 §39）；返回 run_id。"""
         import uuid as _uuid
@@ -9590,49 +9697,104 @@ class MainWindow:
             if runtime is None:
                 raise RuntimeError("费用凭证存储不可用")
             self._ensure_term_storage_writable()
-            if plan is not None:
-                from ..application.term_run_guard import relevant_rules_digest, repair_attempt_entry
+            from dataclasses import replace
 
-                rules = self._effective_glossary_rules(language)
-                related = {}
-                entries = []
-                for index in plan.retranslation_indices:
-                    row = self._document.row(index)
-                    if row.source not in related:
-                        related[row.source] = relevant_rules_digest(row.source, rules)
-                    entries.append(repair_attempt_entry(row, language, related[row.source]))
-            # The book record is the primary recovery authority. It must
-            # exist before a durable paid-attempt reservation can consume a slot.
-            BookStateMutation(store, runtime).commit(lambda doc: with_open_run(doc, run))
-            if plan is not None and not runtime.reserve_term_attempts(
-                entries, run_id, **({"retry": True} if explicit_retry else {})
-            ):
-                self.update_status(
-                    "相同术语修订已尝试补修；请选中失败行后使用“重试选中行的术语补修”。"
-                )
-                from ..application.book_state_mutation import without_open_run
+            from ..application.term_run_guard import repair_attempt_entries
 
-                BookStateMutation(store, runtime).commit(lambda doc: without_open_run(doc, run_id))
-                return ""
-        except Exception as exc:  # noqa: BLE001 - 准备失败禁止付费派发
-            if runtime is not None:
-                try:
-                    runtime.release_unstarted_term_attempts(run_id)
+            frozen = (
+                tuple(replace(self._document.row(i)) for i in plan.retranslation_indices)
+                if plan is not None
+                else ()
+            )
+            rules = self._effective_glossary_rules(language) if plan is not None else ()
+        except Exception as exc:
+            self.update_status(f"运行准备失败，未派发付费补修：{exc}")
+            return ""
+
+        expected_revision = None
+
+        def publish():
+            # The open run must be durable before reserving any paid slots.
+            entries = repair_attempt_entries(frozen, language, rules) if frozen else ()
+            result = BookStateMutation(store, runtime).commit(
+                lambda doc: with_open_run(doc, run),
+                expected_revision=expected_revision,
+            )
+            if on_ready is not None:
+                store.load()  # Re-parse the published file off Tk.
+            return result.document, entries
+
+        def reserve(entries):
+            try:
+                if plan is not None and not runtime.reserve_term_attempts(
+                    entries, run_id, **({"retry": True} if explicit_retry else {})
+                ):
+                    self.update_status(
+                        "相同术语修订已尝试补修；请选中失败行后使用“重试选中行的术语补修”。"
+                    )
                     from ..application.book_state_mutation import without_open_run
 
                     BookStateMutation(store, runtime).commit(
                         lambda doc: without_open_run(doc, run_id)
                     )
-                except Exception:
-                    logger.exception("未启动补修的尝试额度退还失败")
-            logger.warning("术语补修运行标记写入失败: %s", exc)
-            self.update_status(f"运行标记未保存，未派发付费补修：{exc}")
+                    return ""
+            except Exception as exc:  # noqa: BLE001 - 准备失败禁止付费派发
+                if runtime is not None:
+                    try:
+                        runtime.release_unstarted_term_attempts(run_id)
+                        from ..application.book_state_mutation import without_open_run
+
+                        BookStateMutation(store, runtime).commit(
+                            lambda doc: without_open_run(doc, run_id)
+                        )
+                    except Exception:
+                        logger.exception("未启动补修的尝试额度退还失败")
+                logger.warning("术语补修运行标记写入失败: %s", exc)
+                self.update_status(f"运行标记未保存，未派发付费补修：{exc}")
+                return ""
+            runs = getattr(self, "_term_run_bindings", {})
+            runs[run_id] = (self._current_book_context(), self._document, self._document.version)
+            self._term_run_bindings = runs
+            self._last_term_save = None
+            return run_id
+
+        if on_ready is None:
+            try:
+                _, entries = publish()
+            except Exception as exc:
+                self.update_status(f"运行标记未保存，未派发付费补修：{exc}")
+                return ""
+            return reserve(entries)
+
+        def ready(outcome):
+            published, entries = outcome
+            if (
+                store.load() != published
+                or self._paid_term_input_guard(plan) != paid_guard
+                or not self._allow_paid_term_work("补充术语修复")
+            ):
+                threading.Thread(target=discard, daemon=True).start()
+                self.update_status("准备期间译文、规则或保护已变化，未派发，请重新检查。")
+                return
+            accepted = reserve(entries)
+            if accepted:
+                on_ready(accepted)
+
+        def discard():
+            from ..application.book_state_mutation import without_open_run
+
+            try:
+                BookStateMutation(store, runtime).commit(lambda doc: without_open_run(doc, run_id))
+            except Exception:
+                logger.warning("未派发的运行标记留待下次恢复", exc_info=True)
+
+        latest = store.load()
+        if latest is None or not latest.consistency.enabled:
+            self.update_status("本书术语状态已变化，未派发，请重新检查。")
             return ""
-        runs = getattr(self, "_term_run_bindings", {})
-        runs[run_id] = (self._current_book_context(), self._document, self._document.version)
-        self._term_run_bindings = runs
-        self._last_term_save = None
-        return run_id
+        expected_revision = latest.revision
+        self._run_term_plan_task(publish, ready, discard=discard)
+        return ""
 
     def _finish_term_open_run(self, run_id: str, *, incomplete: bool = False) -> None:
         """输出/保存完成或转持久待办后清除 open run；不存在时幂等。"""
@@ -9834,6 +9996,7 @@ class MainWindow:
         followups = getattr(self, "_term_run_followups", set())
         followups.add(run_id)
         self._term_run_followups = followups
+        self._auto_term_document_version = self._document.version
         if run_id in getattr(self, "_term_legacy_runs", set()):
             getattr(self, "_term_scoped_runs", {}).pop(run_id, None)
             self._start_term_consistency_repair(auto=True, check_only=True)
@@ -9862,8 +10025,60 @@ class MainWindow:
             # is filtered at the action boundary; other groups retain that grant.
             self._start_term_consistency_repair(auto=True, allow_auto_paid=True)
 
+    def _run_term_plan_task(self, task, ready, *, discard=None):
+        """Run frozen work off Tk. Only the original plan may continue on Tk."""
+        context, document = self._current_book_context(), self._document
+        version, token = document.version, self._term_plan_token
+        language = self.config_manager.get_app_config().get("target_language")
+        mailbox = queue.SimpleQueue()
+        self._term_plan_busy = True
+
+        def work():
+            try:
+                mailbox.put(task())
+            except Exception as exc:
+                mailbox.put(exc)
+
+        def poll():
+            try:
+                result = mailbox.get_nowait()
+            except queue.Empty:
+                self.root.after(15, poll)
+                return
+            owns_plan = self._term_plan_token is token
+            if owns_plan:
+                self._term_plan_busy = False
+            if (
+                not owns_plan
+                or getattr(self, "_closed", False)
+                or context is not self._current_book_context()
+                or document is not self._document
+                or version != document.version
+                or getattr(self.translation_controller, "is_translating", False)
+                or self.config_manager.get_app_config().get("target_language") != language
+            ):
+                if discard is not None and not isinstance(result, Exception):
+                    threading.Thread(target=discard, daemon=True).start()
+                if (
+                    owns_plan
+                    and context is self._current_book_context()
+                    and not getattr(self, "_closed", False)
+                    and not getattr(self.translation_controller, "is_translating", False)
+                ):
+                    self.update_status("检查期间正文或语言已变化，旧计划已丢弃，请重新检查。")
+                return
+            if isinstance(result, Exception):
+                self.update_status(f"术语检查未完成，已停止自动补修：{result}")
+                self._set_term_ui_state("partial")
+                return
+            ready(result)
+
+        self._term_plan_worker = threading.Thread(target=work, name="term-plan", daemon=True)
+        self._term_plan_worker.start()
+        self.root.after(15, poll)
+
     def _record_term_check(
-        self, document, plan, *, applied: int, keep_full_check=False, legacy=False
+        self, document, plan, *, applied: int, keep_full_check=False, legacy=False, on_recorded=None
     ) -> bool:
         """把本次完整复检的签名/统计写回本书状态（S2-4/S2-5）。
 
@@ -9956,7 +10171,32 @@ class MainWindow:
                 ),
             )
 
-        try:
+        binding = getattr(self, "_term_check_cache_binding", None)
+        cacheable = (
+            runtime is not None
+            and binding is not None
+            and binding[:2] == (self._document, self._document.version)
+            and plan.history_complete
+            and not applied
+            and summary.get("rows_checked", 0) == self._document.row_count
+        )
+        # Freeze UI-owned inputs before the worker starts. A spill may be
+        # compacted by commit, so only project the post-check key without a spill.
+        cache_key = ""
+        if (
+            cacheable
+            and binding is not None
+            and on_recorded is not None
+            and not document.consistency.pending_overflow_ref
+        ):
+            try:
+                cache_key, _ = self._term_completed_check_key(
+                    record(document), plan.language, legacy=binding[2]
+                )
+            except Exception:
+                logger.warning("无法生成检查缓存键，将只记录检查结果", exc_info=True)
+
+        def publish():
             result = BookStateMutation(store, runtime).commit(
                 record,
                 expected_revision=document.revision,
@@ -9964,30 +10204,16 @@ class MainWindow:
                 if can_finish and plan.is_fully_synced
                 else None,
             )
-            binding = getattr(self, "_term_check_cache_binding", None)
-            if (
-                runtime is not None
-                and binding is not None
-                and binding[:2] == (self._document, self._document.version)
-                and plan.history_complete
-                and not applied
-                and summary.get("rows_checked", 0) == self._document.row_count
-            ):
-                from ..application.term_check_cache import save_check
-
-                key, _durable = self._term_completed_check_key(
+            key = cache_key
+            if cacheable and binding is not None and on_recorded is None:
+                key, _ = self._term_completed_check_key(
                     result.document, plan.language, legacy=binding[2]
                 )
-                self._term_completed_plan_cache = (
-                    self._document,
-                    self._document.version,
-                    key,
-                    plan,
-                )
+            if key:
                 ref = f"check:{key}"
                 if result.document.consistency.review_index_ref != ref:
                     try:
-                        BookStateMutation(store, runtime).commit(
+                        result = BookStateMutation(store, runtime).commit(
                             lambda doc: _replace(
                                 doc, consistency=_replace(doc.consistency, review_index_ref=ref)
                             ),
@@ -9996,6 +10222,26 @@ class MainWindow:
                     except Exception:
                         logger.warning("完成检查索引未发布，可免费重新检查", exc_info=True)
 
+            if on_recorded is not None:
+                # Refresh the validated parse before handing control back to Tk.
+                latest = store.load()
+                if latest != result.document:
+                    raise RuntimeError("术语状态已变化，请重新检查")
+            return result, key
+
+        def finish(outcome):
+            result, key = outcome
+            if key and runtime is not None:
+                from ..application.term_check_cache import save_check
+
+                cache_runtime = runtime
+                self._term_completed_plan_cache = (
+                    self._document,
+                    self._document.version,
+                    key,
+                    plan,
+                )
+
                 def persist_cache():
                     try:
                         # A missing cache is a miss until all pages publish atomically.
@@ -10003,12 +10249,12 @@ class MainWindow:
                         # revision while a subsequent UI operation is committing.
                         # §8.3：仍被书籍状态引用的旧结果不得被数量裁剪删除。
                         save_check(
-                            runtime,
+                            cache_runtime,
                             key,
                             plan,
                             keep_refs=(
                                 f"check:{key}",
-                                result.document.consistency.review_index_ref,
+                                document.consistency.review_index_ref,
                             ),
                         )
                     except Exception:
@@ -10033,6 +10279,20 @@ class MainWindow:
                 and plan.is_fully_synced
                 and not result.document.consistency.has_unfinished_sync
             )
+
+        if on_recorded is not None:
+
+            def ready(outcome):
+                result, _ = outcome
+                if store.load() != result.document:
+                    self.update_status("检查期间术语状态已变化，请重新检查。")
+                    return
+                on_recorded(finish(outcome))
+
+            self._run_term_plan_task(publish, ready)
+            return False
+        try:
+            return finish(publish())
         except Exception as exc:  # noqa: BLE001 - 记录失败不影响已完成的修补
             logger.warning("记录术语复检结果失败: %s", exc)
             return False

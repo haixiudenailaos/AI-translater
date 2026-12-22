@@ -136,11 +136,17 @@ class GlossaryMatcher:
             self._terms.setdefault(unicodedata.normalize("NFC", term), []).append(term)
         ordered = sorted(self._terms, key=lambda term: (-len(term), term))
         self._max_term_length = max(map(len, ordered), default=0)
-        self._pattern = (
-            re.compile("(?=(" + "|".join(re.escape(term) for term in ordered) + "))")
-            if ordered
-            else None
-        )
+        # At each character only alternatives sharing its first letter can match.
+        # Keep longest-first order within each group, including an empty suffix
+        # for single-character terms. The lookahead still allows overlaps.
+        suffixes: dict[str, list[str]] = {}
+        for term in ordered:
+            suffixes.setdefault(term[0], []).append(re.escape(term[1:]))
+        branches = [
+            re.escape(first) + ("(?:" + "|".join(rest) + ")" if len(rest) > 1 else rest[0])
+            for first, rest in suffixes.items()
+        ]
+        self._pattern = re.compile("(?=(" + "|".join(branches) + "))") if branches else None
 
     def find(self, text: str, *, unique: bool = True, cancelled: Cancelled = None) -> Iterator[str]:
         if self._pattern is None:

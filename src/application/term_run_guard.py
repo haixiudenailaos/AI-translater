@@ -84,3 +84,17 @@ def repair_attempt_entry(
     slot = hashlib.sha256(raw.encode()).hexdigest()
     attempt = hashlib.sha256(f"{slot}|{row.target}".encode()).hexdigest()
     return slot, row.row_id, attempt
+
+
+def repair_attempt_entries(
+    rows: Sequence[TranslationRow], language: str, rules: Sequence[GlossaryRule]
+) -> tuple[tuple[str, str, str], ...]:
+    """Use one matcher for the batch, retaining the original order of the slots."""
+    index = RelevantRules(rules)
+    related: dict[str, str] = {}
+    entries: list[tuple[str, str, str]] = []
+    for row in rows:
+        if row.source not in related:
+            related[row.source] = rule_execution_digest(index.for_source(row.source))
+        entries.append(repair_attempt_entry(row, language, related[row.source]))
+    return tuple(entries)

@@ -21,7 +21,7 @@ import sqlite3
 import uuid
 from collections.abc import Generator, Mapping
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast
@@ -132,11 +132,20 @@ class BookContext:
     created_at: str = ""
     last_opened_at: str = ""
     newly_created: bool = False
+    _glossary: BookGlossaryStore = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        # Share the validated parse across the controller and the check for
+        # this book only. dataclasses.replace creates a fresh store on rebinding.
+        store = (
+            BookGlossaryStore.for_directory(self.glossary_path.parent)
+            if self.glossary_path.name == GLOSSARY_FILENAME
+            else BookGlossaryStore(self.glossary_path)
+        )
+        object.__setattr__(self, "_glossary", store)
 
     def glossary_store(self) -> BookGlossaryStore:
-        if self.glossary_path.name == GLOSSARY_FILENAME:
-            return BookGlossaryStore.for_directory(self.glossary_path.parent)
-        return BookGlossaryStore(self.glossary_path)
+        return self._glossary
 
     def state_store(self) -> DocumentStateStore:
         return DocumentStateStore(self.state_path)

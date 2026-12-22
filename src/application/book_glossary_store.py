@@ -190,6 +190,10 @@ class BookGlossaryStore:
                 and signature == self._cached_signature
                 and manifest_signature == self._cached_manifest_signature
             ):
+                # The publication receipt can change independently of both files.
+                validate_publication(
+                    self.path.parent, self.path, {"schema_version": self.loaded_schema_version}
+                )
                 return self._cached_document
             if not self.path.exists():
                 if read_publication(self.path.parent, artifact=self.path.name):
