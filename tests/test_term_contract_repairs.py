@@ -594,8 +594,7 @@ def test_alias_capacity_is_enforced_before_enhanced_dispatch():
     from src.domain.book_consistency import MAX_ROW_ALIAS_REFERENCES
 
     rules = [
-        GlossaryRule(f"Name{i}", f"Target{i}", "en")
-        for i in range(MAX_ROW_ALIAS_REFERENCES + 1)
+        GlossaryRule(f"Name{i}", f"Target{i}", "en") for i in range(MAX_ROW_ALIAS_REFERENCES + 1)
     ]
     with pytest.raises(ValueError, match=str(MAX_ROW_ALIAS_REFERENCES)):
         RelevantRules(rules).for_source(" ".join(rule.source for rule in rules))

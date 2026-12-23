@@ -35,9 +35,7 @@ class RelevantRules:
         from ..domain.book_consistency import MAX_ROW_ALIAS_REFERENCES
 
         if len(result) > MAX_ROW_ALIAS_REFERENCES:
-            raise ValueError(
-                f"单行相关别名超过{MAX_ROW_ALIAS_REFERENCES}项，拒绝增强派发"
-            )
+            raise ValueError(f"单行相关别名超过{MAX_ROW_ALIAS_REFERENCES}项，拒绝增强派发")
         return result
 
 

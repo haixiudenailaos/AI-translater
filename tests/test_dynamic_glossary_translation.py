@@ -125,7 +125,9 @@ def test_batch_injection_supports_more_than_300_matching_glossary_rules():
     rules = tuple(GlossaryRule(f"Name{i}", f"Target{i}", "中文") for i in range(301))
     engine, _ = make_engine(rules=rules)
     engine.glossary_runtime = GlossaryRuntime(engine.config_manager, None)
-    injection = resolve_batch_glossary(engine.build_run_context(), [" ".join(r.source for r in rules)])
+    injection = resolve_batch_glossary(
+        engine.build_run_context(), [" ".join(r.source for r in rules)]
+    )
     assert injection is not None
     assert injection.system_prompt.count(" → ") == 301
 
