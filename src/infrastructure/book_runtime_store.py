@@ -850,7 +850,9 @@ class BookRuntimeStore:
         from ..domain.book_consistency import MAX_ROW_ALIAS_REFERENCES
 
         if len(record.hits) > MAX_ROW_ALIAS_REFERENCES:
-            raise RuntimeStoreError("单行相关别名超过256项，拒绝保存不完整消费")
+            raise RuntimeStoreError(
+                f"单行相关别名超过{MAX_ROW_ALIAS_REFERENCES}项，拒绝保存不完整消费"
+            )
         language = normalize_target_language(record.language)
         # One current consumption per row. Hits/evidence have row-level foreign
         # keys (older stores have no hit FK), so clear all languages explicitly.

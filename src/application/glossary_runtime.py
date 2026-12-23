@@ -209,7 +209,9 @@ class GlossaryRuleSnapshot:
                 from ..domain.book_consistency import MAX_ROW_ALIAS_REFERENCES
 
                 if len(hits_in_line) > MAX_ROW_ALIAS_REFERENCES:
-                    raise ValueError("单行相关别名超过256项，请缩小术语范围")
+                    raise ValueError(
+                        f"单行相关别名超过{MAX_ROW_ALIAS_REFERENCES}项，无法安全注入术语"
+                    )
                 hit_sources.update(hits_in_line)
         hits: list[GlossaryRule] = []
         for source in sorted(hit_sources):

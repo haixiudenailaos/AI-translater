@@ -22,6 +22,7 @@ class AutomaticGlossaryFlow:
         self.phase = "idle"
         self.pending_action = None
         self.scan_summary = ""
+        self.cancelled_by_user = False
 
     def language(self):
         return normalize_target_language(
@@ -79,7 +80,9 @@ class AutomaticGlossaryFlow:
             self.message = f"{self.scan_summary} · {state.text}"
             self.refresh_details()
 
-    def cancel(self):
+    def cancel(self, *, user=True):
+        if user:
+            self.cancelled_by_user = True
         if self.job is not None:
             self.job.cancel.set()
         self.job = None
@@ -96,7 +99,10 @@ class AutomaticGlossaryFlow:
         owner = self.owner
         if getattr(owner, "_closed", False):
             return
+        if self.cancelled_by_user and not force:
+            return
         if force:
+            self.cancelled_by_user = False
             owner._term_sync_paused = False
             coordinator = getattr(owner, "_term_consistency_coordinator", None)
             if coordinator is not None:
@@ -197,7 +203,7 @@ class AutomaticGlossaryFlow:
             or job.document is not owner._document
             or job.language != self.language()
         ):
-            self.cancel()
+            self.cancel(user=False)
             self.start()
             return
         while True:
@@ -235,10 +241,10 @@ class AutomaticGlossaryFlow:
             or job.language != self.language()
             or getattr(owner, "_term_sync_paused", False)
         ):
-            self.cancel()
+            self.cancel(user=False)
             return
         if job.fingerprint != owner._book_scan_context().fingerprint:
-            self.cancel()
+            self.cancel(user=False)
             self.start()
             return
         self.show("步骤 2/3 · 正在保存术语与目标语言译名…")
@@ -288,6 +294,8 @@ class AutomaticGlossaryFlow:
     def defer_translation(self, action):
         """A translation click waits for glossary preparation and resumes once ready."""
         if action not in {"full", "long_context", "continue", "selected", "retranslate"}:
+            return False
+        if self.cancelled_by_user:
             return False
         if self.ready():
             return False

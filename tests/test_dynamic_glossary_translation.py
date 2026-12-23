@@ -121,6 +121,15 @@ def test_batch_injection_appends_hit_rules_and_cache_digest():
     assert "【术语库】" not in miss.system_prompt
 
 
+def test_batch_injection_supports_more_than_300_matching_glossary_rules():
+    rules = tuple(GlossaryRule(f"Name{i}", f"Target{i}", "中文") for i in range(301))
+    engine, _ = make_engine(rules=rules)
+    engine.glossary_runtime = GlossaryRuntime(engine.config_manager, None)
+    injection = resolve_batch_glossary(engine.build_run_context(), [" ".join(r.source for r in rules)])
+    assert injection is not None
+    assert injection.system_prompt.count(" → ") == 301
+
+
 def test_unrelated_rule_change_does_not_change_batch_cache_version():
     engine, _ = make_engine(rules=(GlossaryRule("Alice", "艾丽斯", "中文"),))
     runtime = GlossaryRuntime(engine.config_manager, None, core_limit=1)

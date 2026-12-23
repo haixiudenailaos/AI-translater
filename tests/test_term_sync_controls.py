@@ -507,6 +507,35 @@ def test_unchecking_cancels_inflight_identification_and_discards_response(term_w
         gate.set()
 
 
+def test_stopping_automatic_glossary_keeps_it_cancelled_until_explicit_restart(
+    term_window, monkeypatch
+):
+    window = term_window
+    gate = threading.Event()
+    calls, _ = _automatic_model(window, monkeypatch, gate=gate)
+    try:
+        _import_book(window)
+        _pump_until(window, lambda: bool(calls))
+        flow = window._automatic_term_flow()
+        first_job = flow.job
+        flow.cancel()
+        gate.set()
+        _pump_until(window, lambda: not first_job.events.empty())
+        window.root.update()
+        assert flow.cancelled_by_user
+        flow.start()
+        assert len(calls) == 1
+        start = Mock()
+        monkeypatch.setattr(window.translation_controller, "start_translation", start)
+        assert not flow.defer_translation("full")
+        start.assert_not_called()
+        flow.start(force=True)
+        _pump_until(window, lambda: flow.phase == "ready")
+        assert len(calls) == 3
+    finally:
+        gate.set()
+
+
 def test_saving_new_target_language_starts_new_scoped_flow(term_window, monkeypatch):
     window = term_window
     calls, repairs = _automatic_model(window, monkeypatch)

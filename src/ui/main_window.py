@@ -5491,7 +5491,7 @@ class MainWindow:
         """会话提交后绑定书籍上下文、保存协调器与消费缓冲。"""
         flow = getattr(self, "_automatic_flow", None)
         if flow is not None:
-            flow.cancel()
+            flow.cancel(user=False)
         self._reset_quality_state_for_document_change()
         # Finish old-book bookkeeping before handing its write lease to another owner.
         worker = getattr(getattr(self, "_book_save_coordinator", None), "term_commit_worker", None)
@@ -6281,7 +6281,9 @@ class MainWindow:
         self._refresh_term_consistency_control()
 
         if enabled:
-            self._automatic_term_flow().start()
+            flow = self._automatic_term_flow()
+            flow.cancelled_by_user = False
+            flow.start()
 
     @_term_feature_required(manual=True)
     def _on_manual_patch_permission_toggled(self) -> None:
@@ -6992,6 +6994,9 @@ class MainWindow:
         if metadata_cancel is not None:
             metadata_cancel.set()
         self._invalidate_term_sync_work()
+        flow = getattr(self, "_automatic_flow", None)
+        if flow is not None:
+            flow.cancel(user=True)
         self._set_term_ui_state("stopped")
         self.update_status("已停止术语同步：已完成修改保留，未执行的不再派发。")
 
@@ -10904,7 +10909,7 @@ class MainWindow:
         self.translator.call_if_initialized("refresh_api")
         flow = getattr(self, "_automatic_flow", None)
         if flow is not None:
-            flow.cancel()
+            flow.cancel(user=False)
             flow.start()
 
     def _start_api_status_load(self):

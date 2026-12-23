@@ -591,10 +591,21 @@ def test_consistency_manifest_capacity_rejects_before_disk_write(book):
 
 def test_alias_capacity_is_enforced_before_enhanced_dispatch():
     from src.application.term_run_guard import RelevantRules
+    from src.domain.book_consistency import MAX_ROW_ALIAS_REFERENCES
 
-    rules = [GlossaryRule(f"Name{i}", f"Target{i}", "en") for i in range(257)]
-    with pytest.raises(ValueError, match="256"):
+    rules = [
+        GlossaryRule(f"Name{i}", f"Target{i}", "en")
+        for i in range(MAX_ROW_ALIAS_REFERENCES + 1)
+    ]
+    with pytest.raises(ValueError, match=str(MAX_ROW_ALIAS_REFERENCES)):
         RelevantRules(rules).for_source(" ".join(rule.source for rule in rules))
+
+
+def test_alias_capacity_allows_glossary_with_over_300_hits_per_row():
+    from src.application.term_run_guard import RelevantRules
+
+    rules = [GlossaryRule(f"Name{i}", f"Target{i}", "en") for i in range(301)]
+    assert len(RelevantRules(rules).for_source(" ".join(rule.source for rule in rules))) == 301
 
 
 def test_manual_application_keeps_remaining_page_pending(book, monkeypatch):

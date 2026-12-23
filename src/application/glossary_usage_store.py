@@ -340,7 +340,9 @@ def usage_payload(
         from ..domain.book_consistency import MAX_ROW_ALIAS_REFERENCES
 
         if len(item.hits) > MAX_ROW_ALIAS_REFERENCES:
-            raise ValueError("单行相关别名超过256项，拒绝不完整消费记录")
+            raise ValueError(
+                f"单行相关别名超过{MAX_ROW_ALIAS_REFERENCES}项，拒绝不完整消费记录"
+            )
         usage.append(
             (
                 item.row_id,
