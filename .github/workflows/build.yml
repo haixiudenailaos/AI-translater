@@ -161,9 +161,10 @@ jobs:
 
   build-macos:
     needs: quality
-    # Pin the arm64 macOS 14 image: macos-latest (macos-26-arm64) and macos-15
+    # Pin the Intel macOS 15 image: the arm64 macOS pools (macos-latest/macos-15)
     # frequently stay queued and are cancelled after 15 minutes due to runner capacity.
-    runs-on: macos-14
+    # The resulting x64 build also runs on Apple Silicon through Rosetta 2.
+    runs-on: macos-15-intel
     steps:
       - name: Check out source
         uses: actions/checkout@v4
