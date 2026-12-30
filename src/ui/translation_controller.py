@@ -1343,7 +1343,7 @@ class TranslationController:
             # PERF §7.4：先更新模型，再批量更新视图。
             # P0-4：只把 update_target 返回 True 的行交给适配器渲染。
             accepted_updates = self._apply_to_document(updates)
-            if accepted_updates and self._table_adapter:
+            if self._table_adapter and not getattr(self, "_term_write_deferred", False):
                 # skip_empty=True 默认行为：空值不覆盖已有译文
                 self._table_adapter.apply_target_updates(accepted_updates)
             # 只有模型确实发生变化时才标记 dirty。旧 generation 被人工编辑保护
@@ -1451,6 +1451,7 @@ class TranslationController:
 
         无 document 时所有更新都视为可渲染，保留旧行为。
         """
+        self._term_write_deferred = False
         if not updates or (
             getattr(self, "_discard_progress_for_run", None) is not None
             and self._discard_progress_for_run == getattr(self, "_current_run_id", None)
@@ -1492,6 +1493,10 @@ class TranslationController:
                     elif not getattr(self, "_run_term_consistency_enabled", False):
                         # Legacy direct callbacks carry no batch payload; use the frozen start.
                         consumed_rules = getattr(self, "_write_initial_rules", None)
+                        if consumed_rules is None:
+                            # Direct adapters may bypass the worker preparation.
+                            consumed_rules = current_rules
+                            self._write_initial_rules = current_rules
                     if consumed_rules is not None:
                         rule_guard = BatchRuleGuard(consumed_rules, current_rules)
                 except Exception:
@@ -1556,6 +1561,7 @@ class TranslationController:
                     try:
                         prepared = self._prepare_repair_batch(prepare, eligible_updates)
                         if isinstance(prepared, PendingTermWrite):
+                            self._term_write_deferred = True
                             return {}
                     except Exception as exc:
                         self.status_updater(f"术语补修日志准备失败，正文未改写，待办保留：{exc}")
@@ -2164,7 +2170,7 @@ class TranslationController:
             # PERF §7.4：先更新模型，再批量更新视图。
             # P0-4：只把 update_target 返回 True 的行交给适配器渲染。
             accepted_updates = self._apply_to_document(updates)
-            if self._table_adapter:
+            if self._table_adapter and not getattr(self, "_term_write_deferred", False):
                 self._table_adapter.apply_target_updates(accepted_updates)
             if accepted_updates:
                 self.schedule_save()
@@ -2401,7 +2407,7 @@ class TranslationController:
             # PERF §7.4：先更新模型，再批量更新视图。
             # P0-4：只把 update_target 返回 True 的行交给适配器渲染。
             accepted_updates = self._apply_to_document(updates)
-            if self._table_adapter:
+            if self._table_adapter and not getattr(self, "_term_write_deferred", False):
                 self._table_adapter.apply_target_updates(accepted_updates)
             if accepted_updates:
                 self.schedule_save()
