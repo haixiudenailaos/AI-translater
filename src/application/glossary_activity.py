@@ -148,6 +148,8 @@ class BookActivity:
         ] = {}
         self._future: Future[None] | None = None
         self._running = False
+        self._defer_candidates = False
+        self._candidate_rows: set[tuple[int, str]] = set()
         self._targets: dict[str, dict[int, str]] = {}
         self._recall: tuple[CandidateDocument, list[TermOccurrence]] | None = None
         self._occurrences_by_line: dict[int, list[TermOccurrence]] = {}
@@ -159,6 +161,27 @@ class BookActivity:
         self._journal_stat: tuple[int, int, int, int] | None = None
         self._journal_batches = 0
         self._target_payload_bytes = 0
+
+    def can_reuse(
+        self, sources: tuple[str, ...], chapters: Sequence[str], usage_sink: object | None
+    ) -> bool:
+        """Keep per-row submissions from different runs out of the same pending batch."""
+        if (
+            self.source_lines != sources
+            or self.chapter_ids != (tuple(chapters) if len(chapters) == len(sources) else ())
+            or self._usage_sink is not usage_sink
+        ):
+            return False
+        with self._lock:
+            return not self._running and not self._defer_candidates
+
+    def defer_candidate_refresh(self, defer: bool) -> None:
+        """Coalesce derived suggestions during repairs, never evidence or usage."""
+        with self._lock:
+            self._defer_candidates = defer
+            if not defer and self._candidate_rows and not self._running:
+                self._running = True
+                self._future = _executor.submit(self._drain)
 
     def submit(
         self,
@@ -196,12 +219,19 @@ class BookActivity:
     def _drain(self) -> None:
         while True:
             with self._lock:
-                if not self._pending:
+                if not self._pending and (self._defer_candidates or not self._candidate_rows):
                     self._running = False
                     return
                 pending, self._pending = self._pending, {}
             try:
-                self._commit(pending)
+                if pending:
+                    self._commit(pending)
+                with self._lock:
+                    self._candidate_rows.update(pending)
+                    if self._defer_candidates:
+                        continue
+                    rows, self._candidate_rows = self._candidate_rows, set()
+                self._refresh_candidates(rows)
             except Exception:
                 # Evidence is rebuildable; failure cannot invalidate translated content.
                 logger.exception("本书候选/规则消费索引更新失败，译文已保留")
@@ -431,18 +461,12 @@ class BookActivity:
             | tuple[str, str, str, tuple[GlossaryRule, ...], Mapping[str, object]],
         ],
     ) -> None:
-        from .candidate_recall import recall_candidates
-        from .candidate_store import CandidateStore
-        from .translation_evidence import apply_evidence_suggestions
-
         self._commit_evidence(pending)
         usage_rows: list[dict[str, object]] = []
-        languages: set[str] = set()
         matcher_cache: dict[object, GlossaryMatcher | None] = {}
         for (index, language), update in pending.items():
             _target, payload, batch_id = update[:3]
             rule_objects = update[3] if len(update) >= 4 else ()
-            languages.add(language)
             hits: tuple[str, ...] = ()
             source_line = self.source_lines[index] if 0 <= index < len(self.source_lines) else ""
             if (payload or rule_objects) and source_line:
@@ -474,8 +498,12 @@ class BookActivity:
             submit = getattr(self._usage_sink, "submit_usage", None)
             if callable(submit):
                 submit(self.fingerprint, usage_rows)
-        # S1-5：不再写旧 ``term_rule_usage.json``。有 sink 时由保存 worker 在同代
-        # 事务写 SQLite；无 sink（无本书作用域）只保留证据/候选工作，不建旁路。
+
+    def _refresh_candidates(self, rows: set[tuple[int, str]]) -> None:
+        from .candidate_recall import recall_candidates
+        from .candidate_store import CandidateStore
+        from .translation_evidence import apply_evidence_suggestions
+
         if self._recall is None:
             document, occurrences = recall_candidates(
                 self.source_lines, chapter_ids=self.chapter_ids or None
@@ -488,7 +516,7 @@ class BookActivity:
         if self._candidate_store is None:
             self._candidate_store = CandidateStore(self.directory)
         store = self._candidate_store
-        for language in sorted(languages):
+        for language in sorted({language for _, language in rows}):
             targets = self._targets[language]
             aligner = self._aligners.get(language)
             if aligner is None:
@@ -516,7 +544,7 @@ class BookActivity:
                             for row in occurrences
                         ]
                     )
-                committed = {index for index, lang in pending if lang == language}
+                committed = {index for index, lang in rows if lang == language}
                 store.append_occurrences(
                     [
                         TermOccurrence(

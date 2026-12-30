@@ -362,29 +362,41 @@ class BookStateMutation:
             self._store.path.parent / "sync_history", current.consistency.pending_overflow_ref
         )
         transformed = transform(current)
-        # A binding's provenance is not a write version. Stamp actual rule writes
-        # centrally, including inverse operations; unrelated bindings keep theirs.
-        previous_rules = {rule.key: rule for entity in current.entities for rule in entity.rules}
-        entities: list[BookEntity] = []
-        for entity in transformed.entities:
-            rules: list[BookAliasRule] = []
-            for rule in entity.rules:
-                previous = previous_rules.get(rule.key)
-                unchanged = previous is not None and replace(rule, write_id="") == replace(
-                    previous, write_id=""
-                )
-                rules.append(
-                    replace(
-                        rule,
-                        write_id=previous.write_id if unchanged and previous else uuid.uuid4().hex,
+        # State-only commits (including repair receipts) share the immutable
+        # entity tuple. They cannot have changed any rule or its write token.
+        if transformed.entities is not current.entities:
+            # A binding's provenance is not a write version. Stamp actual rule writes
+            # centrally, including inverse operations; unrelated bindings keep theirs.
+            previous_rules = {
+                rule.key: rule for entity in current.entities for rule in entity.rules
+            }
+            entities: list[BookEntity] = []
+            for entity in transformed.entities:
+                rules: list[BookAliasRule] = []
+                for rule in entity.rules:
+                    previous = previous_rules.get(rule.key)
+                    unchanged = previous is not None and replace(rule, write_id="") == replace(
+                        previous, write_id=""
                     )
-                )
-            entities.append(replace(entity, rules=tuple(rules)))
-        transformed = replace(transformed, entities=tuple(entities))
+                    rules.append(
+                        replace(
+                            rule,
+                            write_id=previous.write_id
+                            if unchanged and previous
+                            else uuid.uuid4().hex,
+                        )
+                    )
+                entities.append(replace(entity, rules=tuple(rules)))
+            transformed = replace(transformed, entities=tuple(entities))
         transformed = replace(transformed, consistency=transformed.consistency.compact_open_runs())
-        if transformed.to_dict() == current.to_dict() and complete_pending_language is None:
+        if complete_pending_language is None and (
+            transformed == current or transformed.to_dict() == current.to_dict()
+        ):
             return BookMutationResult(document=current, operation_id=op_id, changed=False)
-        execution_changed = transformed.execution_digest() != current.execution_digest()
+        execution_changed = (
+            transformed.entities is not current.entities
+            and transformed.execution_digest() != current.execution_digest()
+        )
         consistency = transformed.consistency
         if self._runtime is not None:
             before = current.consistency
@@ -518,7 +530,7 @@ class BookStateMutation:
         publication_pending = ""
         with self._store.publication_lock():
             latest = self._store.load()
-            if latest is None or latest.to_dict() != current.to_dict():
+            if latest is None or (latest is not current and latest.to_dict() != current.to_dict()):
                 raise BookStateConflict(
                     "本书状态在准备期间已更新，请刷新后重试。",
                     current_revision=latest.revision if latest else None,

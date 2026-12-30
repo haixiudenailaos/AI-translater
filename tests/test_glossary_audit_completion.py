@@ -42,6 +42,10 @@ def controller(mode="term_recheck", config=None):
     c._on_retranslated = Mock()
     c.status_updater = Mock()
     c._new_run_id(mode)
+    # Production initializes the frozen result-guard snapshot on the worker
+    # before issuing the first request.
+    c.translator = SimpleNamespace()
+    c._prepare_glossary_runtime()
     return c
 
 
@@ -73,6 +77,7 @@ def test_old_manual_translation_can_be_explicitly_retranslated():
     c._document.update_target(0, "old human", manually_edited=True)
     c._current_run_id = None
     c._new_run_id("retranslate")
+    c._prepare_glossary_runtime()
     assert c._apply_to_document({0: "authorized"}) == {0: "authorized"}
     assert not c._document.row(0).manually_edited
 

@@ -11,6 +11,7 @@ import json
 import os
 import tempfile
 import time
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +38,7 @@ def _fsync_parent_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def _atomic_replace(src: Path, dst: Path) -> None:
+def _atomic_replace(src: Path, dst: Path, *, retry: bool = True) -> None:
     """执行 os.replace，并在 Windows 瞬态 PermissionError 上有限重试。
 
     FileNotFoundError（源临时文件被其他写入者删除）属于冲突，不重试。
@@ -47,6 +48,8 @@ def _atomic_replace(src: Path, dst: Path) -> None:
         try:
             os.replace(str(src), str(dst))
         except PermissionError as exc:
+            if not retry:
+                raise
             # Windows：目标文件被其他线程/进程短暂占用
             last_exc = exc
             time.sleep(_REPLACE_RETRY_BASE_DELAY * (2**attempt))
@@ -66,8 +69,25 @@ def _atomic_replace(src: Path, dst: Path) -> None:
     raise last_exc  # type: ignore[misc]
 
 
-def write_bytes_atomic(path: Path, content: bytes) -> None:
-    """Write bytes through a unique sibling temporary file before replacement.
+class StagedWrite:
+    """A flushed sibling file. Only publish after the caller rechecks its inputs."""
+
+    def __init__(self, target: Path, temporary: Path) -> None:
+        self.target = target
+        self.temporary = temporary
+        self.discard = weakref.finalize(self, temporary.unlink, missing_ok=True)
+
+    def publish(self, *, retry: bool = True) -> None:
+        try:
+            _atomic_replace(self.temporary, self.target, retry=retry)
+        except BaseException:
+            self.discard()
+            raise
+        self.discard.detach()
+
+
+def stage_bytes(path: Path, content: bytes) -> StagedWrite:
+    """Prepare a unique sibling temporary file for atomic replacement.
 
     P3-1：统一使用 _atomic_replace 处理 Windows 瞬态占用。
     P2-7：在 replace 前对临时文件执行 flush+fsync，把页缓存刷到磁盘，
@@ -85,10 +105,15 @@ def write_bytes_atomic(path: Path, content: bytes) -> None:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        _atomic_replace(temporary, target)
+        return StagedWrite(target, temporary)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def write_bytes_atomic(path: Path, content: bytes) -> None:
+    """Write bytes through a unique sibling temporary file before replacement."""
+    stage_bytes(path, content).publish()
 
 
 def write_text_atomic(path: Path, content: str, encoding: str = "utf-8") -> None:

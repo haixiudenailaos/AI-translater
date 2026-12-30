@@ -22,6 +22,7 @@ import zlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -266,8 +267,16 @@ class TermChangeGroupEntry:
         )
 
 
-def _new_entries() -> list[dict[str, object]]:
-    return []
+class _JournalEntry(dict[str, object]):
+    """Published entries are replaced, never edited. Reuse their exact JSON lines."""
+
+    @cached_property
+    def line(self) -> str:
+        return json.dumps(self, ensure_ascii=False)
+
+    @cached_property
+    def line_bytes(self) -> int:
+        return len(self.line.encode("utf-8")) + 1
 
 
 @dataclass(slots=True)
@@ -275,18 +284,29 @@ class TermSyncHistory:
     """保留最近历史及尚被待办引用的恢复根；只用于撤销/诊断。"""
 
     directory: Path
-    _entries: list[dict[str, object]] = field(default_factory=_new_entries, init=False)
-    _loaded: bool = field(default=False, init=False)
+    glossary_store: BookGlossaryStore | None = field(default=None, repr=False, kw_only=True)
+    _entries: list[_JournalEntry] = field(default_factory=list[_JournalEntry], init=False)
     _load_error: str = field(default="", init=False)
+    _signature: tuple[int, ...] | None = field(default=None, init=False)
 
     @property
     def path(self) -> Path:
         return self.directory / HISTORY_FILENAME
 
+    def _file_signature(self) -> tuple[int, ...] | None:
+        try:
+            stat = self.path.stat()
+        except OSError:
+            return None
+        return stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_ctime_ns
+
     def _load(self) -> None:
-        if self._loaded:
+        signature = self._file_signature()
+        if signature is not None and signature == self._signature:
             return
-        self._loaded = True
+        self._entries = []
+        self._load_error = ""
+        self._signature = None
         if not self.path.exists():
             return
         try:
@@ -296,7 +316,8 @@ class TermSyncHistory:
                     continue
                 item = json.loads(line)
                 if isinstance(item, dict):
-                    self._entries.append(cast(dict[str, object], item))
+                    self._entries.append(_JournalEntry(cast(dict[str, object], item)))
+            self._signature = signature
         except (OSError, json.JSONDecodeError) as exc:
             self._load_error = str(exc)
             logger.error("术语同步历史不可读，已保留文件: %s", exc)
@@ -450,47 +471,91 @@ class TermSyncHistory:
     ) -> None:
         if not entries:
             return
-        from ..infrastructure.atomic_file import write_text_atomic
         from .glossary_activity import book_lock
 
         with book_lock(self.path):
-            # Multiple UI commands may retain different history instances while saving.
-            self._loaded = False
-            self._entries = []
-            self._load_error = ""
-            self._load()
-            if self._load_error:
-                raise OSError(f"同步历史不可读，保留原文件：{self._load_error}")
-            next_entries = self._retain_entries(
-                [*self._entries, *(self._compact_entry(entry, cancelled) for entry in entries)]
-            )
-            self.directory.mkdir(parents=True, exist_ok=True)
-            if cancelled is not None and cancelled():
-                raise RuntimeError("同步历史准备已停止")
-            write_text_atomic(
-                self.path,
-                "\n".join(json.dumps(item, ensure_ascii=False) for item in next_entries) + "\n",
-            )
-            retained_ids = {str(item.get("operation_id", "")) for item in next_entries}
-            if any(
-                item.get("kind") in (KIND_ANNOTATION, KIND_ANNOTATION_UNDO, KIND_ANNOTATION_REDO)
-                and str(item.get("operation_id", "")) not in retained_ids
-                for item in self._entries
-            ):
-                # One bounded tombstone survives deletion of full row history.
-                # It contains no recoverable values or immutable references.
-                write_text_atomic(
-                    self.directory / "annotation_expiration.json",
-                    json.dumps({"expired_at": _utc_now()}, ensure_ascii=False),
-                )
-            old_refs = {str(ref) for item in self._entries for ref in self._block_refs(item)}
-            new_refs = {str(ref) for item in next_entries for ref in self._block_refs(item)}
-            # Only blocks detached by this successful manifest replacement can
-            # be deleted; backups own separate copies and active roots remain.
-            for ref in sorted(old_refs - new_refs)[:1000]:
-                if len(ref) == 64 and all(c in "0123456789abcdef" for c in ref):
-                    (self.directory / "metadata_blocks" / (ref + ".zlib")).unlink(missing_ok=True)
-            self._entries = next_entries
+            self._prepare_append(entries, cancelled, stage=False)()
+
+    def stage_groups(self, groups: Sequence[TermChangeGroupEntry]) -> Callable[[], bool]:
+        """Prepare the journal on a worker. A stale publication must be retried."""
+        from .glossary_activity import book_lock
+
+        entries = tuple({**group.to_dict(), "kind": KIND_GROUP} for group in groups)
+        with book_lock(self.path):
+            return self._prepare_append(entries, None, stage=True)
+
+    def _prepare_append(
+        self,
+        entries: Sequence[Mapping[str, object]],
+        cancelled: Callable[[], bool] | None,
+        *,
+        stage: bool,
+    ) -> Callable[[], bool]:
+        from ..infrastructure.atomic_file import stage_bytes, write_text_atomic
+        from .glossary_activity import book_lock
+
+        self._load()
+        if self._load_error:
+            raise OSError(f"同步历史不可读，保留原文件：{self._load_error}")
+        signature = self._signature
+        added = [dict(entry) for entry in entries]
+        roots = self._retention_roots(added)
+        next_entries = self._retain_entries(
+            [*self._entries, *(self._compact_entry(entry, cancelled) for entry in added)],
+            roots=roots,
+        )
+        self.directory.mkdir(parents=True, exist_ok=True)
+        if cancelled is not None and cancelled():
+            raise RuntimeError("同步历史准备已停止")
+        retained_ids = {str(item.get("operation_id", "")) for item in next_entries}
+        expired = any(
+            item.get("kind") in (KIND_ANNOTATION, KIND_ANNOTATION_UNDO, KIND_ANNOTATION_REDO)
+            and str(item.get("operation_id", "")) not in retained_ids
+            for item in self._entries
+        )
+        old_refs = {str(ref) for item in self._entries for ref in self._block_refs(item)}
+        new_refs = {str(ref) for item in next_entries for ref in self._block_refs(item)}
+        detached = sorted(old_refs - new_refs)[:1000]
+        content = "\n".join(item.line for item in next_entries) + "\n"
+        staged = stage_bytes(self.path, content.encode("utf-8")) if stage else None
+        if staged is not None:
+            content = ""  # No need to retain a second full copy until Tk resumes.
+
+        def publish() -> bool:
+            lock = book_lock(self.path)
+            if not lock.acquire(blocking=staged is None):
+                return False
+            try:
+                if staged is None:
+                    write_text_atomic(self.path, content)
+                else:
+                    if self._file_signature() != signature:
+                        staged.discard()
+                        return False
+                    try:
+                        # The caller can restage in the background. Never sleep
+                        # through Windows sharing-violation backoff on Tk.
+                        staged.publish(retry=False)
+                    except PermissionError:
+                        return False
+                self._entries = next_entries
+                self._signature = self._file_signature()
+                if expired:
+                    write_text_atomic(
+                        self.directory / "annotation_expiration.json",
+                        json.dumps({"expired_at": _utc_now()}, ensure_ascii=False),
+                    )
+                # Never collect blocks before successful manifest replacement.
+                for ref in detached:
+                    if len(ref) == 64 and all(c in "0123456789abcdef" for c in ref):
+                        (self.directory / "metadata_blocks" / (ref + ".zlib")).unlink(
+                            missing_ok=True
+                        )
+                return True
+            finally:
+                lock.release()
+
+        return publish
 
     def has_large_metadata(self) -> bool:
         self._load()
@@ -506,7 +571,7 @@ class TermSyncHistory:
         from .glossary_activity import book_lock
 
         with book_lock(self.path):
-            self._loaded, self._entries, self._load_error = False, [], ""
+            self._signature = None
             self._load()
             if self._load_error:
                 raise OSError(self._load_error)
@@ -521,21 +586,40 @@ class TermSyncHistory:
                     removed += 1
             return removed
 
-    def _retain_entries(self, entries: list[dict[str, object]]) -> list[dict[str, object]]:
-        from .book_glossary_store import BookGlossaryStore
+    def _retention_roots(self, added: Sequence[dict[str, object]] = ()) -> set[str]:
+        from .book_glossary_store import BookGlossaryStore, book_glossary_dir_path
         from .term_pending_overflow import all_pending
 
-        store = BookGlossaryStore.for_directory(self.directory.parent)
+        store = self.glossary_store
+        if store is None or store.path != book_glossary_dir_path(self.directory.parent):
+            store = BookGlossaryStore.for_directory(self.directory.parent)
         document = store.load()
         if store.path.exists() and document is None:
             raise OSError("本书状态不可读，不能裁剪同步历史")
-        roots = {
+        # Bind the whole batch against the same validated book used for retention.
+        if document is not None:
+            for item in added:
+                if item.get("kind") not in (KIND_GROUP, KIND_GROUP_UNDO, KIND_GROUP_REDO):
+                    continue
+                if item.get("book_id") and item["book_id"] != document.book_id:
+                    raise OSError("术语组不属于当前书籍，拒绝写入历史")
+                item["book_id"] = document.book_id
+        return {
             change.change_group
             for change in (
                 all_pending(document.consistency, self.directory).values() if document else ()
             )
             if change.change_group
         }
+
+    def _retain_entries(
+        self, entries: Sequence[dict[str, object]], *, roots: set[str] | None = None
+    ) -> list[_JournalEntry]:
+        if roots is None:
+            roots = self._retention_roots()
+        entries = [
+            item if isinstance(item, _JournalEntry) else _JournalEntry(item) for item in entries
+        ]
         # 同一日志的 prepared/effects/committed 是替换回执，保留最新状态。
         latest: dict[tuple[str, str], int] = {}
         for index, item in enumerate(entries):
@@ -592,8 +676,7 @@ class TermSyncHistory:
 
         def size(members: list[int]) -> int:
             return sum(
-                len(json.dumps(entries[i], ensure_ascii=False).encode("utf-8"))
-                + 1
+                entries[i].line_bytes
                 + sum(int(cast(int, entries[i].get(name + "_bytes", 0))) for name in ROW_FIELDS)
                 for i in members
             )
@@ -748,7 +831,6 @@ class TermSyncHistory:
     # ── 组记录（S3） ────────────────────────────
 
     def record_group(self, entry: TermChangeGroupEntry, *, kind: str = KIND_GROUP) -> None:
-        entry = self._bind_group(entry)
         payload = entry.to_dict()
         payload["kind"] = kind
         self.append(payload)
@@ -757,19 +839,9 @@ class TermSyncHistory:
         self, groups: Sequence[TermChangeGroupEntry], *, cancelled: Callable[[], bool] | None = None
     ) -> None:
         self.append_many(
-            tuple({**self._bind_group(group).to_dict(), "kind": KIND_GROUP} for group in groups),
+            tuple({**group.to_dict(), "kind": KIND_GROUP} for group in groups),
             cancelled=cancelled,
         )
-
-    def _bind_group(self, entry: TermChangeGroupEntry) -> TermChangeGroupEntry:
-        from .book_glossary_store import BookGlossaryStore
-
-        book = BookGlossaryStore.for_directory(self.directory.parent).load()
-        if book is not None:
-            if entry.book_id and entry.book_id != book.book_id:
-                raise OSError("术语组不属于当前书籍，拒绝写入历史")
-            return replace(entry, book_id=book.book_id)
-        return entry
 
     def recover_prepared_groups(
         self, document: TranslationDocument, runtime: BookRuntimeStore, store: BookGlossaryStore

@@ -44,6 +44,8 @@ UsageDelta = tuple[
     tuple[object, ...],
 ]
 UsageJob = Callable[[], UsageDelta]
+ReceiptPublisher = Callable[[], bool]
+ReceiptJob = Callable[[], ReceiptPublisher]
 
 
 class TextFileWriter(Protocol):
@@ -90,6 +92,7 @@ class SaveSnapshot:
     recovery_directory: Path | None = None
     source_lines: tuple[str, ...] = ()
     expected_output: OutputRevision | None = None
+    receipt_job: ReceiptJob | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +115,7 @@ class SaveResult:
     maintenance_error: str = ""
     output_revision: OutputRevision | None = None
     forward_release_error: str = ""
+    publish_receipts: ReceiptPublisher | None = None
 
 
 # ── 状态机 ──────────────────────────────────────────────
@@ -169,6 +173,7 @@ class AutosaveCoordinator:
         # ``BookSaveCoordinator``（duck-typed）：prepare/commit 元数据与消费。
         self._metadata_hook = metadata_hook
         self._usage_provider: Callable[[], UsageDelta | UsageJob] | None = None
+        self.receipt_provider: Callable[[int], ReceiptJob | None] | None = None
         self.output_guard: Callable[[Path, Path | None], OutputRevision | None] | None = None
         self._full_metadata_pending = False
         self._full_metadata_in_flight = False
@@ -462,6 +467,9 @@ class AutosaveCoordinator:
             metadata_error=metadata_error,
             recovery_directory=recovery_directory,
             expected_output=expected_output,
+            receipt_job=self.receipt_provider(generation)
+            if self._metadata_hook is not None and self.receipt_provider is not None
+            else None,
             source_lines=tuple(self._document.source_lines())
             if recovery_directory is not None
             else (),
@@ -615,6 +623,7 @@ class AutosaveCoordinator:
         forward_release_error = ""
         output_revision = None
         prepared_output_revision = None
+        publish_receipts = None
 
         if snapshot.expected_output is not None:
             try:
@@ -725,6 +734,8 @@ class AutosaveCoordinator:
                             raise RuntimeError("保存清单完成凭证未发布")
                         maintenance_error = str(getattr(outcome, "maintenance_error", ""))
                         forward_release_error = str(getattr(outcome, "forward_release_error", ""))
+                        if snapshot.receipt_job is not None:
+                            publish_receipts = snapshot.receipt_job()
                 except Exception as exc:  # noqa: BLE001 - 正文已保存，元数据失败
                     logger.error("正文已保存，术语元数据未保存: %s", exc)
                     metadata_error = f"正文已保存，术语元数据未保存: {exc}"
@@ -756,5 +767,6 @@ class AutosaveCoordinator:
             maintenance_error=maintenance_error,
             output_revision=output_revision,
             forward_release_error=forward_release_error,
+            publish_receipts=publish_receipts,
         )
         self._result_queue.put(result)

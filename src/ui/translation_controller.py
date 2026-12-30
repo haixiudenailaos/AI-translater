@@ -11,6 +11,7 @@ import tkinter as tk
 import uuid
 from collections import deque
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import TYPE_CHECKING, Any, Callable, List, Tuple, cast
@@ -81,6 +82,14 @@ _SMALL_MODEL_LONG_CONTEXT_CONFLICT_MESSAGE = (
     "与超长批次语义冲突。请先关闭小模型模式（设置 → 翻译设置），"
     "或改用普通翻译。"
 )
+
+
+@dataclass(frozen=True)
+class PendingTermWrite:
+    """Only Tk calls finish, after rechecking the original batch's row guards."""
+
+    done: Callable[[], bool]
+    finish: Callable[[], Callable[[], None] | None]
 
 
 class TranslationController:
@@ -227,10 +236,13 @@ class TranslationController:
         self._current_run_id: str | None = None
         # 当前翻译模式："full" | "retranslate" | "selected" | "missing" | None
         self._current_mode: str | None = None
+        self._staged_term_write: (
+            tuple[dict[int, str], dict[int, str], PendingTermWrite, int] | None
+        ) = None
         # 工作线程暂存的终结结果，主线程通过 run_id 取回。
         self._term_commit_callback: Callable[[str, tuple[int, ...], int], None] | None = None
         self._term_prepare_write_callback: (
-            Callable[[str, dict[int, str]], Callable[[], None] | None] | None
+            Callable[[str, dict[int, str]], Callable[[], None] | PendingTermWrite | None] | None
         ) = None
         self._pending_results: dict[str, BatchTranslationResult] = {}
         self._pending_errors: dict[str, str] = {}
@@ -429,6 +441,7 @@ class TranslationController:
         )
         self._write_glossary_runtime = None
         self._write_glossary_digest = ""
+        self._write_initial_rules = None
         self._committed_metadata_versions = {}
         self._discard_progress_for_run = None
         context_getter = getattr(self, "get_book_context", None)
@@ -438,17 +451,21 @@ class TranslationController:
         book = cast(Any, store_getter()).load() if callable(store_getter) else None
         self._run_manual_term_patches = bool(book and book.consistency.allow_manual_term_patches)
         self._run_term_consistency_enabled = self._term_consistency_enabled()
-        self._run_glossary_runtime = None
+        runtime = None
         if config_manager is not None and (
             self._run_term_consistency_enabled or config.get("glossary_injection_enabled", True)
         ):
             runtime = self._create_glossary_runtime()
-            self._run_glossary_runtime = runtime
             if mode in ("retranslate", "term_recheck", "quality_recheck"):
+                # Snapshot construction can scan every source row to compute
+                # glossary frequency. Run it in the worker before translation
+                # starts, rather than blocking Tk while a retranslation begins.
                 self._write_glossary_runtime = runtime
-                snapshot = runtime.snapshot(self._result_target_language)
-                self._write_glossary_digest = snapshot.execution_digest()
-                self._write_initial_rules = snapshot.rules
+        self._run_glossary_runtime = runtime
+        if mode == "term_recheck":
+            defer = getattr(runtime, "defer_candidate_refresh", None)
+            if callable(defer):
+                defer(True)
         return run_id
 
     def _check_term_protocol(self) -> bool:
@@ -932,6 +949,7 @@ class TranslationController:
         context = getter() if callable(getter) else None
         store_getter = getattr(context, "glossary_store", None)
         if callable(store_getter):
+            previous = getattr(self, "_run_glossary_runtime", None)
             return GlossaryRuntime(
                 self.config_manager,
                 store_getter(),
@@ -940,6 +958,10 @@ class TranslationController:
                 chapter_ids=chapters,
                 usage_sink=sink,
                 series_rules_provider=getattr(self, "series_rules_provider", None),
+                previous=previous
+                if getattr(self, "_current_mode", None) == "term_recheck"
+                and isinstance(previous, GlossaryRuntime)
+                else None,
             )
         getter = getattr(self, "get_mapping_dir", None)
         raw_mapping = getter() if callable(getter) else None
@@ -966,6 +988,13 @@ class TranslationController:
         runtime = getattr(self, "_run_glossary_runtime", None)
         if runtime is None:
             runtime = self._create_glossary_runtime()
+        if getattr(self, "_write_glossary_runtime", None) is runtime:
+            snapshot = runtime.snapshot(self._result_target_language)
+            digest = snapshot.execution_digest()
+            if run_id is not None and run_id != self._current_run_id:
+                return
+            self._write_glossary_digest = digest
+            self._write_initial_rules = snapshot.rules
         getter = getattr(self.translator, "get", None)
         engine = cast(Any, getter() if callable(getter) else self.translator)
         if engine is not None and hasattr(engine, "glossary_runtime"):
@@ -1055,6 +1084,14 @@ class TranslationController:
         """
         try:
             self._prepare_glossary_runtime(run_id)
+            # A full-book scan can outlive the session or a stop request.
+            if run_id != getattr(self, "_current_run_id", run_id):
+                return
+            if run_id == getattr(self, "_discard_progress_for_run", None):
+                self._publish_terminal_event(
+                    BatchTranslationResult(status=TranslationStatus.CANCELLED, lines=[]), run_id
+                )
+                return
             context_policy = self._take_run_context_policy(run_id)
             # The follow-up missing check must inherit *this* run's policy.
             # Retranslate/continue runs carry no policy, which resets any stale
@@ -1306,7 +1343,7 @@ class TranslationController:
             # PERF §7.4：先更新模型，再批量更新视图。
             # P0-4：只把 update_target 返回 True 的行交给适配器渲染。
             accepted_updates = self._apply_to_document(updates)
-            if self._table_adapter:
+            if accepted_updates and self._table_adapter:
                 # skip_empty=True 默认行为：空值不覆盖已有译文
                 self._table_adapter.apply_target_updates(accepted_updates)
             # 只有模型确实发生变化时才标记 dirty。旧 generation 被人工编辑保护
@@ -1369,6 +1406,42 @@ class TranslationController:
             self._stop_liveness_ticker()
             self._dispatch_terminal_event(event, is_terminal_run=True, is_cancelled=True)
 
+    def _prepare_repair_batch(self, prepare, eligible):
+        event = getattr(self, "_committing_event", None)
+        staged = getattr(self, "_staged_term_write", None)
+        attempts = 0
+        if staged is not None:
+            original, filtered, job, attempts = staged
+            if original == eligible:
+                attach = job.finish()
+                if attach is not None:
+                    eligible.clear()
+                    eligible.update(filtered)
+                    return attach
+            # An edit, a save or another journal writer invalidated the staged file.
+            # Rebuild for just the still-eligible rows without repeating the API call.
+            if attempts >= 3:
+                raise RuntimeError("术语记录持续变化，请重新检查")
+        original = eligible.copy()
+        result = prepare(getattr(self, "_current_run_id", ""), eligible)
+        if not isinstance(result, PendingTermWrite):
+            return result
+        if event is None:
+            raise RuntimeError("术语补修批次已失效")
+
+        def resume() -> bool:
+            if not result.done():
+                return False
+            self._staged_term_write = (original, eligible, result, attempts + 1)
+            try:
+                self._render_event(event)
+            finally:
+                self._staged_term_write = None
+            return True
+
+        self._event_pump.defer(resume)
+        return result
+
     def _apply_to_document(self, updates: dict[int, str]) -> dict[int, str]:
         """P0-4：写入 document，只返回实际被接受的行。
 
@@ -1399,10 +1472,12 @@ class TranslationController:
                 and self._write_session_id == session_getter()
             )
             runtime = getattr(self, "_write_glossary_runtime", None)
-            current_rules = None
-            consumed_rules = None
+            rule_guard = None
             if runtime is not None:
+                from ..application.term_run_guard import BatchRuleGuard
+
                 try:
+                    consumed_rules = None
                     current_rules = runtime.snapshot(self._result_target_language).rules
                     if getattr(runtime, "book_corrupt_error", ""):
                         raise ValueError(runtime.book_corrupt_error)
@@ -1417,8 +1492,10 @@ class TranslationController:
                     elif not getattr(self, "_run_term_consistency_enabled", False):
                         # Legacy direct callbacks carry no batch payload; use the frozen start.
                         consumed_rules = getattr(self, "_write_initial_rules", None)
+                    if consumed_rules is not None:
+                        rule_guard = BatchRuleGuard(consumed_rules, current_rules)
                 except Exception:
-                    current_rules = None
+                    rule_guard = None
             eligible_updates: dict[int, str] = {}
             for row_index, value in updates.items():
                 if not 0 <= row_index < self._document.row_count:
@@ -1442,15 +1519,9 @@ class TranslationController:
                         == (row.row_id, row.edit_revision, row.metadata_revision)
                     )
                 )
-                rules_match = True
-                if runtime is not None:
-                    from ..application.term_run_guard import changed_rule_keys
-
-                    rules_match = (
-                        current_rules is not None
-                        and consumed_rules is not None
-                        and not changed_rule_keys(row.source, consumed_rules, current_rules)
-                    )
+                rules_match = runtime is None or (
+                    rule_guard is not None and not rule_guard.changed_rule_keys(row.source)
+                )
                 if (
                     not session_matches
                     or not rules_match
@@ -1483,7 +1554,9 @@ class TranslationController:
                     )
                 if prepare is not None:
                     try:
-                        prepared = prepare(getattr(self, "_current_run_id", ""), eligible_updates)
+                        prepared = self._prepare_repair_batch(prepare, eligible_updates)
+                        if isinstance(prepared, PendingTermWrite):
+                            return {}
                     except Exception as exc:
                         self.status_updater(f"术语补修日志准备失败，正文未改写，待办保留：{exc}")
                         return {}
@@ -1630,9 +1703,11 @@ class TranslationController:
         self._committing_rules_json = event.glossary_rules_json
         self._committing_batch_start = event.batch_start
         self._committing_batch_identity = event.batch_identity
+        self._committing_event = event
         try:
             self._route_progress_render(event.overall_progress, batch_data)
         finally:
+            self._committing_event = None
             self._committing_rules_json = ""
             self._committing_rule_objects = ()
             self._committing_batch_identity = None
@@ -1728,6 +1803,17 @@ class TranslationController:
 
     def _retire_run(self, run_id: str) -> None:
         """Discard queued events and pending data for a run that cannot render."""
+        if (
+            run_id == getattr(self, "_current_run_id", None)
+            and getattr(self, "_current_mode", None) == "term_recheck"
+        ):
+            pump = getattr(self, "_event_pump", None)
+            if isinstance(pump, TkTranslationEventPump):
+                pump.cancel_deferred()
+            runtime = getattr(self, "_run_glossary_runtime", None)
+            defer = getattr(runtime, "defer_candidate_refresh", None)
+            if callable(defer):
+                defer(False)
         self._mailbox.discard_run(run_id)
         lock = getattr(self, "_results_lock", None)
         if lock is None:

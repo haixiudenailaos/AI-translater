@@ -7,7 +7,7 @@
 本模块与之保持一致；运行时代码只读本模块。
 """
 
-__version__ = "1.6.7"
+__version__ = "1.6.8"
 
 
 def display_version() -> str:

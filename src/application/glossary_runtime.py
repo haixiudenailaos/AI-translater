@@ -26,6 +26,7 @@ import json
 import logging
 import sys
 import threading
+import time
 import unicodedata
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
@@ -323,6 +324,7 @@ class GlossaryRuntime:
         usage_sink: object | None = None,
         series_rules_provider: Callable[[str, str], Sequence[GlossaryRule]] | None = None,
         book_id: str = "",
+        previous: GlossaryRuntime | None = None,
     ) -> None:
         self._config_manager = config_manager
         # ``book_provider`` is a BookGlossaryStore; typed loosely so unit tests
@@ -348,9 +350,28 @@ class GlossaryRuntime:
         if path is not None and self._source_lines:
             from .glossary_activity import BookActivity
 
-            self._activity = BookActivity(
-                Path(path), self._source_lines, chapter_ids, usage_sink=usage_sink
-            )
+            # Automatic repairs immediately follow the full run. Keep its
+            # incremental evidence index, but always start with fresh rule caches.
+            if (
+                previous is not None
+                and previous._book_provider is book_provider
+                and previous.book_id == book_id
+                and previous._activity is not None
+                and previous._activity.can_reuse(self._source_lines, chapter_ids, usage_sink)
+            ):
+                self._activity = previous._activity
+                # Frequencies depend only on the identical text and source spellings.
+                # The new snapshot verifies the latter before using this counter.
+                if previous._snapshot_lock.acquire(blocking=False):
+                    try:
+                        self._frequency_sources = previous._frequency_sources
+                        self._source_frequency = previous._source_frequency
+                    finally:
+                        previous._snapshot_lock.release()
+            else:
+                self._activity = BookActivity(
+                    Path(path), self._source_lines, chapter_ids, usage_sink=usage_sink
+                )
 
     # ── 快照获取 ──────────────────────────────────
 
@@ -388,7 +409,10 @@ class GlossaryRuntime:
             sources = frozenset(rule.source for rule in rules)
             if sources != self._frequency_sources:
                 matcher = GlossaryMatcher(sources)
-                for line in self._source_lines:
+                background = threading.current_thread() is not threading.main_thread()
+                for index, line in enumerate(self._source_lines):
+                    if background and index and index % 128 == 0:
+                        time.sleep(0.001)
                     frequency.update(matcher.find(line, unique=False))
                 self._frequency_sources = sources
                 self._source_frequency = frequency
@@ -428,6 +452,10 @@ class GlossaryRuntime:
                 rule_objects=rule_objects,
                 bindings=bindings,
             )
+
+    def defer_candidate_refresh(self, defer: bool) -> None:
+        if self._activity is not None:
+            self._activity.defer_candidate_refresh(defer)
 
     def flush_activity(self) -> None:
         if self._activity is not None:

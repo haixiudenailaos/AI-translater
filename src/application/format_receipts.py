@@ -27,7 +27,12 @@ def _pending_path(directory: Path, path: Path) -> Path:
 
 
 def prepare_publication(
-    directory: Path, path: Path, payload: Mapping[str, object], *, upgrade_id: str = ""
+    directory: Path,
+    path: Path,
+    payload: Mapping[str, object],
+    *,
+    upgrade_id: str = "",
+    encoded: bytes | None = None,
 ) -> None:
     """Record the exact intended bytes before publishing, including ordinary saves."""
     upgrade_pending = directory / "format_upgrade_pending.json"
@@ -36,8 +41,11 @@ def prepare_publication(
         if Path(upgrade["path"]).resolve() == path.resolve():
             upgrade_id = str(upgrade.get("upgrade_id", ""))
     hasher = hashlib.sha256()
-    for chunk in json.JSONEncoder(ensure_ascii=False, indent=2).iterencode(payload):
-        hasher.update(chunk.encode("utf-8"))
+    if encoded is not None:
+        hasher.update(encoded)
+    else:
+        for chunk in json.JSONEncoder(ensure_ascii=False, indent=2).iterencode(payload):
+            hasher.update(chunk.encode("utf-8"))
     prepared = {
         "upgrade_id": upgrade_id,
         "path": str(path.resolve()),

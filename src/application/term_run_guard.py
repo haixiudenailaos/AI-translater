@@ -47,21 +47,39 @@ def relevant_rules_digest(source: str, rules: Sequence[GlossaryRule]) -> str:
     return rule_execution_digest(relevant_rules(source, rules))
 
 
+class BatchRuleGuard:
+    """Index each snapshot once, while checking only rules relevant to each row."""
+
+    def __init__(self, consumed: Sequence[GlossaryRule], current: Sequence[GlossaryRule]):
+        self._consumed = RelevantRules(consumed)
+        self._current = self._consumed if consumed == current else RelevantRules(current)
+
+    @staticmethod
+    def _indexed(rules: Sequence[GlossaryRule]) -> dict[tuple[str, str], str]:
+        return {
+            (rule.source, normalize_target_language(rule.target_language)): rule_execution_digest(
+                (rule,)
+            )
+            for rule in rules
+        }
+
+    def changed_rule_keys(self, source: str) -> frozenset[tuple[str, str]]:
+        consumed = self._consumed.for_source(source)
+        if self._current is self._consumed:
+            return frozenset()
+        current = self._current.for_source(source)
+        if consumed == current:
+            return frozenset()
+        old, new = self._indexed(consumed), self._indexed(current)
+        return frozenset(key for key in old.keys() | new.keys() if old.get(key) != new.get(key))
+
+
 def changed_rule_keys(
     source: str,
     consumed: Sequence[GlossaryRule],
     current: Sequence[GlossaryRule],
 ) -> frozenset[tuple[str, str]]:
-    def indexed(rules: Sequence[GlossaryRule]) -> dict[tuple[str, str], str]:
-        return {
-            (rule.source, normalize_target_language(rule.target_language)): rule_execution_digest(
-                (rule,)
-            )
-            for rule in relevant_rules(source, rules)
-        }
-
-    old, new = indexed(consumed), indexed(current)
-    return frozenset(key for key in old.keys() | new.keys() if old.get(key) != new.get(key))
+    return BatchRuleGuard(consumed, current).changed_rule_keys(source)
 
 
 def repair_attempt_entry(

@@ -5,7 +5,8 @@ from __future__ import annotations
 import queue
 import threading
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
 from ..domain.book_consistency import PendingSyncChange
@@ -97,8 +98,11 @@ class TermCommitWorker:
             queue.SimpleQueue()
         )
         self._closed = False
+        self._staging = 0
 
-    def submit(self, batch: TermCommitBatch, global_rules: tuple[GlossaryRule, ...]) -> None:
+    def submit(
+        self, batch: TermCommitBatch, global_rules: tuple[GlossaryRule, ...]
+    ) -> Future[None]:
         # Own row copies even when a caller reuses or edits its batch after submission.
         batch = replace(batch, rows=tuple(replace(row) for row in batch.rows))
         with self._lock:
@@ -106,10 +110,25 @@ class TermCommitWorker:
                 raise RuntimeError("术语提交队列已关闭")
             self._pending[batch.run_id] += 1
             try:
-                self._executor.submit(self._record, batch, global_rules)
+                return self._executor.submit(self._record, batch, global_rules)
             except Exception:
                 self._pending[batch.run_id] -= 1
                 raise
+
+    def stage_journal(self, job: Callable[[], object]) -> Future[object]:
+        """Order journal preparation after earlier batches and before runtime close."""
+
+        def finished(_future: Future[object]) -> None:
+            with self._lock:
+                self._staging -= 1
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("术语提交队列已关闭")
+            future = self._executor.submit(job)
+            self._staging += 1
+        future.add_done_callback(finished)
+        return future
 
     def _record(self, batch: TermCommitBatch, global_rules: tuple[GlossaryRule, ...]) -> None:
         from ..domain.book_glossary import merge_effective_rules
@@ -129,7 +148,11 @@ class TermCommitWorker:
 
     def has_pending(self, run_id: str | None = None) -> bool:
         with self._lock:
-            return self._pending[run_id] > 0 if run_id else any(self._pending.values())
+            return (
+                self._pending[run_id] > 0
+                if run_id
+                else bool(self._staging or any(self._pending.values()))
+            )
 
     def drain(self) -> list[tuple[TermCommitBatch, Exception | None]]:
         results: list[tuple[TermCommitBatch, Exception | None]] = []

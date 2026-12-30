@@ -54,7 +54,7 @@ from .lazy_service import LazyService
 from .onboarding import OnboardingController, OnboardingPanel
 from .table_editor import TableCellEditor
 from .theme import COLORS, FONT_APP_BOLD, accent_button_options, apply_theme
-from .translation_controller import TranslationController
+from .translation_controller import PendingTermWrite, TranslationController
 from .translation_table_adapter import TranslationTableAdapter
 from .wrapping_row import WrappingRow
 
@@ -5186,7 +5186,9 @@ class MainWindow:
             ):
                 self._term_storage_error = coordinator.runtime.term_attempts_recovery_error
                 self._term_recovery_warning = ""
-            if not self._commit_saved_term_groups(result.generation):
+            if not self._commit_saved_term_groups(
+                result.generation, getattr(result, "publish_receipts", None)
+            ):
                 return
             self._last_term_save = (
                 getattr(self._current_book_context(), "book_id", ""),
@@ -5516,6 +5518,8 @@ class MainWindow:
             self.root.after(50, self._drain_book_usage_mailbox)
         self._pending_term_inverse = None
         self._pending_term_groups = {}
+        self._term_repair_history = None
+        self._term_receipt_retry_generation = None
         self._term_observation = None
         self._last_term_plan = None
         self._last_term_save = None
@@ -5609,6 +5613,7 @@ class MainWindow:
         if autosave is not None:
             autosave.set_metadata_hook(coordinator)
             autosave.set_usage_provider(self._build_usage_delta)
+            autosave.receipt_provider = self._freeze_term_receipts
         # 默认开启：本书从未被用户显式关闭时，打开即启用。
         # 用户主动关闭会写入 USER_DISABLED_PAUSE_REASON，重新打开时保持关闭。
         book = context.glossary_store().load()
@@ -6397,7 +6402,7 @@ class MainWindow:
             return None
         from ..application.term_sync_history import TermSyncHistory
 
-        return TermSyncHistory(context.history_dir)
+        return TermSyncHistory(context.history_dir, glossary_store=context.glossary_store())
 
     def _selected_row_indices(self) -> list[int]:
         selection = self.translation_table.selection()
@@ -9106,7 +9111,15 @@ class MainWindow:
         try:
             self._ensure_global_glossary_readable()
             self._ensure_term_storage_writable()
-            history = self._term_sync_history()
+            # A repair can span many batches. Keep one journal until the run ends
+            # instead of retaining a complete parsed history per pending batch.
+            context = self._current_book_context()
+            cached = getattr(self, "_term_repair_history", None)
+            if cached is None or cached[0] != controller_run or cached[1] is not context:
+                history = self._term_sync_history()
+                self._term_repair_history = (controller_run, context, history)
+            else:
+                history = cached[2]
             store = self._book_glossary_store_for_state()
             book = store.load() if store else None
             coordinator = getattr(self, "_book_save_coordinator", None)
@@ -9118,24 +9131,20 @@ class MainWindow:
             paused = self._cell_paused_term_keys(book)
             # The controller passes its mutable eligible-update set. Remove only
             # rows that would rewrite a paused group's term; other rows commit.
-            for index in tuple(updates):
-                if any(
-                    rule.key in paused
-                    for rule in rules.for_source(self._document.row(index).source)
-                ):
-                    updates.pop(index)
             group_ids = {}
             missing = {}
             changes = {}
-            for index, target in updates.items():
+            for index, target in tuple(updates.items()):
                 row = self._document.row(index)
+                relevant = rules.for_source(row.source)
+                if any(rule.key in paused for rule in relevant):
+                    updates.pop(index)
+                    continue
                 projected = TranslationDocument([replace(row)])
                 if not projected.update_term_translation(0, target, target_language=language):
                     continue
                 after = projected.row(0)
-                keys = tuple(
-                    f"{r.source}\x1f{r.target_language}" for r in rules.for_source(row.source)
-                )
+                keys = tuple(f"{r.source}\x1f{r.target_language}" for r in relevant)
                 by_group = {}
                 for key in keys:
                     if key not in group_ids:
@@ -9174,23 +9183,18 @@ class MainWindow:
                 )
                 for key, group_id in missing.items()
             }
-            existing_ids = set(changes).difference(groups)
-            existing = history.find_groups(existing_ids)
-            if existing_ids.difference(existing):
-                raise RuntimeError("关联术语组日志缺失")
-            groups.update(existing)
-            receipts = tuple(
-                replace(
-                    groups[group_id],
-                    status="prepared",
-                    journal_phase="effects",
-                    propagated_rows=(*groups[group_id].propagated_rows, *members),
-                )
-                for group_id, members in changes.items()
-            )
-            if not receipts:
+            if not changes:
                 return None
-            history.record_groups(receipts)
+            worker = getattr(coordinator, "term_commit_worker", None)
+            controller = self.translation_controller
+            background = (
+                getattr(controller, "_committing_event", None) is not None
+                and getattr(controller, "_event_pump", None) is not None
+                and callable(getattr(worker, "stage_journal", None))
+            )
+            document = self._document
+            runtime = coordinator.runtime
+            paused_groups = frozenset(getattr(self, "_term_cell_paused_groups", ()))
 
             def attach(latest):
                 pending = dict(latest.consistency.pending_sync_changes)
@@ -9205,11 +9209,70 @@ class MainWindow:
                     latest, consistency=replace(latest.consistency, pending_sync_changes=pending)
                 )
 
-            if missing:
-                BookStateMutation(store, coordinator.runtime).commit(
-                    attach, expected_revision=book.revision
-                )
-            return lambda: self._queue_term_group_completion(history, receipts, self._document)
+            def build():
+                from ..application.glossary_activity import book_lock
+
+                # Only projected changes and book services cross the thread boundary.
+                # A new group must exist durably before the pending map refers to it.
+                # Until Tk accepts the batch, it contains no speculative row effects.
+                with book_lock(history.path):
+                    existing_ids = set(changes).difference(groups)
+                    existing = history.find_groups(existing_ids)
+                    if existing_ids.difference(existing):
+                        raise RuntimeError("关联术语组日志缺失")
+                    if background and missing:
+                        history.record_groups(tuple(groups.values()))
+                    groups.update(existing)
+                    receipts = tuple(
+                        replace(
+                            groups[group_id],
+                            status="prepared",
+                            journal_phase="effects",
+                            propagated_rows=(*groups[group_id].propagated_rows, *members),
+                        )
+                        for group_id, members in changes.items()
+                    )
+                    if not background:
+                        history.record_groups(receipts)
+                    expected = book.revision
+                    if missing:
+                        change = BookStateMutation(store, runtime).commit(
+                            attach, expected_revision=expected
+                        )
+                        expected = change.document.revision
+                    publish = history.stage_groups(receipts) if background else None
+                    return expected, receipts, publish
+
+            if not background or worker is None:
+                _, receipts, _ = build()
+                return lambda: self._queue_term_group_completion(history, receipts, document)
+
+            future = worker.stage_journal(build)
+
+            def finish():
+                try:
+                    expected, receipts, publish = future.result()
+                    if (
+                        context is not self._current_book_context()
+                        or document is not self._document
+                    ):
+                        raise RuntimeError("书籍或正文已切换")
+                    self._ensure_global_glossary_readable()
+                    self._ensure_term_storage_writable()
+                    latest = store.load()
+                    if (
+                        latest is None
+                        or latest.revision != expected
+                        or paused_groups != frozenset(getattr(self, "_term_cell_paused_groups", ()))
+                        or not publish()
+                    ):
+                        return None
+                    return lambda: self._queue_term_group_completion(history, receipts, document)
+                except Exception:
+                    self._term_sync_paused = True
+                    raise
+
+            return PendingTermWrite(future.done, finish)
         except Exception:
             self._term_sync_paused = True
             raise
@@ -9228,29 +9291,85 @@ class MainWindow:
             )
         self._pending_term_groups = pending
 
-    def _commit_saved_term_groups(self, generation: int) -> bool:
-        from dataclasses import replace
-
+    def _saved_term_groups(self, generation: int):
         pending = getattr(self, "_pending_term_groups", {})
         book_id = getattr(self._current_book_context(), "book_id", "")
-        ready = [
+        return [
             (key, history, receipt)
             for key, (book, document, version, history, receipt) in pending.items()
             if book == book_id and document is self._document and version <= generation
         ]
+
+    def _freeze_term_receipts(self, generation: int):
+        """Serialize the completion journal with the save, publish only for CLEAN."""
+        from dataclasses import replace
+
+        from ..application.glossary_activity import book_lock
+
+        ready = self._saved_term_groups(generation)
+        if not ready:
+            return None
+        # stage_groups reads the cached journal under the same lock as the
+        # repair worker. Publication checks its signature again on Tk.
+        history = ready[0][1]
+        store = history.glossary_store
+
+        def stage():
+            expected = store.load() if store is not None else None
+            publish = history.stage_groups(
+                tuple(replace(receipt, status="committed") for _, _, receipt in ready)
+            )
+
+            def finish():
+                current = self._saved_term_groups(generation)
+                if len(current) != len(ready) or any(
+                    now[2] is not before[2] for now, before in zip(current, ready, strict=True)
+                ):
+                    return False
+                if store is None:
+                    return publish()
+                lock = book_lock(store.path)
+                if not lock.acquire(blocking=False):
+                    return False
+                try:
+                    return store.load() == expected and publish()
+                finally:
+                    lock.release()
+
+            return finish
+
+        return stage
+
+    def _commit_saved_term_groups(self, generation: int, publish=None) -> bool:
+        from dataclasses import replace
+
+        ready = self._saved_term_groups(generation)
         if not ready:
             return True
         try:
-            ready[0][1].record_groups(
-                tuple(replace(receipt, status="committed") for _, _, receipt in ready)
-            )
+            if publish is None:
+                ready[0][1].record_groups(
+                    tuple(replace(receipt, status="committed") for _, _, receipt in ready)
+                )
+            elif not publish():
+                # A concurrent repair can invalidate the staged file. Keep the
+                # pending groups and rebuild on the save worker, never on Tk.
+                if (
+                    generation == self._document.version
+                    and getattr(self, "_term_receipt_retry_generation", None) != generation
+                ):
+                    self._term_receipt_retry_generation = generation
+                    self._autosave.mark_dirty(source="batch", debounce_ms=150)
+                    return False
+                raise RuntimeError("术语组记录被占用或已变化，请重试保存")
         except (OSError, RuntimeError) as exc:
             self._autosave.mark_save_failed(str(exc))
             self._set_save_status("术语组完成凭证未保存")
             self.update_status(f"正文已保存，术语组完成凭证待重试：{exc}")
             return False
+        self._term_receipt_retry_generation = None
         for key, _, _ in ready:
-            pending.pop(key, None)
+            self._pending_term_groups.pop(key, None)
         return True
 
     def _paid_term_input_guard(self, plan):
@@ -9877,6 +9996,7 @@ class MainWindow:
                     self._release_book_write_lease()
 
     def _on_text_run_finished(self, controller_run: str, result, mode: str) -> None:
+        self._term_repair_history = None
         run_id = getattr(self, "_term_controller_runs", {}).pop(controller_run, "")
         if run_id:
             self._set_term_ui_state("checking")
@@ -9927,7 +10047,17 @@ class MainWindow:
                 series_rules = (
                     MainWindow._series_rules_for_book(self, book_id, language) if book_id else ()
                 )
-                worker.submit(batch, (*global_rules, *series_rules))
+                submitted = worker.submit(batch, (*global_rules, *series_rules))
+                if (
+                    batch.mode == "term_recheck"
+                    and getattr(controller, "_committing_event", None) is not None
+                    and getattr(controller, "_event_pump", None) is not None
+                    and submitted is not None
+                ):
+                    # The worker owns the book lock while recording this batch.
+                    # Let Tk process input instead of waiting on that lock in
+                    # the next batch's rule check.
+                    controller._event_pump.defer(submitted.done)
             else:
                 # Standalone adapters without a book lifecycle remain synchronous.
                 record_term_commit(

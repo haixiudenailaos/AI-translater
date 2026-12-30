@@ -28,7 +28,7 @@ from ..domain.book_glossary import (
     BookGlossaryDocument,
     UnsupportedBookGlossaryVersion,
 )
-from ..infrastructure.atomic_file import write_bytes_atomic, write_json_atomic
+from ..infrastructure.atomic_file import write_bytes_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -304,8 +304,14 @@ class BookGlossaryStore:
                 )
                 self.loaded_schema_version = BOOK_GLOSSARY_SCHEMA_VERSION
             write_bytes_atomic(self.previous_path, self.path.read_bytes())
-        prepare_publication(self.path.parent, self.path, document.to_dict(), upgrade_id=upgrade_id)
-        write_json_atomic(self.path, document.to_dict())
+        # A repair may attach new groups on every batch. Encode the book once
+        # and publish exactly the bytes covered by the recovery receipt.
+        payload = document.to_dict()
+        encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        prepare_publication(
+            self.path.parent, self.path, payload, upgrade_id=upgrade_id, encoded=encoded
+        )
+        write_bytes_atomic(self.path, encoded)
         # Drop any cached parse so the next load reflects the persisted schema
         # migration and warning normalization applied by ``from_dict``.
         self._cached_document = None

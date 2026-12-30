@@ -46,12 +46,20 @@ class TkTranslationEventPump:
         self._closed = False
         self._max_frame_seconds = max(0.001, max_frame_ms / 1000)
         self._max_events_per_poll = max(1, max_events_per_poll)
+        self._pending: Callable[[], bool] | None = None
+
+    def defer(self, resume: Callable[[], bool]) -> None:
+        """Keep later events in the mailbox until this batch is ready to finish."""
+        self._pending = resume
+
+    def cancel_deferred(self) -> None:
+        self._pending = None
 
     def start(self) -> None:
         """启动事件泵。幂等：已启动或已关闭时不再调度。"""
         if self._closed or self._after_id is not None:
             return
-        delay = 1 if self._mailbox.has_pending() else self._interval_ms
+        delay = 5 if self._pending else 1 if self._mailbox.has_pending() else self._interval_ms
         self._after_id = self._root.after(delay, self._poll)
 
     def _poll(self) -> None:
@@ -61,6 +69,12 @@ class TkTranslationEventPump:
             return
         deadline = time.monotonic() + self._max_frame_seconds
         try:
+            if self._pending is not None:
+                resume, self._pending = self._pending, None
+                if not resume() and not self._closed:
+                    self._pending = resume
+                if self._pending is not None or time.monotonic() >= deadline:
+                    return
             for _ in range(self._max_events_per_poll):
                 if self._closed:
                     break
@@ -68,7 +82,7 @@ class TkTranslationEventPump:
                 if event is None:
                     break
                 self._render(event)
-                if time.monotonic() >= deadline:
+                if self._pending is not None or time.monotonic() >= deadline:
                     break
         finally:
             # Leave deferred work in the mailbox: later completion/cancellation
@@ -78,6 +92,7 @@ class TkTranslationEventPump:
     def close(self) -> None:
         """关闭事件泵，取消待执行的 after 回调。幂等。"""
         self._closed = True
+        self.cancel_deferred()
         if self._after_id is not None:
             try:
                 self._root.after_cancel(self._after_id)

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import pytest
 
 from src.application.translation_document import TranslationDocument
 from src.ui.translation_controller import TranslationController
@@ -97,3 +99,58 @@ def test_equal_retranslation_still_clears_manual_marker():
     assert accepted == {0: "same"}
     assert controller._document.is_manually_edited(0) is False
     assert retranslated == [{0}]
+
+
+@pytest.mark.parametrize("mode", ["term_recheck", "retranslate", "quality_recheck"])
+def test_retranslation_glossary_snapshot_is_built_on_worker_not_at_run_start(mode):
+    controller = TranslationController.__new__(TranslationController)
+    controller._document = TranslationDocument()
+    controller._document.replace(["source"], ["old"])
+    controller._current_run_id = None
+    controller.config_manager = SimpleNamespace(get_app_config=lambda: {})
+    snapshot = SimpleNamespace(
+        execution_digest=lambda: "frozen-digest",
+        rules=("frozen-rule",),
+    )
+    runtime = SimpleNamespace(snapshot=Mock(return_value=snapshot))
+    controller._create_glossary_runtime = lambda: runtime
+
+    controller._new_run_id(mode)
+
+    runtime.snapshot.assert_not_called()
+    assert controller._write_glossary_runtime is runtime
+
+    controller.translator = SimpleNamespace()
+    controller._prepare_glossary_runtime()
+
+    runtime.snapshot.assert_called_once_with(controller._result_target_language)
+    assert controller._write_glossary_digest == "frozen-digest"
+    assert controller._write_initial_rules == ("frozen-rule",)
+
+
+@pytest.mark.parametrize("replace_session", [False, True])
+def test_stop_during_repair_snapshot_never_starts_request(replace_session):
+    controller = TranslationController.__new__(TranslationController)
+    controller._current_run_id = None
+    controller.config_manager = SimpleNamespace(get_app_config=lambda: {})
+    controller.translator = SimpleNamespace(translate_fast_mode=Mock())
+    controller._publish_terminal_event = Mock()
+
+    def snapshot(_language):
+        if replace_session:
+            controller._current_run_id = "new"
+        else:
+            controller._discard_progress_for_run = controller._current_run_id
+        return SimpleNamespace(execution_digest=lambda: "old", rules=())
+
+    controller._create_glossary_runtime = lambda: SimpleNamespace(snapshot=snapshot)
+    run_id = controller._new_run_id("term_recheck")
+    controller._translate_worker("source", run_id)
+    controller.translator.translate_fast_mode.assert_not_called()
+    if replace_session:
+        controller._publish_terminal_event.assert_not_called()
+        assert controller._write_glossary_digest == ""
+    else:
+        controller._publish_terminal_event.assert_called_once()
+        result, stopped_run = controller._publish_terminal_event.call_args.args
+        assert result.is_cancelled and stopped_run == run_id
